@@ -1,4 +1,4 @@
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions), not(test)), windows_subsystem = "windows")]
 
 mod app;
 mod decode;
@@ -11,16 +11,23 @@ mod playlist;
 mod query;
 mod region;
 mod selection;
+mod spectrum;
 mod workers;
 
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    // The preview driver (.claude/tools/drive-preview.ps1) starts a copy out
+    // of sight, puts it on another screen and shows it there; where that copy
+    // was is not kept.
+    let driven = std::env::var_os("TOTEMS_START_HIDDEN").is_some();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(app::APP_NAME)
             .with_inner_size([1100.0, 680.0])
-            .with_min_inner_size([420.0, 240.0]),
+            .with_min_inner_size([420.0, 240.0])
+            .with_visible(!driven),
+        persist_window: !driven,
         ..Default::default()
     };
     eframe::run_native(app::APP_NAME, options, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))

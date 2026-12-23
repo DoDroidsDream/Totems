@@ -9,24 +9,44 @@ fn read(paths: &[&str]) -> Option<Vec<u8>> {
     paths.iter().find_map(|p| std::fs::read(p).ok())
 }
 
+/// The spectrum analyser's family, for its note names (ハ#5): a bold Japanese
+/// face, then the fallbacks every family has.
+pub const KANA: &str = "kana";
+
+const KANA_FONTS: [&str; 5] = [
+    "C:\\Windows\\Fonts\\YuGothB.ttc",
+    "C:\\Windows\\Fonts\\meiryob.ttc",
+    "/System/Library/Fonts/ヒラギノ角ゴシック W6.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc",
+];
+
 /// A large fallback font (the CJK ones are 13–20 MB each), read from disk
 /// the first time a character none of the installed fonts has is drawn.
 /// Most libraries never show a CJK name, so this keeps ~47 MB off the heap.
 struct LazyFont {
     name: String,
     path: &'static str,
+    /// Only for `KANA`, so it's read when the analyser is first switched on.
+    kana: bool,
     data: OnceLock<Option<FontData>>,
 }
 
 impl FontProvider for LazyFont {
-    fn font_for(&self, _: &FallbackRequest<'_>) -> Option<FontInsert> {
+    fn font_for(&self, request: &FallbackRequest<'_>) -> Option<FontInsert> {
+        if self.kana && !matches!(request.family, FontFamily::Name(name) if **name == *KANA) {
+            return None;
+        }
         let data = self.data.get_or_init(|| std::fs::read(self.path).ok().map(FontData::from_owned)).clone()?;
         // egui checks the glyph and asks the next provider if it's missing,
-        // so the fallback order is kept.
-        let families = [FontFamily::Proportional, FontFamily::Name("bold".into()), FontFamily::Name("light".into())]
-            .into_iter()
-            .map(|family| InsertFontFamily { family, priority: FontPriority::Lowest })
-            .collect();
+        // so the fallback order is kept. It also adds the font to the family
+        // it asked for, so `KANA` needn't be among the general ones.
+        let families = if self.kana {
+            vec![FontFamily::Name(KANA.into())]
+        } else {
+            vec![FontFamily::Proportional, FontFamily::Name("bold".into()), FontFamily::Name("light".into())]
+        };
+        let families = families.into_iter().map(|family| InsertFontFamily { family, priority: FontPriority::Lowest }).collect();
         Some(FontInsert::new(&self.name, data, families))
     }
 }
@@ -116,8 +136,35 @@ pub fn install(ctx: &egui::Context) -> bool {
     defs.families.insert(FontFamily::Name("light".into()), lf);
 
     ctx.set_fonts(defs);
-    for (i, path) in lazy.iter().enumerate() {
-        ctx.add_font_provider(Arc::new(LazyFont { name: format!("lazy{i}"), path, data: OnceLock::new() }));
+    // Asked in this order, so the bold Japanese face comes first for `KANA`.
+    let kana = KANA_FONTS.iter().map(|path| (path, true));
+    for (i, (path, kana)) in kana.chain(lazy.iter().map(|path| (path, false))).enumerate() {
+        ctx.add_font_provider(Arc::new(LazyFont { name: format!("lazy{i}"), path, kana, data: OnceLock::new() }));
     }
     has_bold
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With none of the bold Japanese faces on the PC, the first general
+    /// fallback that has the character is used, and no other is read.
+    #[test]
+    fn a_general_fallback_serves_the_kana_family_too() {
+        let bundled = FontDefinitions::default().font_data["Ubuntu-Light"].as_ref().clone();
+        let font = |name: &str, kana, data: Option<Option<FontData>>| {
+            let cell = OnceLock::new();
+            data.into_iter().for_each(|d| _ = cell.set(d));
+            Arc::new(LazyFont { name: name.into(), path: "no such file", kana, data: cell })
+        };
+        let fonts = [font("bold", true, None), font("first", false, Some(Some(bundled))), font("second", false, None)];
+        let ctx = egui::Context::default();
+        fonts.iter().for_each(|f| ctx.add_font_provider(f.clone()));
+        let _ = ctx.run_ui(Default::default(), |_| {});
+        let id = egui::FontId::new(12.0, FontFamily::Name(KANA.into()));
+        assert!(ctx.fonts_mut(|f| f.has_glyph(&id, 'a')));
+        assert!(fonts[0].data.get().is_some_and(|d| d.is_none()), "asked first; not on this PC");
+        assert!(fonts[2].data.get().is_none(), "never read");
+    }
 }

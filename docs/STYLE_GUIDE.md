@@ -81,7 +81,7 @@ Two more checks that follow from these:
    show it at all for sounds shorter than 0.1 s (`SHOWN_AFTER`). Don't show a playhead after the
    sound has ended.
 8. **Idle means idle.** No animation and no repaint loop while nothing changes. The only timers
-   are the caret blink and playback.
+   are the caret blink, playback and the spectrum analyser coming to rest.
 9. **[Liam] Grey frame, dark content, black lines between.** Everything that holds content is
    its own fill (search box `search_bg`, list `list_bg`, waveform `bg`). Everything round it is `frame_bg` grey: the search
    panel, the gutter left of the Name column, the waveform's pads, the scroll track, the status
@@ -96,7 +96,7 @@ Two themes with the same token names. Dark is the default look Liam reviews in.
 
 | Token | Dark | Light | Used for |
 |---|---|---|---|
-| `bg` | `#1F1F1F` | `#FFFFFF` | Content: waveform; menu bar; dialogs |
+| `bg` | `#1F1F1F` | `#FFFFFF` | Content: waveform, spectrum analyser; menu bar; dialogs |
 | `search_bg` | `#2B2B2B` | `#FFFFFF` | [Liam] The search box's fill, like the list |
 | `list_bg` | `#2B2B2B` | `#FFFFFF` | [Liam] The result list. Dark: lighter than the search box and waveform |
 | `frame_bg`, `scroll_track` | `#1B1B1B` | `#F0F0F0` | [Liam] **The frame:** search panel (behind the box, above and below it), Name gutter, scroll track, the waveform's 12 px pads, status bar. Dark: darker than everything it frames |
@@ -106,18 +106,19 @@ Two themes with the same token names. Dark is the default look Liam reviews in.
 | `grid` | `#333333` | `#E5E5E5` | egui widget strokes (none of our own lines) |
 | `hover` | `#2A333D` | `#E5F3FF` | Hovered menu items, buttons and icon squares |
 | `sel` | `#1F4E79` | `#CCE8FF` | Selected row while the list has focus |
-| `sel_inactive` | `#3A3A3A` | `#D9D9D9` | Selected row while focus is elsewhere |
+| `sel_inactive` | `#3A3A3A` | `#D9D9D9` | Selected row while focus is elsewhere. [Liam 2026-12-24] It then has a `sel` blue tab on each column divider, 3 physical px either side of the line, to mark the row |
+| `search_gap` | `#2B2B2B` | `#F0F0F0` | [Liam 2026-12-24] The strip between the search box and the headings, across the box's width: in Dark the box's and list's grey, not the frame's. Classic Dark: `#2B2B2B` too (its frame) |
 | `sel_border` | `#2F6EA8` | `#99D1FF` | Border of a secondary entry box while it has focus (not the search box) |
 | `status_bg` | `#2B2B2B` | `#F0F0F0` | The fill of secondary entry boxes in dialogs. Not the frame: that is `frame_bg` |
 | `header_border` | `#000000` | `#A0A0A0` | **Every line:** heading outlines, column dividers, the border beside the scroll bar, the search box outline, the waveform frame, the playhead crown's outline. One physical pixel |
 | `groove` | egui's | `#C2C2C2` | **[Liam]** Volume slider groove, light theme only, with a one-physical-pixel outline in the handle's colour (`#3C3C3C`) |
 | `scroll_handle` / hover | `#9E9E9E` / `#BEBEBE` | `#C2C2C2` / `#A8A8A8` | Scroll bar handle |
 | `scroll_end` | `#C24A3E` | `#C42B1C` | **[Liam]** Scroll handle outline while it rests at the top or bottom |
-| `accent` | `#3A9BEF` | `#0078D7` | **[Liam]** Waveform not yet played (all of it when stopped); ▶ marker in the list; waveform selection tint |
+| `accent` | `#3A9BEF` | `#0078D7` | **[Liam]** Waveform not yet played (all of it when stopped); ▶ marker in the list; waveform selection tint; the spectrum analyser's peak line and boxes |
 | `wave_played` | `#55606C` | `#A8B4C2` | **[Liam]** Waveform already played (grey: blue turns grey as it plays) |
 | `wave_sel` | `#7CC0FF` | `#3D9BE9` | **[Liam]** Waveform inside a selection: lighter blue, played or not |
-| `wave_out` | `#3A3E43` | `#D6DADF` | Outside a selection (greyed) |
-| `playhead` | `#FFFFFF` | `#1E1E1E` | Playhead line (white would vanish on the light strip) |
+| `wave_out` | `#3A3E43` | `#D6DADF` | Outside a selection (greyed); under the spectrum analyser's curve |
+| `playhead` | `#FFFFFF` | `#1E1E1E` | Playhead line (white would vanish on the light strip); the spectrum analyser's curve and note names |
 | `playhead_crown` | `#FF8C1A` | `#F27A00` | Small square on the playhead, black 1 px outline, flush under the waveform's top line |
 | `crown` / `crown_edge` | white / none | white / `#6D6D6D` | Selection edge triangles |
 | `BOOST` | `#D87A00` | `#D87A00` | Volume label while above 0 dB, in a pencil-thin `header_border` box (2.7:1 on the light status bar; the box is what makes it read) |
@@ -146,6 +147,8 @@ in both themes.
   | 12 | Semilight | Buttons and menu items |
   | 11 | Regular | Waveform selection label |
   | 12 | Monospace | Anything monospace |
+
+  The spectrum analyser has sizes of its own, from the reference (§7).
 
 - **[Liam] Secondary columns are one size smaller than the main one.** The same applies to
   every control: chrome is one step below body.
@@ -192,6 +195,9 @@ continuous grey with no line across them.
   side, the last column's border and the waveform's right line. The scroll bar fills the 12 px
   to its right, and the waveform's right pad is the same 12 px.
 
+- **Spectrum analyser** (View › Spectrum, off by default): over the bottom of the list, between
+  columns L and A, from the end of a row down to the waveform's top line. The gutter and the
+  scroll bar run on beside it. See §7.
 - **Window:** opens 1100×680, minimum 420×240. Title is `query - Totems`, or `Totems` when
   the query is empty.
 - **Columns:** Name 320 (left), Path 420 (left), Length 84 (right), Size 90 (right),
@@ -379,6 +385,43 @@ view turns the page when playback runs off its right edge (not if it was moved e
 another file starts unzoomed. Selection edges, crowns and the playhead are simply not drawn
 when out of view.
 
+Not his word, added 2026-12-24: the page also turns when playback leaves off the left edge, as a
+loop starts again or after a seek back.
+
+### Spectrum analyser
+
+**[Liam]** (2026-12-23) A toggle, off by default. It pops up just above the waveform, designed like
+his reference, in Totems' colours. (The reference is a still and a video, in the folder
+`spectrum analyser reference` on his desktop.) The rest of this section is not his word: it was
+measured from those two, or chosen to come close to them. The constants are in `src/spectrum.rs`.
+
+- **Place.** Over the bottom of the list, which doesn't move. As wide as the waveform, black line
+  along the top, 4:1 like the reference, but at most two fifths of the list and 356 px high.
+  [Liam] Its top edge is a handle: dragged, it keeps that height (`Config.spectrum_h`; 90 px at
+  least, three rows of the list left at least), and a double-click gives the 4:1 one back. The
+  rows end where it starts, on a whole row. If it had under 90 px it isn't drawn; so low that the
+  boxes would hide the curve, it has no boxes. A selected row it would cover is scrolled into view
+  when it's switched on.
+- **Scale.** Every length is in pixels of the still, times 0.8 to 1.25 by its height, so it's the
+  same drawing in a small window and a big one. Below, "px" are the still's.
+- **Curve:** `playhead`, 3.6 px, the boldest thing in it; `wave_out` under it. 120 points evenly
+  spaced in pitch, 30 Hz to 16 kHz, straight lines between them. **Peak line:** `accent`, 2.6 px.
+  **Traces:** where the curve was up to 70 and 140 ms ago, `playhead` at 26 % and 15 %, 1.6 px.
+- **Motion.** The curve rises at once and falls to a third in 0.16 s. The peak line falls like a
+  dropped stone, 2 s from top to bottom. No other easing, but for a box that slides to a peak
+  nearby.
+- **Boxes:** up to three, on the strongest peaks, picked every 0.4 s. 104 × 52 px, square corners,
+  `bg` with a 2.6 px `accent` outline, each 5 px lower than the one before; a line runs down to a
+  square on the peak. The note is bold (`playhead`, 17 to 27 px, Yu Gothic Bold), the frequency
+  small under it (`text` at 80 %, 10 to 13 px, monospace), with air all round.
+- **Notes as in the reference:** ハ ニ ホ ヘ ト イ ロ are C D E F G A B, then `#` or `-` (natural), then
+  the octave: A4 (440 Hz) is "イ-4". Western letters if there's no Japanese font.
+- **Along the foot:** 50 100 200 500 1.0k 2.0k 5.0k 10k, `dim`, monospace, 12 to 14 px. No dB scale,
+  no grid, and [Liam 2026-12-24] no line at 0 dB either (the reference has one; he had it removed).
+- **At rest** (nothing playing, the curve down), as in the video's first frame: a grey line along
+  the foot and, in the middle, "解析・再生で動きます" ("Analysis: runs during playback"), `dim`.
+  Nothing repaints.
+
 ### Status bar
 
 `frame_bg`, margin 0×3. **[Liam]** The left text starts 12 px in (`WAVE_PAD`), under the
@@ -429,7 +472,7 @@ The menus, in order:
 | File | Folders…, Bookmarks…, Playlists…, Rebuild Index, Exit |
 | Search | Match Case, Match Path, Enable Regex (checkboxes) |
 | Playback | Autoplay on Select, Autoplay Next, **[Liam]** Shuffle Playlist, Loop Playlist (2026-12-23: playlist views only; shuffle changes the order played, never the order shown), a line, Loop, Crossfade Loop (checkboxes); Output ▸ (radio buttons: Windows Default, a line, then each device by name, numbers in order: "Analog (3+4)" before "Analog (11+12)"; a chosen device that's unplugged is listed last as "Name (not connected)"). Picking one closes the menu and the status bar says "Output: Name" |
-| View | Dark; Classic Dark (greyed out unless Dark is on): the dark colours from before 2026-11-26, `DARK_CLASSIC`: `list_bg` and `search_bg` `#1F1F1F`, `frame_bg` and `scroll_track` `#2B2B2B`, the rest as Dark. Colour changes to Dark don't touch it |
+| View | Dark; Classic Dark (greyed out unless Dark is on): the dark colours from before 2026-11-26, `DARK_CLASSIC`: `list_bg` and `search_bg` `#1F1F1F`, `frame_bg` and `scroll_track` `#2B2B2B`, the rest as Dark. Colour changes to Dark don't touch it. Then Spectrum, off by default: the analyser above the waveform (see *Spectrum analyser*), also Ctrl+E |
 | Help | Search Syntax, Reset Folders to Defaults |
 
 An item ending in "…" opens a window. A checkbox whose effect isn't obvious carries hover text
@@ -482,6 +525,7 @@ box ("Name, then Enter"). Esc or a click outside closes it.
 | Tab after `pl:` | Fill in playlist names (instead of switching to the list) |
 | Delete, Ctrl+Z, Alt+↑ ↓ | In a `pl:` search: out of the playlist, put back, move. Delete and Ctrl+Z only while the list has focus (in the search box they edit text) |
 | Tab | Toggle search ↔ list |
+| Ctrl+E | Spectrum analyser on / off |
 | Ctrl+F, Ctrl+L, F3 | Back to search, query selected |
 | Ctrl+click a row (not its Path cell) | In or out of the selection. In: it becomes the current row and plays. The last selected row stays |
 | Shift+click, Shift+↑ ↓ | Select from the anchor row to this one, which becomes current and plays |

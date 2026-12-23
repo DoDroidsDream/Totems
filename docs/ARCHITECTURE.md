@@ -15,13 +15,14 @@ development and CI. Drag-out is Windows-only.
 | `src/index.rs` | In-memory database: columnar, name-sorted entries; rank tables; cache file (`TOTEMIX7`); filesystem scan (parallel `std::fs::read_dir` walk on rayon; each folder listed once, size/mtime taken from the listing, free on Windows, never a per-file stat) |
 | `src/indexer.rs` | Index lifecycle: cache load → background rescan → live updates via `notify`, batched and debounced |
 | `src/query.rs` | Query language (lexer, parser, AST) and the parallel search engine |
-| `src/decode.rs` | `Source`: symphonia wrapper: open, decode to interleaved f32, sample-accurate seek (each buffer starts at `pts + trim_start`; audio is dropped up to the target across packets; AAC seeks land 2048 frames early). Files symphonia refuses or opens with no length get a second try: MP3 inside WAV (tag 0x55/0x50) through a window on the data chunk, and RF64/BW64 or 0 / 0xFFFFFFFF sizes through a patched header (`wav_repair`) |
+| `src/decode.rs` | `Source`: symphonia wrapper: open, decode to interleaved f32, sample-accurate seek (each buffer starts at `pts + trim_start`; audio is dropped up to the target across packets; see "Seeking" below). Files symphonia refuses or opens with no length get a second try: MP3 inside WAV (tag 0x55/0x50) through a window on the data chunk, and RF64/BW64 or 0 / 0xFFFFFFFF sizes through a patched header (`wav_repair`) |
 | `src/dsp.rs` | Channel mapping/downmix and the streaming Kaiser-windowed sinc resampler |
 | `src/player.rs` | Preview engine: decoder thread, lock-free ring buffer, markers, audio callback, volume/clip |
 | `src/workers.rs` | Background header probes (Length column) and waveform peak computation |
 | `src/region.rs` | Export a waveform selection to WAV; cleanup of exported files |
 | `src/playlist.rs` | Playlists: `.m3u8` files in one folder, parsed and written; the `playlists` I/O thread |
 | `src/selection.rs` | Several selected rows as sorted ranges (`Multi`), kept across new results; the text Ctrl+C copies |
+| `src/spectrum.rs` | Spectrum analyser (View › Spectrum, off by default): the tap the callback copies its output into, the FFT, the curve's motion, the drawing |
 | `src/app.rs` | egui UI: search box, table, waveform, status bar, keyboard, drag-out |
 
 ### Where things live in `src/app.rs`
@@ -43,13 +44,15 @@ numbers go stale.
 | Menu bar, output device menu | `fn menu`, `fn output_menu` |
 | Results list: headings, rows, clicks, scrolling | `fn header_cell`, `fn table`, `fn name_job`, `fn list_top_row`, `fn bar_handle`, `struct ScrollIntent` |
 | Waveform strip, time selection, scrub, wheel zoom | `fn waveform`, `fn wave_frame`, `fn selection_for`, `fn consume_seek`, `struct WaveView` (wheel events are taken in `raw_input_hook`, as the list's are) |
+| Spectrum analyser: its place, on and off | `fn spectrum_ui`, `above` in `fn table`, `cfg.spectrum` in `App::ui`; the rest is `src/spectrum.rs` |
 | Status bar, transport icon, messages | `fn status`, `fn player_status`, `fn paint_transport`, `struct Notice`, `fn go_to_playing` |
 | Volume fader | `fn volume_ui`, `fn fader_db`, `fn fader_pos` |
 | Search box caret, bars between pasted paths | `fn paint_caret`, `fn search_job` |
 | Dialogs and Help | `fn folders_window`, `fn bookmarks_window`, `fn help_window`, `fn folder_entry_row`, `fn tick_square` |
 | Drag a file out, show in Explorer | `enum DragOut`, `fn start_os_drag`, `fn reveal_in_explorer` |
 | Number, size, date, time text | `fn fmt_size`, `fn fmt_date`, `fn fmt_len`, `fn fmt_time` |
-| Tests | `mod tests`, at the end of the file |
+| Playback going on with no frame drawn (minimised) | `fn logic`, `fn next_look` |
+| Tests | `mod tests`; `mod app_tests`, at the end of the file, runs the whole app without a window |
 
 ## Threads
 
@@ -59,11 +62,11 @@ numbers go stale.
 | `search` | parse + search + sort | Latest request wins; stale queries are dropped |
 | `indexer` | cache load, full scan, folder changes, apply file-system change batches | Publishes a whole new `Arc<Index>`; never mutates a published one. **A partial index never replaces a complete one**: partial indexes are only published during a first scan with no cache (see "Folders" below). The watcher is armed before a scan starts, so changes during it are applied afterwards. Batches apply after 200 ms of quiet, or 10 s after their first change at the latest (a file being recorded keeps changing). A batch is a merge (`Index::with_changes`): kept entries are already in order, so only new ones are lower-cased and sorted; ranks are recomputed from integer keys. The sorted folder list (`Index::sorted_dirs`) is built once per index, not per batch. A root that disappears is polled every 2 s and rescanned (and watched again) when it comes back |
 | `decoder` | decode → map channels → resample → push to ring | Fills to ~250 ms of the *current* sound, then sleeps until ~150 ms are left (≈ 10 wake-ups a second; a command wakes it at once). Queued means audio after the latest Start that the callback hasn't consumed yet (`Shared::popped`, published once per callback): audio of a sound being switched away from is about to be skipped and doesn't count; coalesces commands (only the last Load matters) |
-| audio callback (cpal) | `Renderer::render` + `apply_volume` | **Real-time**: no allocation (scratch is preallocated for 0.5 s; growing is only a fallback), no locks, no syscalls, no logging, no unbounded loops. Never wakes the UI: while playing, the UI schedules its next frame no later than the sound's end (`Player::time_left`) |
+| audio callback (cpal) | `Renderer::render` + `apply_volume` (+ `Tap::write` while the spectrum analyser is on) | **Real-time**: no allocation (scratch is preallocated for 0.5 s; growing is only a fallback), no locks, no syscalls, no logging, no unbounded loops. Never wakes the UI: while playing, `App::logic` schedules the next look at the player no later than the sound's end (`Player::time_left`), minimised or not |
 | `scan0..n` | the folder walk of a scan (`index::scan_pool`) | Its own rayon pool. **Never run blocking or self-spawning work on rayon's global pool**: a worker takes its own jobs and steals from others before it takes one sent in from outside, so on the shared pool a typed search waited 4–7 s for the start-up rescan (now ≈ 3 ms, worst 17 ms), and so did `Multi::remap` on the UI thread and the first partial index |
 | `info0..3` | header probes for visible rows | LIFO, queue capped at 256 |
-| `waveform` | full decode to min/max peaks | Latest wins; cancels mid-file when a newer request arrives |
-| `wavezoom` | close-up peaks for a zoomed waveform (`workers::Details`): seek, then decode only the part in view into one (min, max) per strip column | Latest wins; cancels when a newer request arrives. Only asked for once the overview has fewer than one block a column; until it arrives the overview is drawn in its place |
+| `waveform` | full decode to min/max peaks: about 4,096 blocks a file, and for a file of about 95 s and up (blocks of 1,024 frames or more) also 16 times as many (`Wave::fine`) in the same pass | Latest wins; cancels mid-file when a newer request arrives. The finer peaks take ≈ 0.5 MB a file, 1 MB at most (a header that undercounts), 64 files kept: ≈ 34 MB, 67 at most |
+| `wavezoom` | close-up peaks for a zoomed waveform (`workers::Details`): seek, then decode only the part in view into one (min, max) per strip column | Latest wins; cancels when a newer request arrives. Only asked for once the stored peaks have fewer than one block a column (about 2.2 times zoom for a short file, 35 for one with `Wave::fine`), or haven't been read as far as the view; until it arrives they are drawn in its place. A file that can't be read (locked, unplugged) gives no close-up, not a flat one: the overview stays, and it is tried again after 1 s, 2, 4… up to 32 s apart |
 | `playlists` | every playlist read and write | One thread, jobs in order, so a reload always sees the saves queued before it. The UI edits its in-memory copy at once and queues the save (temp file + rename); a reload asked for before the latest edit is dropped (`pl_edits` tag) |
 
 ## Data layout (index)
@@ -163,6 +166,35 @@ numbers go stale.
   row becomes current without playing.
 - Ctrl+C copies at most `MAX_COPY` (100,000) paths; above that it copies nothing and says so.
 
+## Seeking (`decode::Seeking`)
+
+Whatever the format, `Source::seek(t)` then `next` gives the same samples as decoding from the
+start does (`bench_seek` checks a list of files). symphonia alone doesn't see to that:
+
+- **MP3 / MP2:** starts 14 packets early. The decoder needs the bit reservoir and the overlap
+  of the frames before; with fewer than 10 some files began with up to 272 ms of wrong audio.
+- **AAC:** starts 2048 frames early. (Its noise bands are random by design, so two decodes of
+  a noisy file never match to the sample.)
+- **ADPCM in WAV:** symphonia's seek lands in the wrong place, so the file is read (not
+  decoded) from the start: 38 ms to the end of an hour.
+- **Matroska / WebM:** its seek can land seconds late: it is checked, and made again from
+  further back on a freshly opened reader. Time stamps there are whole milliseconds, so Vorbis
+  can start 1 ms out.
+- **Chained Ogg:** later links are reached by reading through from the start.
+- **MP3 with no Xing or VBRI header:** its length is a guess from the first frames. The audio
+  is not cut off there.
+- `next` can return a packet of no frames while it skips towards the target, in slices, so
+  that a newer command is never held up: treat an empty buffer as "go on", None as the end.
+
+## One length for a file
+
+A header can claim more audio than there is (a file cut short) or less (chained Ogg, a guessed
+MP3 length). Until the overview is done the header's length is all there is. From then on the
+frames counted while reading (`Wave::read_frames`) are the length for the wave, the playhead,
+clicks, selections and close-ups, and `Player::correct_length` passes it to the status text
+and `time_left`. The Length column shows what the header says. A Load past the stated length
+plays what is there; it is past the end only when the seek fails.
+
 ## Playback engine invariants
 
 - **Generations:** every Load, Seek and Stop gets a new, strictly increasing generation number.
@@ -211,7 +243,7 @@ numbers go stale.
 - **Range playback:** stops sample-accurately at the end with a 5 ms fade-out. A seek with
   `keep_range` (a click inside the waveform selection, `Player::play_range_from`) keeps the
   range's end and loop start; any other seek leaves range playback.
-- **Device loss:** the cpal error callback only sets `dead`. `Player::poll` (once per UI frame)
+- **Device loss:** the cpal error callback only sets `dead`. `Player::poll` (in `App::logic`)
   opens the output again (`Player::reopen`) and replays the current sound from where it was,
   at most once a second. A selection being auditioned is loaded as that selection and then
   moved to where it was (`Player::resume`), so its loop still goes back to its start.
@@ -241,6 +273,12 @@ numbers go stale.
   opens, so no Load pays for a table. History is kept per channel and the dot product is
   vectorised (AVX2 when the CPU has it).
 
+- **What plays next** is decided in `App::logic`, not in `App::ui`: eframe calls `logic` before
+  every frame, and alone while the window is minimised (no frame is drawn then), but only if a
+  repaint was asked for. So `logic` asks for the next one itself while a sound plays.
+  `Player::played_nothing` tells a file with no audio in it from one that played: twenty in a
+  row that fail or play nothing stop Autoplay Next, also with Loop Playlist on.
+
 ## Region export invariants
 
 - The output is sample-exact and keeps the source's rate and channel count.
@@ -248,6 +286,42 @@ numbers go stale.
   24-bit. `WAVE_FORMAT_EXTENSIBLE` is used for more than 2 channels or more than 16 bits.
 - Files go to `%LOCALAPPDATA%\Totems\Regions\<hash>\`. They're deleted on exit and at the
   next launch, with a 2-minute grace period. Files held open are skipped and retried.
+
+## Spectrum analyser
+
+View › Spectrum, `src/spectrum.rs`. No thread: the audio callback leaves a copy of its output in
+the tap, and the UI thread analyses the newest 170 ms of it while it draws: once a frame, if there
+has been new audio since the last one.
+
+- **Off costs nothing**, and off is the default. There is no `Spectrum` object. A callback does
+  one relaxed load; a UI frame makes one comparison (`App::ui`), finds twice that there's no
+  analyser (`table`, `spectrum_ui`) and looks for one more shortcut. No ring, no repaint, and the
+  Japanese font isn't read (`fonts::KANA`). Once it has been on, the ring's 512 KB and the font
+  stay until Totems exits.
+- **The tap only listens.** `Tap::write` is the last step of `render`: it reads the finished
+  buffer, after volume and clip, and changes nothing in it (`the_spectrum_tap_changes_nothing`:
+  the same output to the bit). On, it is one relaxed store a frame into a ring of 65,536 frames,
+  then one release store of the count. The UI thread allocates and wipes the ring before it sets the
+  flag (release; the callback's matching acquire fence is on the "on" path only).
+  The callback never allocates, locks, waits for the reader or wakes it.
+- **The reader** copies out the newest `fft_len` frames, at most half the ring. To overwrite what
+  it's reading, the callback would have to write the other half (0.17 s even at 192 kHz) during a
+  copy of some 10 µs; the worst that could come of it is one wrong picture.
+- **One tap for good:** it lives in `Shared`, which `Player` makes once. Another output device or a
+  reconnect gets a new stream and `Renderer` on the same `Shared`, so the tap stays on.
+- **After the end** (`State::Ended`) it listens on until the sound has died away, then not again
+  until another sound (`Current::generation`) or state. The callback reports the end before it
+  hands over the last block, so silence counts only once the tap has moved on since.
+- **Repaints only while something moves:** `Spectrum::show` returns true while a sound plays or
+  the curve, the peak line or a trace is still falling (about 2 s at most), and only then is the
+  next frame asked for, 12 ms on. Paused or stopped, it comes to rest at zero repaints. Minimised,
+  no frame is drawn, so it does no work; only `App::logic` runs, for the player.
+- **A sample that is no number** (NaN or infinite, from a broken float file) is read as 0 by
+  `Tap::latest`, on the UI thread. One in an FFT makes all of it NaN: the curve fell to nothing
+  for 170 ms.
+- **Rows end where it starts** (`above` in `table`, from `spectrum::rows_above`): the table is
+  that much shorter, on a whole row. Nothing is laid out behind the analyser, no click or wheel
+  can reach a row there, and every row scrolls into view.
 
 ## Performance budgets (measured; don't regress without a reason)
 
@@ -274,14 +348,18 @@ Measured on 4 cores in Linux CI; Windows desktops are typically faster. Rows mar
 | Scan 79k audio files / 3.3k dirs (warm, Windows, SATA SSD) | ≈ 17 ms (was 45 ms with jwalk + re-list) | `TOTEMS_SCAN='F:\Samples' cargo test --release scan_root -- --ignored --nocapture` |
 | Open to first decoded audio | ≤ 3 ms (real files, warm: WAV 0.07 ms, FLAC 0.2 ms, MP3 0.09 ms median) | `TOTEMS_AUDIO_LIST=files.txt cargo test --release bench_open_first -- --ignored --nocapture` |
 | Keypress to sound | 1 device buffer (~10 ms); never a gap after a switch, rendered in real time | `switching_is_click_free_and_immediate`, `a_switch_never_starves_the_new_sound`, `rapid_switching_never_clicks` |
-| Waveform close-up, 1,900 columns | background; 25 s WAV 0.2–4 ms; 13 min 24-bit FLAC 338 ms at 2.2 times (the least zoom that needs one), 45 ms at 20 times, 1.7 ms at 1,000 times | `TOTEMS_WAVE=file cargo test --release bench_wave_close_up -- --ignored --nocapture` |
-| Waveform, 10 min 48 kHz stereo | ≈ decode time (WAV 120 ms, FLAC 250 ms; was 235 / 361 ms) | `TOTEMS_WAVE=file cargo test --release bench_waveform -- --ignored --nocapture` |
+| Seek to first audio, warm | WAV 0.01 ms, FLAC 0.07–0.12 ms, MP3 median 0.34 ms (0.05 with symphonia's own lead-in, too short to be right), 95 % below 0.9 ms; WebM / MKA 0.3–5 ms; one-hour files: MP3 0.3–4.5 ms, with no Xing header up to 7.6 ms, ADPCM up to 38 ms | `TOTEMS_AUDIO_LIST=files.txt cargo test --release bench_seek -- --ignored --nocapture` (also checks the samples) |
+| Zoomed waveform, long files, up to ≈ 35 times | no close-up needed (was 28–326 ms of decoding for each new view); the UI's share of a frame is the same at 2.5 times and up to 20 µs more at 5 | `cargo test --release bench_zoomed_frame -- --ignored --nocapture` |
+| Waveform close-up, 1,900 columns | background; 25 s WAV 0.1–2.5 ms; 13 min 24-bit FLAC 28–31 ms at 20 times and 0.9–1.0 ms at 1,000; one-hour MP3 37–39 and 3.2–3.3 ms (both: only from ≈ 35 times on, or before the overview is read) | `TOTEMS_WAVE=file cargo test --release bench_wave_close_up -- --ignored --nocapture` |
+| Waveform, 10 min 48 kHz stereo | ≈ decode time (WAV 120 ms, FLAC 250 ms; was 235 / 361 ms); 13 min 24-bit FLAC 559–564 ms with the finer peaks, 566–570 without; one-hour MP3 688–697 and 685–731 | `TOTEMS_WAVE=file cargo test --release bench_waveform -- --ignored --nocapture` |
 | Resampler, 44.1→48 kHz stereo | ≤ 1 ms per second of audio (was 10 ms) | `cargo test --release bench_resampler -- --ignored --nocapture` |
 | Resampler setup per Load | ≤ 1 µs (cached kernel; cold 44.1→48 kHz build 0.36 ms, was 1.1 ms on every Load) | `cargo test --release bench_resampler_new -- --ignored --nocapture` |
-| Audio callback, 480-frame stereo buffer | ≈ 0.06 µs at 0 dB, ≈ 1 µs with volume or soft clip (was 4.8–6.4 µs) | `cargo test --release bench_render -- --ignored --nocapture` |
+| Audio callback, 480-frame stereo buffer | ≈ 0.06 µs at 0 dB, ≈ 1 µs with volume or soft clip (was 4.8–6.4 µs); the spectrum analyser's tap adds ≈ 0.2 µs in stereo and up to 1.4 µs with 8 channels while it's on, nothing measurable off | `cargo test --release bench_render -- --ignored --nocapture` |
+| Spectrum analyser, while it's on | analysis ≈ 19 µs a frame at 48 kHz, 35 at 96, 66 at 192; with the drawing ≈ 43 µs a frame (17 without new audio), on the UI thread. Switching it on ≈ 3 ms, once (mostly reading the Japanese font). The app then draws 75–80 frames a second while playing: ≈ 5–7 % of a core for a long file, against ≈ 1 % with it off. ≈ 15 MB (font and ring) stays held after it is switched off. Ryzen 9 5950X, Windows, 2026-12-23 | `cargo test --release bench_spectrum -- --ignored --nocapture` |
+| A whole UI frame, 50 rows, 79k results | ≈ 0.55 ms of UI and 0.12 ms of tessellation (same PC; 1.2–1.5 ms at worst) | a harness that runs `App::ui` without a window; not in the tests |
 | Region export (warm) | ≤ 3 ms for SFX-length ranges | `TOTEMS_AUDIO_DIR=… TOTEMS_OUT=… cargo test --release export_dir -- --ignored --nocapture` |
 | Search while a scan runs, 2.3M files | median 1.5–9 ms, worst 15 ms (was 4.3–6.7 s on the shared pool) | `TOTEMS_SCAN='C:\;F:\' cargo test --release bench_search_during_scan -- --ignored --nocapture` |
-| Idle CPU | ~0 (UI is reactive) | |
+| Idle CPU | ~0 (UI is reactive), also with the spectrum analyser on | |
 | Decoder thread while playing | ≈ 0.1–0.2 % of a core (44.1→48 kHz stereo), ≈ 10 wake-ups/s | `cargo test --release bench_decoder_wakeups -- --ignored --nocapture` |
 
 ## Verify every change

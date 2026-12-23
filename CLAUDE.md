@@ -38,10 +38,14 @@ app's own code isn't.
   `CARGO_TARGET_DIR=target/preview cargo build --release`, then
   `pwsh -STA -NoProfile -File .claude/tools/drive-preview.ps1 -Dir <folder for shots> -Steps '<steps>'`
   (steps: `click:x,y`, `rclick:x,y`, `wheel:x,y,notches` (`cwheel` with Ctrl, `swheel` with Shift), `keys:^v`, `clip:text`, `getclip`, `wait:ms`, `shot:name`;
-  x,y in physical pixels of the client area). It puts the preview on top, clicks with the real
+  x,y in physical pixels of the client area). The preview starts hidden and is shown only on
+  Liam's second screen (`-Screen`, default `DISPLAY2`, client 2160x3734), never the main one. It puts the preview on top, clicks with the real
   mouse, sends keys only while the preview is the foreground window, captures with
   `PrintWindow`, restores the clipboard and stops the preview. The preview shares Liam's
   settings and index: don't change folders or settings in it.
+- **Liam's desktop shortcut opens `target/latest/totems.exe`.** It must always be the newest build that
+  passed its tests: after every such build run `pwsh -NoProfile -File .claude/tools/update-latest.ps1`
+  (copies the preview build there; works while he has it open). He starts a new copy to see the change.
 - **On Linux:** needs `libasound2-dev` to build. Check the Windows build with
   `cargo build --release --target x86_64-pc-windows-gnu` (mingw-w64), and run the GUI under
   Xvfb + openbox with a PulseAudio null sink.

@@ -1,7 +1,7 @@
 //! Thin wrapper over symphonia: open any supported file, decode packets to
 //! interleaved f32, seek sample-accurately.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::common::Limit;
 use symphonia::core::errors::Error;
@@ -9,7 +9,7 @@ use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::units::{Time, TimeBase};
+use symphonia::core::units::{Duration, Time, TimeBase, Timestamp};
 
 #[derive(Clone, Debug, Default)]
 pub struct Info {
@@ -56,6 +56,7 @@ impl Info {
 }
 
 pub struct Source {
+    path: PathBuf,
     format: Box<dyn FormatReader>,
     decoder: Box<dyn AudioDecoder>,
     track_id: u32,
@@ -63,7 +64,37 @@ pub struct Source {
     pub info: Info,
     /// After a seek: drop decoded audio before this time (seconds).
     skip_until: Option<f64>,
+    /// How this file is sought (see `seek`).
+    seeking: Seeking,
+    /// Where the audio read last ended, and where the stream being read
+    /// starts: a chained Ogg's next stream counts from 0 again (seconds).
+    at: f64,
+    link_start: f64,
 }
+
+/// What a file needs so that a seek lands where it was asked to.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Seeking {
+    /// symphonia lands on or before the target, ready to decode.
+    Plain,
+    /// MPEG audio. `delay`: the encoder's, which the timeline starts before.
+    /// `guessed`: the file has no Xing or VBRI header, so its length is
+    /// symphonia's guess from the first frames' bitrate.
+    Mpeg { delay: u32, guessed: bool },
+    /// symphonia 0.6.1 multiplies the frame by the block's bytes and lands
+    /// past the end of the file: go to the start and read up to the target.
+    FromStart,
+    /// Matroska / WebM: symphonia can land seconds late. Its time stamps
+    /// are whole milliseconds; FLAC packets of a constant number of frames
+    /// (`grid`) give the exact frame back.
+    Matroska { grid: Option<u64> },
+    Ogg,
+}
+
+/// `next` hands back an empty buffer after this much skipping towards a
+/// seek's target (a packet passed over counts 1, one decoded 8: about a
+/// millisecond), so a long way never holds up a newer command.
+const SKIP_SLICE: usize = 512;
 
 /// Sample rates Totems will play: 1 kHz up to twice 768 kHz, the highest
 /// real PCM rate.
@@ -189,12 +220,23 @@ struct Window {
     pos: u64,
     /// (offset within the window, replacement bytes)
     patches: Vec<(u64, Vec<u8>)>,
+    seekable: bool,
 }
 
 impl Window {
     fn new(file: std::fs::File, start: u64, len: u64, patches: Vec<(u64, Vec<u8>)>) -> Self {
-        Self { file, start, len, pos: 0, patches }
+        Self { file, start, len, pos: 0, patches, seekable: true }
     }
+}
+
+/// Whether symphonia only guessed the length of this MPEG audio (from
+/// `start`, `len` bytes): from a source that can't seek it takes a length
+/// from a Xing or VBRI header, but never guesses one.
+fn length_is_guessed(file: std::fs::File, start: u64, len: u64) -> bool {
+    let mut hint = Hint::new();
+    hint.with_extension("mp3");
+    let src = Window { seekable: false, ..Window::new(file, start, len, Vec::new()) };
+    probe(Box::new(src), &hint).is_ok_and(|f| f.default_track(TrackType::Audio).is_some_and(|t| t.num_frames.is_none()))
 }
 
 impl std::io::Read for Window {
@@ -234,7 +276,7 @@ impl std::io::Seek for Window {
 
 impl MediaSource for Window {
     fn is_seekable(&self) -> bool {
-        true
+        self.seekable
     }
     fn byte_len(&self) -> Option<u64> {
         Some(self.len)
@@ -259,6 +301,7 @@ impl Source {
         let lengthless = first.as_ref().is_ok_and(|f| {
             f.default_track(TrackType::Audio).is_some_and(|t| matches!(t.num_frames, None | Some(0)))
         });
+        let mut window = None;
         let format = match first {
             Ok(f) if !lengthless => f,
             first => {
@@ -268,6 +311,7 @@ impl Source {
                     // break packs): play the data chunk as the MP3 it is.
                     let mut hint = Hint::new();
                     hint.with_extension("mp3");
+                    window = Some((start, len));
                     probe(Box::new(Window::new(file, start, len, Vec::new())), &hint)?
                 } else if let Some(patches) = wav_repair(&file) {
                     // RF64/BW64, or sizes a crashed or streaming recorder
@@ -311,23 +355,52 @@ impl Source {
             bits: params.bits_per_sample,
             codec: decoder.codec_info().short_name,
         };
+        let seeking = match format.format_info().short_name {
+            "mp1" | "mp2" | "mp3" => {
+                // Only a file with no encoder delay stated can be without a
+                // header: the others needn't be asked.
+                let guessed = track.delay.is_none() && frames.is_some() && {
+                    let file = own()?;
+                    let (start, len) = window.unwrap_or((0, file.metadata().map_err(|e| e.to_string())?.len()));
+                    length_is_guessed(file, start, len)
+                };
+                Seeking::Mpeg { delay: track.delay.unwrap_or(0), guessed }
+            }
+            "matroska" => {
+                // STREAMINFO starts with the smallest and largest block.
+                let grid = params.extra_data.as_deref().filter(|d| info.codec == "flac" && d.len() >= 4 && d[..2] == d[2..4]);
+                Seeking::Matroska { grid: grid.map(|d| u16::from_be_bytes([d[0], d[1]]) as u64).filter(|&n| n > 0) }
+            }
+            "ogg" => Seeking::Ogg,
+            _ if matches!(info.codec, "adpcm_ima_wav" | "adpcm_ms") => Seeking::FromStart,
+            _ => Seeking::Plain,
+        };
         Ok(Source {
+            path: path.to_path_buf(),
             track_id: track.id,
             time_base: track.time_base,
             format,
             decoder,
             info,
             skip_until: None,
+            seeking,
+            at: 0.0,
+            link_start: 0.0,
         })
     }
 
     /// Decode the next chunk into `out` (cleared first). Returns the channel
-    /// count, or None at end of stream.
+    /// count, or None at end of stream. `out` can come back empty while a
+    /// seek is still on its way to its target (`SKIP_SLICE`): carry on.
     pub fn next(&mut self, out: &mut Vec<f32>) -> Option<usize> {
         out.clear();
         let mut errors = 0;
+        let mut skipped = 0;
         loop {
-            let packet = match self.format.next_packet() {
+            if skipped >= SKIP_SLICE {
+                return Some(self.info.channels.max(1));
+            }
+            let mut packet = match self.format.next_packet() {
                 Ok(Some(p)) => p,
                 Ok(None) => return None,
                 // A chained Ogg moved on to its next stream: carry on with a
@@ -350,9 +423,25 @@ impl Source {
             if packet.track_id != self.track_id {
                 continue;
             }
+            if matches!(self.seeking, Seeking::Mpeg { guessed: true, .. }) {
+                // The end it would be trimmed to is a guess, 13 s into a
+                // 20 s file that starts with its busiest part.
+                packet.trim_end = Duration::ZERO;
+            }
             // Decoders drop `trim_start` frames (encoder delay) themselves,
             // so the decoded audio starts there.
             let start_ts = packet.pts.saturating_add(packet.trim_start);
+            let start = self.time_base.and_then(|tb| tb.calc_time(start_ts)).map(|t| self.link_start + self.exact(t.as_secs_f64()));
+            // Far before a seek's target: no need to decode it.
+            if let (Some(t), Some(start)) = (self.skip_until, start) {
+                // No packet with an unstated length is anywhere near 2 s.
+                let len = self.time_base.and_then(|tb| tb.calc_duration(packet.dur)).map(|d| d.as_secs_f64()).filter(|d| *d > 0.0);
+                if start + len.unwrap_or(2.0) + self.lead_in().max(MIN_LEAD_IN) <= t {
+                    self.at = start + len.unwrap_or(0.0);
+                    skipped += 1;
+                    continue;
+                }
+            }
             match self.decoder.decode(&packet) {
                 Ok(buf) => {
                     let ch = buf.spec().channels().count().max(1);
@@ -366,16 +455,20 @@ impl Source {
                         self.info.channels = ch;
                     }
                     buf.copy_to_vec_interleaved(out);
+                    if let Some(start) = start {
+                        self.at = start + (out.len() / ch) as f64 / self.info.rate as f64;
+                    }
                     if let Some(t) = self.skip_until {
                         // Readers land up to a few packets early (MP3 preroll),
                         // and a packet may decode to nothing (Vorbis after a
                         // reset): drop audio until the target, however many
                         // packets that takes.
-                        match self.time_base.and_then(|tb| tb.calc_time(start_ts)) {
+                        match start {
                             Some(start) => {
-                                let skip = ((t - start.as_secs_f64()) * self.info.rate as f64).round().max(0.0);
+                                let skip = ((t - start) * self.info.rate as f64).round().max(0.0);
                                 if skip >= (out.len() / ch) as f64 {
                                     out.clear();
+                                    skipped += 8;
                                     continue;
                                 }
                                 self.skip_until = None;
@@ -415,24 +508,112 @@ impl Source {
             return false;
         };
         (self.track_id, self.time_base, self.decoder) = (track.id, track.time_base, decoder);
+        self.link_start = self.at;
         true
     }
 
-    /// Seek to `secs`. Subsequent `next` output starts exactly there.
+    /// Seconds of audio to decode before a seek's target, after a reset, for
+    /// the audio at the target to come out right.
+    fn lead_in(&self) -> f64 {
+        let frames = match self.seeking {
+            Seeking::Mpeg { .. } => MPEG_LEAD_IN,
+            // The previous packet's overlap.
+            _ if self.info.codec == "aac" => 2048,
+            _ => return 0.0,
+        };
+        frames as f64 / self.info.rate.max(1) as f64
+    }
+
+    /// A packet's time stamp (seconds) without its rounding to milliseconds,
+    /// where that can be told (`Seeking::Matroska`).
+    fn exact(&self, t: f64) -> f64 {
+        let (Seeking::Matroska { grid: Some(n) }, rate) = (self.seeking, self.info.rate as f64) else { return t };
+        let on_grid = (t * rate / n as f64).round() * n as f64 / rate;
+        if (on_grid - t).abs() <= 0.0011 { on_grid } else { t }
+    }
+
+    /// Seek to `secs`. Subsequent `next` output starts exactly there (in
+    /// Matroska other than FLAC, within its time stamps' millisecond or two).
     pub fn seek(&mut self, secs: f64) -> Result<(), String> {
         let secs = secs.max(0.0);
-        // An AAC decoder needs the previous packet's overlap to get the
-        // first one right after a reset: land a little early and skip.
-        let preroll = if self.info.codec == "aac" { 2048.0 / self.info.rate.max(1) as f64 } else { 0.0 };
-        let time = Time::try_from_secs_f64((secs - preroll).max(0.0)).ok_or("bad time")?;
-        self.format
-            .seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(self.track_id) })
-            .map_err(|e| e.to_string())?;
+        let rate = self.info.rate.max(1) as f64;
+        let stated = self.info.frames.map(|f| f as f64 / rate);
+        let reader_time = |t: f64| Time::try_from_secs_f64(t.max(0.0)).ok_or("bad time");
+        if self.link_start > 0.0 {
+            self.reopen()?; // back from a chained Ogg's later stream
+        }
+        match self.seeking {
+            Seeking::Plain => self.reader_to(SeekTo::Time { time: reader_time(secs - self.lead_in())?, track_id: Some(self.track_id) })?,
+            Seeking::Mpeg { delay, guessed } => {
+                let end = stated.unwrap_or(f64::MAX);
+                if secs > end && !guessed {
+                    return Err("past the end".into());
+                }
+                // Past a guessed end the reader won't go: read on from there.
+                let ts = ((secs.min(end) - self.lead_in()) * rate).round() as i64;
+                let ts = Timestamp::from(ts.max(-(delay as i64)));
+                self.reader_to(SeekTo::Timestamp { ts, track_id: self.track_id })?;
+            }
+            Seeking::FromStart => {
+                if stated.is_some_and(|end| secs > end) {
+                    return Err("past the end".into());
+                }
+                self.reader_to(SeekTo::Timestamp { ts: Timestamp::ZERO, track_id: self.track_id })?;
+            }
+            Seeking::Ogg => {
+                // The reader refuses the very end of the first stream and
+                // all past it: the next streams are found by reading on.
+                let t = stated.map_or(secs, |end| secs.min(end - MIN_LEAD_IN));
+                if self.reader_to(SeekTo::Time { time: reader_time(t)?, track_id: Some(self.track_id) }).is_err() {
+                    self.reopen()?;
+                }
+            }
+            Seeking::Matroska { .. } => {
+                // Ask for ever earlier until it lands early enough, or start
+                // over. A reader that has been sought keeps a packet of
+                // where it was: each try gets a new one.
+                self.reopen()?;
+                for back in [0.0, 1.0, 6.0, 30.0] {
+                    let to = secs - MIN_LEAD_IN - back;
+                    if to <= 0.0 {
+                        break;
+                    }
+                    let landed = self.format.seek(SeekMode::Accurate, SeekTo::Time { time: reader_time(to)?, track_id: Some(self.track_id) });
+                    let landed = landed.ok().and_then(|l| self.time_base?.calc_time(l.actual_ts));
+                    if landed.is_some_and(|l| l.as_secs_f64() <= secs - MIN_LEAD_IN / 2.0) {
+                        break;
+                    }
+                    self.reopen()?;
+                }
+            }
+        }
         self.decoder.reset();
         self.skip_until = Some(secs);
         Ok(())
     }
+
+    fn reader_to(&mut self, to: SeekTo) -> Result<(), String> {
+        self.format.seek(SeekMode::Accurate, to).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    /// Start over with a new reader and decoder.
+    fn reopen(&mut self) -> Result<(), String> {
+        let again = Source::open(&self.path)?;
+        *self = Source { info: self.info.clone(), ..again };
+        Ok(())
+    }
 }
+
+/// The least audio decoded before a seek's target by formats that say no
+/// more (`Source::lead_in`), in seconds: more than any packet's overlap.
+const MIN_LEAD_IN: f64 = 0.2;
+
+/// What an MPEG decoder needs before a seek's target, in frames of audio. A
+/// Layer 3 packet may use up to 511 bytes of the packets before it (255 in
+/// MPEG-2), which at 32 kbit/s, where a variable bitrate goes for a quiet
+/// moment, is nine of them, and overlaps with one more; symphonia backs up
+/// by at most three.
+const MPEG_LEAD_IN: usize = 14 * 1152;
 
 #[cfg(test)]
 mod tests {
@@ -755,5 +936,224 @@ mod seek_tests {
             }
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    /// ffmpeg's `src` (lavfi), encoded with `args`, in a file of its own.
+    fn make(name: &str, src: &str, args: &[&str]) -> Option<PathBuf> {
+        let p = std::env::temp_dir().join(format!("totems-seek-{}-{name}", std::process::id()));
+        let ok = std::process::Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", src])
+            .args(args)
+            .arg(&p)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            eprintln!("ffmpeg not found; skipping");
+        }
+        ok.then_some(p)
+    }
+
+    /// The most two decodes differ over the first `n` samples.
+    fn differ(a: &[f32], b: &[f32], n: usize) -> f32 {
+        a.iter().zip(b).take(n).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max)
+    }
+
+    /// Seeks in an IMA or Microsoft ADPCM WAV said they worked and then
+    /// decoded nothing: clicks ended playback and selections were silent.
+    #[test]
+    fn adpcm_seeks_land_on_the_frame() {
+        for codec in ["adpcm_ima_wav", "adpcm_ms"] {
+            let Some(p) = make(&format!("{codec}.wav"), "anoisesrc=color=pink:sample_rate=48000:duration=20:seed=7", &["-ac", "2", "-c:a", codec])
+            else {
+                return;
+            };
+            let full = decode(&p, None);
+            for t in [0.0, 0.01, 1.0, 13.7, 19.9] {
+                let s = (t * 48000.0f64).round() as usize * 2;
+                assert!(decode(&p, Some(t)) == full[s..], "{codec} seek {t}");
+            }
+            assert!(Source::open(&p).unwrap().seek(30.0).is_err(), "past the end");
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    /// A VBR MP3's quiet frames are so small that a loud one may draw on
+    /// nine packets before it; with three, up to 270 ms after a seek were
+    /// silent or wrong.
+    #[test]
+    fn vbr_mp3_is_right_from_a_seek_on() {
+        let Some(p) = make("sweep.mp3", "aevalsrc='0.4*sin(2*PI*(200*t+30*t*t))':d=20:s=48000", &["-q:a", "2"]) else { return };
+        let full = decode(&p, None);
+        for t in [0.0, 0.05, 0.2, 1.0, 4.6, 10.2, 19.4] {
+            let got = decode(&p, Some(t));
+            let s = (t * 48000.0f64).round() as usize;
+            assert_eq!(got.len(), full.len() - s, "seek {t}: length");
+            let err = differ(&got, &full[s..], got.len());
+            assert!(err <= 1e-6, "seek {t}: off by {err}");
+        }
+        let _ = std::fs::remove_file(p);
+    }
+
+    /// Matroska and WebM seeks landed up to 5 s late in ffmpeg's files.
+    #[test]
+    fn matroska_seeks_land_on_target() {
+        let src = "aevalsrc='0.4*sin(2*PI*(200*t+30*t*t))':d=20:s=44100";
+        let Some(flac) = make("a.mka", src, &["-c:a", "flac"]) else { return };
+        let full = decode(&flac, None);
+        for t in [0.0, 0.1, 1.0, 4.6, 10.2, 19.4] {
+            let s = (t * 44100.0f64).round() as usize;
+            assert!(decode(&flac, Some(t)) == full[s..], "FLAC seek {t}");
+        }
+        // Back again on the same reader (a loop's next pass, a click).
+        let mut s = Source::open(&flac).unwrap();
+        let mut buf = Vec::new();
+        for t in [15.0, 2.0, 2.0, 18.0] {
+            s.seek(t).unwrap();
+            let mut got = Vec::new();
+            while got.len() < 20_000 && s.next(&mut buf).is_some() {
+                got.extend_from_slice(&buf);
+            }
+            let at = (t * 44100.0f64) as usize;
+            assert!(got[..] == full[at..at + got.len()], "second seek, to {t}");
+        }
+        drop(s);
+        // Vorbis time stamps are whole milliseconds, so to 2 ms.
+        let Some(webm) = make("a.webm", src, &["-c:a", "libvorbis"]) else { return };
+        let full = decode(&webm, None).len() as i64;
+        for t in [0.0, 0.1, 1.0, 4.6, 10.2, 19.4] {
+            let off = decode(&webm, Some(t)).len() as i64 - (full - (t * 44100.0f64).round() as i64);
+            assert!(off.abs() <= 88, "Vorbis seek {t}: {off} frames out");
+        }
+        for p in [flac, webm] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    /// An MP3 with no Xing or VBRI header has its length guessed from its
+    /// first frames' bitrate, and stopped there: a 20 s file at 13.5 s.
+    #[test]
+    fn mp3_without_a_length_header_plays_whole() {
+        // Busy, then quiet: the guess comes out far too short.
+        let src = "anoisesrc=color=pink:sample_rate=48000:duration=20:seed=7,volume='if(lt(t,2),1,0.001)':eval=frame";
+        let Some(with) = make("xing.mp3", src, &["-q:a", "4"]) else { return };
+        let Some(without) = make("noxing.mp3", src, &["-q:a", "4", "-write_xing", "0", "-id3v2_version", "0"]) else { return };
+        let (a, b) = (decode(&with, None), decode(&without, None));
+        let s = Source::open(&without).unwrap();
+        assert!(s.info.frames.unwrap() < 17 * 48000, "the guess is short: {:?}", s.info.frames);
+        assert_eq!(s.seeking, Seeking::Mpeg { delay: 0, guessed: true });
+        assert_eq!(a.len(), 20 * 48000, "with a header it ends where the header says");
+        assert!(b.len() >= 20 * 48000, "only {} frames of 20 s", b.len());
+        // Seeks reach past the guess.
+        for t in [1.0, 17.0, 19.0] {
+            let got = decode(&without, Some(t));
+            let s = (t * 48000.0f64) as usize;
+            assert_eq!(got.len(), b.len() - s, "seek {t}");
+            assert!(differ(&got, &b[s..], got.len()) <= 1e-6, "seek {t}");
+        }
+        for p in [with, without] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    /// The streams after a chained Ogg's first play, but couldn't be sought
+    /// to; and once playing one, the first couldn't be gone back to.
+    #[test]
+    fn chained_ogg_seeks_into_every_link() {
+        let Some(one) = make("one.ogg", "aevalsrc='0.4*sin(2*PI*(200*t+90*t*t))':d=4:s=48000", &["-c:a", "libvorbis"]) else { return };
+        let bytes = std::fs::read(&one).unwrap();
+        let p = one.with_extension("chain.ogg");
+        std::fs::write(&p, [&bytes[..], &bytes[..], &bytes[..]].concat()).unwrap();
+        let full = decode(&p, None);
+        assert_eq!(full.len(), 3 * 4 * 48000);
+        for t in [1.0, 3.9, 4.0, 4.1, 7.0, 11.5] {
+            let got = decode(&p, Some(t));
+            let s = (t * 48000.0f64).round() as usize;
+            assert_eq!(got.len(), full.len() - s, "seek {t}");
+            assert!(differ(&got, &full[s..], got.len()) <= 1e-4, "seek {t}");
+        }
+        let mut s = Source::open(&p).unwrap();
+        let mut buf = Vec::new();
+        while s.next(&mut buf).is_some() {}
+        s.seek(1.0).unwrap();
+        s.next(&mut buf).unwrap();
+        assert!(differ(&buf, &full[48000..], buf.len()) <= 1e-4, "back from the last link");
+        drop(s);
+        for p in [one, p] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    /// Skipping a long way hands back empty buffers on the way, so whoever
+    /// is waiting can turn to something newer.
+    #[test]
+    fn a_long_skip_comes_in_slices() {
+        let Some(p) = make("long.wav", "sine=f=440:r=48000:d=600", &["-c:a", "adpcm_ima_wav"]) else { return };
+        let mut s = Source::open(&p).unwrap();
+        s.seek(590.0).unwrap();
+        let (mut buf, mut empty) = (Vec::new(), 0);
+        while s.next(&mut buf) == Some(1) && buf.is_empty() {
+            empty += 1;
+        }
+        assert!(empty > 10 && !buf.is_empty(), "{empty} slices, then {} samples", buf.len());
+        drop(s);
+        let _ = std::fs::remove_file(p);
+    }
+
+    /// Seeks against a plain decode of the same file, and what they cost:
+    /// `TOTEMS_AUDIO_LIST=files.txt cargo test --release bench_seek --
+    /// --ignored --nocapture` (one path per line). For each of four targets:
+    /// how much of the start is wrong (off by over 0.02), the frames missing
+    /// (or extra) at the end, and seek + first audio, median of 5.
+    #[test]
+    #[ignore]
+    fn bench_seek() {
+        let list = std::fs::read_to_string(std::env::var("TOTEMS_AUDIO_LIST").expect("set TOTEMS_AUDIO_LIST")).unwrap();
+        let (mut files, mut wrong) = (0, Vec::new());
+        for p in list.lines().map(PathBuf::from) {
+            let Ok(mut s) = Source::open(&p) else { continue };
+            let (mut buf, mut full, mut ch) = (Vec::new(), Vec::<f32>::new(), 1);
+            while let Some(c) = s.next(&mut buf) {
+                ch = c;
+                full.extend(buf.iter().step_by(c));
+            }
+            let rate = s.info.rate as f64;
+            let mut line = format!("{} {} ch{ch}, header {:?}, {} decoded:", p.file_name().unwrap().to_string_lossy(), s.info.codec, s.info.frames, full.len());
+            let mut worst = 0usize;
+            for frac in [0.05, 0.23, 0.51, 0.97] {
+                let at = (full.len() as f64 * frac) as usize;
+                let mut ms = Vec::new();
+                for _ in 0..5 {
+                    let mut s = Source::open(&p).unwrap();
+                    let t = std::time::Instant::now();
+                    if s.seek(at as f64 / rate).is_ok() {
+                        while s.next(&mut buf).is_some() && buf.is_empty() {}
+                    }
+                    ms.push(t.elapsed().as_secs_f64() * 1e3);
+                }
+                ms.sort_by(f64::total_cmp);
+                let mut s = Source::open(&p).unwrap();
+                if let Err(e) = s.seek(at as f64 / rate) {
+                    line += &format!(" | {frac}: failed ({e})");
+                    worst = usize::MAX;
+                    continue;
+                }
+                let mut got: Vec<f32> = Vec::new();
+                while let Some(c) = s.next(&mut buf) {
+                    got.extend(buf.iter().step_by(c));
+                }
+                let want = &full[at..];
+                let n = got.len().min(want.len()).min(12_000);
+                let bad = (0..n).rev().find(|&i| (got[i] - want[i]).abs() > 0.02).map_or(0, |i| i + 1);
+                worst = worst.max(if got.is_empty() { usize::MAX } else { bad });
+                line += &format!(" | {frac}: {:.1} ms wrong, {:+} frames, {:.2} ms", bad as f64 / rate * 1e3, got.len() as i64 - want.len() as i64, ms[2]);
+            }
+            files += 1;
+            if worst > 0 {
+                wrong.push(worst as f64 / rate * 1e3);
+            }
+            println!("{line}");
+        }
+        wrong.sort_by(f64::total_cmp);
+        println!("{files} files, {} with a wrong start; ms wrong: median {:?}, most {:?}", wrong.len(), wrong.get(wrong.len() / 2), wrong.last());
     }
 }

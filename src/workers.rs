@@ -7,7 +7,8 @@ use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 type Repaint = Arc<dyn Fn() + Send + Sync>;
 
@@ -117,8 +118,33 @@ pub struct Wave {
     pub peaks: RwLock<Vec<(f32, f32)>>,
     pub block: RwLock<usize>,
     pub expected_blocks: RwLock<Option<usize>>,
+    /// Long files: the same, `FINE` times finer, for a zoomed view. Empty
+    /// for the rest: a close-up of a short file is read in no time.
+    pub fine: RwLock<Vec<(f32, f32)>>,
+    /// The frames there were, once `done`: a header can claim more or fewer.
+    pub frames: AtomicU64,
     pub done: AtomicBool,
     pub failed: AtomicBool,
+}
+
+impl Wave {
+    fn new() -> Self {
+        Self {
+            peaks: RwLock::new(Vec::new()),
+            block: RwLock::new(256),
+            expected_blocks: RwLock::new(None),
+            fine: RwLock::new(Vec::new()),
+            frames: AtomicU64::new(0),
+            done: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+        }
+    }
+
+    /// The file's length in frames as read to its end, once it has been.
+    pub fn read_frames(&self) -> Option<u64> {
+        let done = self.done.load(Ordering::Acquire) && !self.failed.load(Ordering::Relaxed);
+        done.then(|| self.frames.load(Ordering::Relaxed)).filter(|&n| n > 0)
+    }
 }
 
 pub struct Waves {
@@ -169,13 +195,7 @@ impl Waves {
                 return w;
             }
         }
-        let w = Arc::new(Wave {
-            peaks: RwLock::new(Vec::new()),
-            block: RwLock::new(256),
-            expected_blocks: RwLock::new(None),
-            done: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
-        });
+        let w = Arc::new(Wave::new());
         c.push_back((path.to_path_buf(), stamp, w.clone()));
         while c.len() > 64 {
             c.pop_front();
@@ -189,6 +209,12 @@ impl Waves {
 /// count (~4096 blocks), but a header can lie: past this, pairs of peaks
 /// merge and the block doubles, so memory and per-frame drawing stay bounded.
 const MAX_PEAKS: usize = 8192;
+
+/// How many blocks of `Wave::fine` make one of `Wave::peaks`, and the least
+/// frames in one of those for a file to have them: about 95 s at 44.1 kHz.
+/// They are 520 KB a file, 1 MB at most (a header that undercounts).
+pub const FINE: usize = 16;
+const FINE_FROM: usize = 1024;
 
 /// (min, max) of `x`, and of 0: a block's range always includes silence.
 /// Written as 16 lanes of compare-and-select so it vectorises; NaN is
@@ -228,25 +254,48 @@ fn compute(
         Some(f) if f > 0 => ((f / 4096) as usize).max(16),
         _ => 256,
     };
+    let per = if block >= FINE_FROM { FINE } else { 1 };
+    block -= block % per;
+    let expected = src.info.frames.map(|f| (f as usize).div_ceil(block));
     *wave.block.write() = block;
-    *wave.expected_blocks.write() = src.info.frames.map(|f| (f as usize).div_ceil(block));
+    *wave.expected_blocks.write() = expected;
+    if per > 1 {
+        *wave.fine.write() = Vec::with_capacity(expected.unwrap_or(0).min(MAX_PEAKS) * per);
+    }
     let mut buf = Vec::new();
     let mut local: Vec<(f32, f32)> = Vec::new();
+    // Read a unit at a time: a block of `fine` if it's kept (`per` of them
+    // add up to one of `peaks`), or else a block.
+    let mut unit = block / per;
+    let mut fine: Vec<(f32, f32)> = Vec::new();
+    let (mut sum, mut units) = ((0f32, 0f32), 0usize);
+    let mut frames = 0u64;
     let (mut lo, mut hi, mut n) = (0f32, 0f32, 0usize);
     let mut packets = 0usize;
     let mut published = 0usize;
     let mut last_flush = std::time::Instant::now();
     while let Some(ch) = src.next(&mut buf) {
         let mut rest = &buf[..buf.len() / ch * ch];
+        frames += (rest.len() / ch) as u64;
         while !rest.is_empty() {
-            let take = (block - n).min(rest.len() / ch);
+            let take = (unit - n).min(rest.len() / ch);
             let (seg, tail) = rest.split_at(take * ch);
             rest = tail;
             let (a, b) = min_max(seg);
             lo = lo.min(a);
             hi = hi.max(b);
             n += take;
-            if n == block {
+            if n == unit && per > 1 {
+                fine.push((lo, hi));
+                sum = (sum.0.min(lo), sum.1.max(hi));
+                units += 1;
+                (lo, hi, n) = (0.0, 0.0, 0);
+                if units == per {
+                    (lo, hi, n) = (sum.0, sum.1, unit);
+                    (sum, units) = ((0.0, 0.0), 0);
+                }
+            }
+            if n == unit {
                 local.push((lo, hi));
                 lo = 0.0;
                 hi = 0.0;
@@ -257,14 +306,27 @@ fn compute(
                     p.extend(local.drain(..));
                     if p.len() % 2 == 1 {
                         // The odd last block carries on as half a new one.
-                        (lo, hi) = p.pop().unwrap_or_default();
-                        n = block;
+                        let half = p.pop().unwrap_or_default();
+                        if per > 1 {
+                            (sum, units) = (half, per / 2);
+                        } else {
+                            (lo, hi) = half;
+                            n = block;
+                        }
                     }
-                    let merged: Vec<(f32, f32)> =
-                        p.chunks_exact(2).map(|c| (c[0].0.min(c[1].0), c[0].1.max(c[1].1))).collect();
-                    *p = merged;
+                    let merged = |p: &[(f32, f32)]| -> Vec<(f32, f32)> {
+                        p.chunks_exact(2).map(|c| (c[0].0.min(c[1].0), c[0].1.max(c[1].1))).collect()
+                    };
+                    *p = merged(&p);
                     published = p.len();
+                    if per > 1 {
+                        // Always whole blocks' worth here, so an even number.
+                        let mut f = wave.fine.write();
+                        f.append(&mut fine);
+                        *f = merged(&f);
+                    }
                     block *= 2;
+                    unit *= 2;
                     *wave.block.write() = block;
                     *wave.expected_blocks.write() = None; // header was wrong
                 }
@@ -278,10 +340,24 @@ fn compute(
             if last_flush.elapsed().as_millis() > 40 {
                 published += local.len();
                 wave.peaks.write().extend(local.drain(..));
+                if per > 1 {
+                    wave.fine.write().append(&mut fine);
+                }
                 last_flush = std::time::Instant::now();
                 repaint();
             }
         }
+    }
+    if per > 1 {
+        if n > 0 {
+            fine.push((lo, hi));
+        }
+        let mut f = wave.fine.write();
+        f.append(&mut fine);
+        f.shrink_to_fit();
+        drop(f);
+        // The last block is what's left over in units.
+        (lo, hi, n) = (lo.min(sum.0), hi.max(sum.1), n + units);
     }
     if n > 0 {
         local.push((lo, hi));
@@ -289,6 +365,7 @@ fn compute(
     let mut p = wave.peaks.write();
     p.extend(local);
     *wave.expected_blocks.write() = Some(p.len());
+    wave.frames.store(frames, Ordering::Relaxed);
     wave.done.store(true, Ordering::Release);
     true
 }
@@ -308,19 +385,23 @@ pub struct DetailKey {
 type Peaks = Arc<Vec<(f32, f32)>>;
 
 /// Peaks for the zoomed-in waveform. The overview (`Wave`) holds about
-/// 4,096 blocks for the whole file, far too few once a part of it fills
-/// the strip, so the part in view is decoded again at the strip's own
-/// resolution. One at a time, latest wins, off the UI thread.
+/// 4,096 blocks for the whole file, 65,536 if it's a long one: too few once
+/// a small part of it fills the strip, so the part in view is decoded again
+/// at the strip's own resolution. One at a time, latest wins, off the UI
+/// thread.
 pub struct Details {
     ready: Mutex<Option<(DetailKey, Peaks)>>,
     asked: Mutex<Option<DetailKey>>,
+    /// The last one couldn't be read (the file is locked, or gone): how many
+    /// tries that makes, and when to have the next.
+    failed: Mutex<Option<(DetailKey, u32, Instant)>>,
     tx: crossbeam_channel::Sender<DetailKey>,
 }
 
 impl Details {
     pub fn new(repaint: Repaint) -> Arc<Self> {
         let (tx, rx) = crossbeam_channel::unbounded::<DetailKey>();
-        let me = Arc::new(Self { ready: Mutex::new(None), asked: Mutex::new(None), tx });
+        let me = Arc::new(Self { ready: Mutex::new(None), asked: Mutex::new(None), failed: Mutex::new(None), tx });
         let weak = Arc::downgrade(&me);
         std::thread::Builder::new()
             .name("wavezoom".into())
@@ -329,10 +410,22 @@ impl Details {
                     while let Ok(k) = rx.try_recv() {
                         key = k;
                     }
-                    // None: a newer request came in; that one is next.
-                    let Some(peaks) = detail(&key, &rx) else { continue };
+                    let got = detail(&key, &rx);
                     let Some(me) = weak.upgrade() else { return };
-                    *me.ready.lock() = Some((key, Arc::new(peaks)));
+                    match got {
+                        Ok(peaks) => {
+                            *me.failed.lock() = None;
+                            *me.ready.lock() = Some((key, Arc::new(peaks)));
+                        }
+                        Err(NoDetail::Unreadable) => {
+                            let mut f = me.failed.lock();
+                            let tries = f.take().filter(|(k, ..)| *k == key).map_or(0, |(_, n, _)| n) + 1;
+                            // 1 s, 2, 4... up to 32 s apart.
+                            let wait = Duration::from_secs(1 << (tries - 1).min(5));
+                            *f = Some((key, tries, Instant::now() + wait));
+                        }
+                        Err(NoDetail::Superseded) => continue, // the newer one is next
+                    }
                     repaint();
                 }
             })
@@ -349,24 +442,48 @@ impl Details {
             return Some(p.clone());
         }
         let mut asked = self.asked.lock();
-        if asked.as_ref() != Some(key) {
+        if asked.as_ref() != Some(key) || self.retry_in(key).is_some_and(|d| d.is_zero()) {
+            if let Some((k, _, next)) = &mut *self.failed.lock()
+                && k == key
+            {
+                *next = Instant::now() + Duration::from_secs(3600); // asked for: not again until it fails
+            }
             *asked = Some(key.clone());
             let _ = self.tx.send(key.clone());
         }
         None
     }
+
+    /// If `key` couldn't be read: how long until `get` has another try. Look
+    /// again then.
+    pub fn retry_in(&self, key: &DetailKey) -> Option<Duration> {
+        let failed = self.failed.lock();
+        failed.as_ref().filter(|(k, ..)| k == key).map(|(_, _, next)| next.saturating_duration_since(Instant::now()))
+    }
 }
 
-/// Decode `key`'s frames into its bins. None if a newer request arrived.
-/// A file that won't open or seek gives silence (the overview already
-/// says "No preview").
-fn detail(key: &DetailKey, rx: &crossbeam_channel::Receiver<DetailKey>) -> Option<Vec<(f32, f32)>> {
+/// Why there is no close-up.
+#[derive(PartialEq, Debug)]
+enum NoDetail {
+    /// A newer request came in.
+    Superseded,
+    /// The file won't open or seek, or stops well short of the part asked
+    /// for: the overview shows more than that would.
+    Unreadable,
+}
+
+/// Decode `key`'s frames into its bins.
+fn detail(key: &DetailKey, rx: &crossbeam_channel::Receiver<DetailKey>) -> Result<Vec<(f32, f32)>, NoDetail> {
     let len = key.to.saturating_sub(key.from);
     let bins = key.bins.min(len as usize);
     let mut out = vec![(0f32, 0f32); bins];
-    let Ok(mut src) = Source::open(&key.path) else { return Some(out) };
-    if bins == 0 || src.info.rate == 0 || src.seek(key.from as f64 / src.info.rate as f64).is_err() {
-        return Some(out);
+    if bins == 0 {
+        return Ok(out);
+    }
+    let mut src = Source::open(&key.path).map_err(|_| NoDetail::Unreadable)?;
+    let rate = src.info.rate as u64;
+    if rate == 0 || src.seek(key.from as f64 / rate as f64).is_err() {
+        return Err(NoDetail::Unreadable);
     }
     let mut buf = Vec::new();
     let (mut pos, mut packets) = (0u64, 0usize);
@@ -387,10 +504,11 @@ fn detail(key: &DetailKey, rx: &crossbeam_channel::Receiver<DetailKey>) -> Optio
         }
         packets += 1;
         if packets.is_multiple_of(32) && !rx.is_empty() {
-            return None;
+            return Err(NoDetail::Superseded);
         }
     }
-    Some(out)
+    // A damaged file may end a few packets sooner than it was read to.
+    if pos == 0 || pos + rate / 10 < len { Err(NoDetail::Unreadable) } else { Ok(out) }
 }
 
 #[cfg(test)]
@@ -437,8 +555,103 @@ mod tests {
         // Past the end, and a file that isn't there: silence, no panic.
         let got = detail(&DetailKey { from: 4700, to: 5200, bins: 5, ..key.clone() }, &rx).unwrap();
         assert_eq!((v(got[0].1), v(got[4].1)), (4799, 0));
-        let gone = detail(&DetailKey { path: p.with_extension("none"), ..key }, &rx).unwrap();
-        assert!(gone.iter().all(|x| *x == (0.0, 0.0)));
+        let gone = detail(&DetailKey { path: p.with_extension("none"), ..key }, &rx);
+        assert_eq!(gone, Err(NoDetail::Unreadable));
+        let _ = std::fs::remove_file(p);
+    }
+
+    /// A file locked or unplugged when a close-up was wanted got a flat
+    /// line for one, for good. It gets none, and another try.
+    #[test]
+    fn a_close_up_that_cannot_be_read_is_tried_again() {
+        crate::indexer::sweep_test_temp();
+        let p = std::env::temp_dir().join(format!("totems-detail-lock-{}.wav", std::process::id()));
+        let (away, frames) = (p.with_extension("away"), 48_000);
+        saw_wav(&p, 1.0);
+        std::fs::rename(&p, &away).unwrap();
+        let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let m = made.clone();
+        let d = Details::new(Arc::new(move || _ = m.fetch_add(1, Ordering::SeqCst)));
+        let key = DetailKey { path: p.clone(), stamp: (0, 0), from: 0, to: frames, bins: 100 };
+        let t = Instant::now();
+        while made.load(Ordering::SeqCst) == 0 {
+            assert!(d.get(&key).is_none() && t.elapsed().as_secs() < 5);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(d.get(&key).is_none(), "no flat line");
+        let wait = d.retry_in(&key).expect("another try");
+        assert!(wait > Duration::from_millis(500) && wait <= Duration::from_secs(1), "{wait:?}");
+        std::fs::rename(&away, &p).unwrap();
+        while d.get(&key).is_none() {
+            assert!(t.elapsed().as_secs() < 5, "never recovered");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(d.retry_in(&key).is_none());
+        assert_eq!(made.load(Ordering::SeqCst), 2, "one try a second, not one a frame");
+        let _ = std::fs::remove_file(p);
+    }
+
+    /// The finer level of a long file holds what's in the file, adds up to
+    /// the overview, and survives a header that undercounts; a short file
+    /// has none, and its overview is as it was.
+    #[test]
+    fn long_files_get_finer_peaks_too() {
+        crate::indexer::sweep_test_temp();
+        let p = std::env::temp_dir().join(format!("totems-fine-{}.wav", std::process::id()));
+        let read = |p: &Path| {
+            let wave = Wave::new();
+            let (_tx, rx) = crossbeam_channel::unbounded();
+            let repaint: Repaint = Arc::new(|| {});
+            assert!(compute(p, &wave, &rx, &repaint));
+            wave
+        };
+        let naive = |x: &[f32], block: usize| x.chunks(block).map(min_max).collect::<Vec<_>>();
+        let decoded = |p: &Path| {
+            let (mut s, mut buf, mut x) = (Source::open(p).unwrap(), Vec::new(), Vec::new());
+            while s.next(&mut buf).is_some() {
+                x.extend_from_slice(&buf);
+            }
+            x
+        };
+        // 100.013 s: neither level comes out even.
+        saw_wav(&p, 100.013);
+        let (wave, x) = (read(&p), decoded(&p));
+        let block = *wave.block.read();
+        assert!(block >= FINE_FROM && block.is_multiple_of(FINE), "{block}");
+        assert_eq!(*wave.fine.read(), naive(&x, block / FINE));
+        assert_eq!(*wave.peaks.read(), naive(&x, block));
+        assert!((4096..4200).contains(&wave.peaks.read().len()));
+        assert_eq!(wave.read_frames(), Some(x.len() as u64));
+        // Just short of having one.
+        saw_wav(&p, 87.0);
+        let (wave, x) = (read(&p), decoded(&p));
+        assert!(wave.fine.read().is_empty());
+        assert_eq!(*wave.block.read(), x.len() / 4096);
+        assert_eq!(*wave.peaks.read(), naive(&x, x.len() / 4096));
+        let _ = std::fs::remove_file(&p);
+
+        // A FLAC whose header states 100 s of its 420: halved twice.
+        let p = p.with_extension("flac");
+        let ok = std::process::Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "aevalsrc='0.4*sin(2*PI*(0.02*t*t))':d=420:s=48000", "-c:a", "flac"])
+            .arg(&p)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            eprintln!("ffmpeg not found; skipping the rest");
+            return;
+        }
+        let mut b = std::fs::read(&p).unwrap();
+        let v = u64::from_be_bytes(b[18..26].try_into().unwrap());
+        b[18..26].copy_from_slice(&((v & !((1u64 << 36) - 1)) | 4_800_000).to_be_bytes());
+        std::fs::write(&p, b).unwrap();
+        let (wave, x) = (read(&p), decoded(&p));
+        assert_eq!(x.len(), 420 * 48000);
+        let block = *wave.block.read();
+        assert_eq!(block, 4_800_000 / 4096 / FINE * FINE * 4);
+        assert_eq!(*wave.fine.read(), naive(&x, block / FINE));
+        assert_eq!(*wave.peaks.read(), naive(&x, block));
+        assert_eq!(wave.read_frames(), Some(x.len() as u64));
         let _ = std::fs::remove_file(p);
     }
 
@@ -479,13 +692,7 @@ mod tests {
         v = (v & !((1u64 << 36) - 1)) | 16;
         b[18..26].copy_from_slice(&v.to_be_bytes());
         std::fs::write(&p, b).unwrap();
-        let wave = Wave {
-            peaks: RwLock::new(Vec::new()),
-            block: RwLock::new(256),
-            expected_blocks: RwLock::new(None),
-            done: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
-        };
+        let wave = Wave::new();
         let (_tx, rx) = crossbeam_channel::unbounded();
         let repaint: Repaint = Arc::new(|| {});
         assert!(compute(&p, &wave, &rx, &repaint));
@@ -535,18 +742,12 @@ mod tests {
             n += buf.len();
         }
         let decode = t.elapsed();
-        let wave = Wave {
-            peaks: RwLock::new(Vec::new()),
-            block: RwLock::new(256),
-            expected_blocks: RwLock::new(None),
-            done: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
-        };
+        let wave = Wave::new();
         let (_tx, rx) = crossbeam_channel::unbounded();
         let repaint: Repaint = Arc::new(|| {});
         let t = std::time::Instant::now();
         assert!(compute(&p, &wave, &rx, &repaint));
-        println!("decode only {decode:?} ({n} samples); waveform {:?}, {} peaks", t.elapsed(), wave.peaks.read().len());
+        println!("decode only {decode:?} ({n} samples); waveform {:?}, {} peaks, {} fine", t.elapsed(), wave.peaks.read().len(), wave.fine.read().len());
     }
 
     #[test]
@@ -593,13 +794,7 @@ mod tests {
     }
 
     fn fresh() -> Arc<Wave> {
-        Arc::new(Wave {
-            peaks: RwLock::new(Vec::new()),
-            block: RwLock::new(256),
-            expected_blocks: RwLock::new(None),
-            done: AtomicBool::new(false),
-            failed: AtomicBool::new(false),
-        })
+        Arc::new(Wave::new())
     }
 
     /// B33: a waveform request skipped by "latest wins" stayed cached,

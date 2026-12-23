@@ -8,7 +8,8 @@ use crate::player::{MAX_DB, MIN_DB, Player, State};
 use crate::playlist::{Playlist, Playlists};
 use crate::query::{Options, Query, SortKey, mentions_playlist, search_in};
 use crate::selection::{MAX_COPY, Multi, clipboard_text};
-use crate::workers::{DetailKey, Details, InfoCache, Waves};
+use crate::spectrum::{self, Spectrum};
+use crate::workers::{DetailKey, Details, FINE, InfoCache, Waves};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Event, FontFamily, FontId, Key, Layout, Modifiers, RichText, Sense,
     Stroke, TextFormat, Vec2, text::LayoutJob,
@@ -21,6 +22,8 @@ use std::time::Duration;
 
 pub const APP_NAME: &str = "Totems";
 const ROW_H: f32 = 19.0;
+/// The headings above the rows.
+const HEAD_H: f32 = 22.0;
 /// Path, Length, Size and Date are a touch smaller than Name (13).
 const SUB_FONT: f32 = 12.0;
 
@@ -60,6 +63,11 @@ pub struct Config {
     pub output_device: Option<crate::player::OutDevice>,
     /// Dark theme: the colours from before 2026-11-26 (View › Classic Dark).
     pub classic_dark: bool,
+    /// The spectrum analyser above the waveform (View › Spectrum).
+    pub spectrum: bool,
+    /// [Liam] How high the analyser was dragged to, in points (its top edge
+    /// is a handle). None: 4:1 like the reference (`spectrum::rows_above`).
+    pub spectrum_h: Option<f32>,
 }
 
 /// A bookmarked folder and its key: 1–9, or 10 for Ctrl+0.
@@ -95,6 +103,8 @@ impl Config {
             playlist_dir: None,
             output_device: None,
             classic_dark: false,
+            spectrum: false,
+            spectrum_h: None,
         }
     }
 }
@@ -129,6 +139,8 @@ fn load_config(text: &str) -> Config {
             playlist_dir: field(&fields, "playlist_dir").unwrap_or_default(),
             output_device: field(&fields, "output_device").unwrap_or_default(),
             classic_dark: field(&fields, "classic_dark").unwrap_or_default(),
+            spectrum: field(&fields, "spectrum").unwrap_or_default(),
+            spectrum_h: field(&fields, "spectrum_h").unwrap_or_default(),
         }
     });
     // B42: a NaN volume stuck in the playback glide; a huge one clipped.
@@ -423,6 +435,14 @@ fn list_geom(view_h: f32, total_rows: usize) -> (usize, usize) {
     (view_rows, max_top)
 }
 
+/// The spacer row after the last result. egui gives a row without a cell no
+/// height, and then the list stopped that much too early: at its end the last
+/// result was cut off.
+fn blank_row(mut row: egui_extras::TableRow<'_, '_>) {
+    row.set_hovered(false);
+    row.col(|_| {});
+}
+
 /// The list's own scroll bar: always visible, thin, and moving in whole rows.
 /// Handle top y and length for a track starting at `track_top`.
 fn bar_handle(track_top: f32, track_h: f32, top: usize, max_top: usize, view_rows: usize, total_rows: usize) -> (f32, f32) {
@@ -502,12 +522,32 @@ impl WaveView {
     }
 
     /// Playback went from `before` to `now` (fractions of the file): if
-    /// that took it off the right edge, the view turns the page. A view
-    /// moved elsewhere by hand stays put.
+    /// that took it out of view, off the right edge or, as a loop or a seek
+    /// goes back, the left, the view turns the page. A view moved elsewhere
+    /// by hand stays put.
     fn following(self, before: f64, now: f64) -> Self {
-        let end = self.start + 1.0 / self.zoom;
-        if self.zoom > 1.0 && before >= self.start && before < end && now >= end { self.with_start(now) } else { self }
+        let in_view = |f: f64| (self.start..self.start + 1.0 / self.zoom).contains(&f);
+        if self.zoom > 1.0 && in_view(before) && !in_view(now) { self.with_start(now) } else { self }
     }
+
+    /// The blocks column `x` of `cols` stands for, when the file is
+    /// `blocks` of them long.
+    fn blocks_at(&self, x: usize, cols: usize, blocks: f64) -> std::ops::Range<usize> {
+        let b = |x: usize| (self.at(x as f64 / cols as f64) * blocks) as usize;
+        let from = b(x);
+        from..b(x + 1).max(from + 1)
+    }
+}
+
+/// The selection `a`..`b` (seconds of a file `len` long), made at least one
+/// sample long: between two samples there is nothing to play or export.
+fn at_least_a_sample(a: f64, b: f64, rate: u32, len: f64) -> (f64, f64) {
+    let one = 1.0 / rate.max(1) as f64;
+    if b - a >= one {
+        return (a, b);
+    }
+    let a = a.min(len - one).max(0.0);
+    (a, a + one)
 }
 
 /// Whether the app's shortcuts may use the keyboard this frame: not while
@@ -666,6 +706,9 @@ struct Palette {
     /// `scroll_track`). Dark: #1B1B1B, darker than everything it frames.
     /// `status_bg` is left for the entry boxes in dialogs.
     frame_bg: Color32,
+    /// [Liam] The strip between the search box and the headings, across the
+    /// box's width. Dark: the box's and the list's #2B2B2B; else the frame's.
+    search_gap: Color32,
     /// The one blue: the waveform not yet played, the list's ▶ marker,
     /// search matches (without a bold face) and the waveform selection.
     accent: Color32,
@@ -729,6 +772,7 @@ const LIGHT: Palette = Palette {
     sel_border: Color32::from_rgb(0x99, 0xD1, 0xFF),
     status_bg: Color32::from_rgb(0xF0, 0xF0, 0xF0),
     frame_bg: Color32::from_rgb(0xF0, 0xF0, 0xF0),
+    search_gap: Color32::from_rgb(0xF0, 0xF0, 0xF0),
     accent: Color32::from_rgb(0x00, 0x78, 0xD7),
     wave_played: Color32::from_rgb(0xA8, 0xB4, 0xC2),
     wave_out: Color32::from_rgb(0xD6, 0xDA, 0xDF),
@@ -760,6 +804,7 @@ const DARK: Palette = Palette {
     sel_border: Color32::from_rgb(0x2F, 0x6E, 0xA8),
     status_bg: Color32::from_rgb(0x2B, 0x2B, 0x2B),
     frame_bg: Color32::from_rgb(0x1B, 0x1B, 0x1B),
+    search_gap: Color32::from_rgb(0x2B, 0x2B, 0x2B),
     accent: Color32::from_rgb(0x3A, 0x9B, 0xEF),
     wave_played: Color32::from_rgb(0x55, 0x60, 0x6C),
     wave_out: Color32::from_rgb(0x3A, 0x3E, 0x43),
@@ -843,7 +888,7 @@ pub struct App {
     /// zoom up (Ctrl), slide (Shift).
     wave_wheel: [f32; 3],
     /// Where playback was when the waveform was last drawn, as a fraction
-    /// of the file: the view follows when it runs off the right edge.
+    /// of the file: the view follows when it runs out of view.
     wave_last_frac: f64,
     /// Transient message for the status bar.
     notice: Option<Notice>,
@@ -878,6 +923,9 @@ pub struct App {
     shuffle_played: std::collections::HashSet<PathBuf>,
     shuffle_for: Vec<String>,
     shuffle_rng: u64,
+    /// The playing file was taken out of the playlist in view: its Load, the
+    /// playlists, and the row its place now is, to go on from when it ends.
+    removed_playing: Option<(u64, Vec<String>, usize)>,
     /// Playlists, as edited (saved in the background by `pl_io`).
     pls: Arc<Playlists>,
     pl_io: crate::playlist::Io,
@@ -902,7 +950,11 @@ pub struct App {
     playlist_input: String,
     /// The selected row's Name cell on screen (where Ctrl+P's menu opens).
     sel_rect: Option<egui::Rect>,
+    /// The search box's outline, for the strip under it (`Palette::search_gap`).
+    search_outline: Option<egui::Rect>,
     window_focused: bool,
+    /// The spectrum analyser while it's switched on.
+    spectrum: Option<Box<Spectrum>>,
 }
 
 /// A row taken out of a playlist: where it was, to put it back.
@@ -1003,6 +1055,7 @@ impl App {
             shuffle_for: Vec::new(),
             // Any odd number will do: a different order each run.
             shuffle_rng: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1,
+            removed_playing: None,
             pls: Arc::new(Playlists { dir: pl_dir, lists: Vec::new() }),
             pl_io,
             pl_gen: 0,
@@ -1017,7 +1070,9 @@ impl App {
             out_devices_frame: 0,
             playlist_input: String::new(),
             sel_rect: None,
+            search_outline: None,
             window_focused: true,
+            spectrum: None,
             cfg,
         }
     }
@@ -1240,13 +1295,17 @@ impl App {
         // Each ending is seen once, setting on or off: switching it on
         // later doesn't jump on from a file that ended long ago.
         self.advanced_gen = cur.load_gen;
+        let removed = self.removed_playing.take();
         // Moving on would drop a selection of several rows.
         let in_pl = !self.res_lists.is_empty();
         let (shuffle, loop_pl) = (in_pl && self.cfg.shuffle_playlist, in_pl && self.cfg.loop_playlist);
         if !(self.cfg.autoplay_next || shuffle || loop_pl) || self.cfg.looping || !self.multi.is_empty() {
             return;
         }
-        self.next_fails = if self.player.error().is_some() { self.next_fails + 1 } else { 0 };
+        // A file with no audio in it ends without an error. Round and round
+        // a playlist of nothing else, it never stopped.
+        let failed = self.player.error().is_some() || self.player.played_nothing();
+        self.next_fails = if failed { self.next_fails + 1 } else { 0 };
         if self.next_fails >= MAX_NEXT_FAILS {
             self.next_fails = 0;
             self.notice = Some(Notice::error(format!("Autoplay Next stopped: {MAX_NEXT_FAILS} files in a row wouldn't play")));
@@ -1254,8 +1313,13 @@ impl App {
         }
         let row = self.res_index.as_ref().and_then(|ix| row_of(ix, &self.results, &cur.path));
         let n = self.results.len();
-        let next = match row.filter(|_| cur.end.is_none() && (shuffle || loop_pl)) {
-            Some(r) if shuffle => {
+        // The row that follows. The file is not in these results: the one
+        // that took its place, if it was taken out of this playlist.
+        let after = row.map(|r| r + 1).or_else(|| {
+            removed.filter(|(load, lists, _)| *load == cur.load_gen && *lists == self.res_lists).map(|(_, _, r)| r)
+        });
+        let next = match after.filter(|_| cur.end.is_none()) {
+            Some(_) if shuffle => {
                 if self.shuffle_for != self.res_lists {
                     self.shuffle_for = self.res_lists.clone();
                     self.shuffle_played.clear();
@@ -1268,14 +1332,16 @@ impl App {
                 x ^= x << 17;
                 self.shuffle_rng = x;
                 let (next, again) =
-                    shuffled_row(r, n, loop_pl, |i| self.entry_path(i).is_some_and(|p| self.shuffle_played.contains(&p)), x);
-                if again {
+                    shuffled_row(row, n, loop_pl, |i| self.entry_path(i).is_some_and(|p| self.shuffle_played.contains(&p)), x);
+                // The round is over, whether another follows by itself or
+                // the next file to be started begins one.
+                if again || next.is_none() {
                     self.shuffle_played.clear();
                 }
                 next
             }
-            Some(r) => Some(if r + 1 < n { r + 1 } else { 0 }),
-            None => next_row(row, cur.end.is_some(), n),
+            Some(after) => next_row(after, loop_pl, n),
+            None => None, // elsewhere, or a selection was auditioned
         };
         if let Some(next) = next {
             self.select(next, true, false);
@@ -1382,6 +1448,13 @@ impl App {
         self.pl_undo.push(undo);
         if self.pl_undo.len() > 100 {
             self.pl_undo.remove(0);
+        }
+        if let Some(cur) = self.player.current.as_ref().filter(|c| c.path == path) {
+            self.removed_playing = Some((cur.load_gen, self.res_lists.clone(), row));
+        } else if let Some((_, _, at)) = &mut self.removed_playing
+            && row < *at
+        {
+            *at -= 1;
         }
         // Its neighbour takes the selection, as it moves into its row.
         self.multi.clear();
@@ -1785,6 +1858,9 @@ impl App {
                 }
             }
         }
+        if consume_m(Modifiers::COMMAND, Key::E) {
+            self.cfg.spectrum = !self.cfg.spectrum;
+        }
         if consume_m(Modifiers::COMMAND, Key::F) || consume(Key::F3) || consume_m(Modifiers::COMMAND, Key::L) {
             self.list_focus = false;
             select_all(ctx, search_id, &self.query);
@@ -1860,6 +1936,13 @@ impl App {
                 if ui
                     .add_enabled(dark, egui::Checkbox::new(&mut self.cfg.classic_dark, "Classic Dark"))
                     .on_hover_text("The earlier dark colours: one grey for the list, search box and waveform.")
+                    .clicked()
+                {
+                    ui.close();
+                }
+                if ui
+                    .checkbox(&mut self.cfg.spectrum, "Spectrum")
+                    .on_hover_text("A spectrum analyser above the waveform, of what's playing. Ctrl+E.")
                     .clicked()
                 {
                     ui.close();
@@ -2036,7 +2119,12 @@ impl App {
         // frame. One blank spacer row after the last lets the last real row
         // sit fully in view with the top still on a row boundary.
         let total_rows = results.len() + 1;
-        let view_h = self.list_rect.map_or(0.0, |r| r.height());
+        // The spectrum analyser covers the bottom of the list (`spectrum_ui`):
+        // the rows end where it starts, so each can be scrolled into view.
+        let area = ui.available_rect_before_wrap();
+        let room = Vec2::new(area.width(), area.height() - HEAD_H);
+        let above = self.spectrum.as_ref().and_then(|_| spectrum::rows_above(room, ROW_H, self.cfg.spectrum_h)).map(|rows| rows as f32 * ROW_H);
+        let view_h = above.or(self.list_rect.map(|r| r.height())).unwrap_or(0.0);
         let mut top =
             list_top_row(self.list_offset, view_h, total_rows, std::mem::take(&mut self.list_wheel_rows), self.scroll_to.take());
         let (view_rows, max_top) = list_geom(view_h, total_rows);
@@ -2046,7 +2134,6 @@ impl App {
         // window, flush against the black border that ends the last column
         // (`list_border_x`). egui's own bar is hidden: it can't be outlined,
         // and ours moves in whole rows by construction.
-        let area = ui.available_rect_before_wrap();
         let ppp = ui.ctx().pixels_per_point();
         let border_x = list_border_x(area.right());
         // Right edge of the border's physical pixel.
@@ -2054,7 +2141,7 @@ impl App {
         // The last heading's outline (the border) sits half a column gap
         // past its cell, so the table stops that much short of it.
         let table_rect = egui::Rect::from_min_max(area.min, egui::pos2(border_x - ui.spacing().item_spacing.x * 0.5, area.bottom()));
-        let track = self.list_rect.map(|b| egui::Rect::from_min_max(egui::pos2(bar_left, b.top()), egui::pos2(area.right(), b.bottom())));
+        let track = self.list_rect.map(|b| egui::Rect::from_min_max(egui::pos2(bar_left, b.top()), area.max));
         let mut bar_hovered = false;
         if let Some(track) = track {
             let resp = ui.interact(track, ui.scope_id().with("list-scrollbar"), Sense::click_and_drag());
@@ -2075,6 +2162,9 @@ impl App {
             }
         }
         let mut tui = ui.new_child(egui::UiBuilder::new().max_rect(table_rect).layout(*ui.layout()));
+        // egui_extras fills a selected row with this, between the cells too.
+        let sel_fill = if self.list_focus { p.sel } else { p.sel_inactive };
+        tui.visuals_mut().selection.bg_fill = sel_fill;
         // egui_extras draws its column resize lines unsnapped (a soft 2 px
         // blur at 150 %) and a pixel off the heading outlines. Hide them and
         // draw our own below, on the heading dividers.
@@ -2099,7 +2189,7 @@ impl App {
             .column(Column::remainder().at_least(60.0).clip(true))
             .animate_scrolling(false)
             .min_scrolled_height(0.0)
-            .max_scroll_height(f32::INFINITY)
+            .max_scroll_height(above.unwrap_or(f32::INFINITY))
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
         if self.list_rect.is_some() {
             tb = tb.vertical_scroll_offset(top as f32 * ROW_H);
@@ -2107,7 +2197,6 @@ impl App {
         let sel_row = self.sel_row;
         // Out of `self` while the rows are drawn (the headings borrow it).
         let multi = std::mem::take(&mut self.multi);
-        let sel_fill = if self.list_focus { p.sel } else { p.sel_inactive };
         let playing_path = self
             .player
             .current
@@ -2117,8 +2206,9 @@ impl App {
         let infos = self.infos.clone();
         let mut marker: Option<egui::Pos2> = None;
         let mut sel_rect: Option<egui::Rect> = None;
+        let mut sel_ys: Vec<egui::Rangef> = Vec::new();
         self.header_rects.clear();
-        let out = tb.header(22.0, |mut h| {
+        let out = tb.header(HEAD_H, |mut h| {
             h.col(|ui| self.header_cell(ui, "Name", Some(SortKey::Name), false, NAME_PAD));
             h.col(|ui| self.header_cell(ui, "Path", Some(SortKey::Path), false, CELL_PAD));
             h.col(|ui| self.header_cell(ui, "Length", None, true, CELL_PAD));
@@ -2129,7 +2219,7 @@ impl App {
             body.rows(ROW_H, total_rows, |mut row| {
                 let r = row.index();
                 if r >= results.len() {
-                    return; // the blank spacer row
+                    return blank_row(row);
                 }
                 let id = results[r] as usize;
                 let selected = sel_row == Some(r) || multi.contains(r);
@@ -2145,6 +2235,9 @@ impl App {
                     }
                     if sel_row == Some(r) {
                         sel_rect = Some(ui.max_rect());
+                    }
+                    if selected {
+                        sel_ys.push(ui.max_rect().y_range());
                     }
                     // The ▶ marker is painted into the left padding, so it
                     // never pushes the name sideways, clear of the black
@@ -2227,6 +2320,11 @@ impl App {
         });
         self.multi = multi;
         self.list_offset = out.state.clamped_offset().y;
+        // The scroll bar goes by the last frame's height unless the spectrum
+        // analyser sets it: once more if that has changed.
+        if self.list_rect.is_none_or(|r| (r.height() - out.inner_rect.height()).abs() > 0.5) {
+            ui.ctx().request_repaint();
+        }
         self.list_rect = Some(out.inner_rect);
         self.sel_rect = sel_rect;
         if !on_row_grid(self.list_offset) {
@@ -2258,7 +2356,7 @@ impl App {
         // bottom of the list, the ▶ marker on top.
         if let (Some(head), Some(list)) = (self.header_rects.first(), self.list_rect) {
             let right = ((area.left() + WAVE_PAD) * ppp).round() / ppp;
-            painter.rect_filled(egui::Rect::from_min_max(egui::pos2(area.left(), head.top()), egui::pos2(right, list.bottom())), 0.0, p.frame_bg);
+            painter.rect_filled(egui::Rect::from_min_max(egui::pos2(area.left(), head.top()), egui::pos2(right, area.bottom())), 0.0, p.frame_bg);
             if let Some(at) = marker.filter(|m| list.y_range().contains(m.y)) {
                 painter.text(at, egui::Align2::LEFT_CENTER, "▶", FontId::proportional(9.0), p.accent);
             }
@@ -2270,6 +2368,11 @@ impl App {
             let line = (head.top() * ppp).round();
             let above = egui::Rect::from_min_max(egui::pos2(area.left(), (line - 2.0) / ppp), egui::pos2(ui.ctx().content_rect().right(), line / ppp));
             painter.with_clip_rect(egui::Rect::EVERYTHING).rect_filled(above, 0.0, p.frame_bg);
+            if let Some(o) = self.search_outline {
+                // From under the box's bottom line to the headings' top one.
+                let strip = egui::Rect::from_min_max(egui::pos2(o.left() - 0.5 / ppp, o.bottom() + 0.5 / ppp), egui::pos2(o.right() + 0.5 / ppp, line / ppp));
+                painter.with_clip_rect(egui::Rect::EVERYTHING).rect_filled(strip, 0.0, p.search_gap);
+            }
         }
         // Pencil-thin outline around each heading. Drawn here, outside the
         // header cells, because each cell clips to its own rect. [Liam] The
@@ -2285,8 +2388,20 @@ impl App {
         // same pixel column, same one-pixel width, always black: hovering
         // or dragging one only changes the cursor. The last heading's right
         // edge carries on as the border beside the scroll bar.
-        if let (Some(head), Some(list)) = (self.header_rects.first(), self.list_rect) {
-            let (top, bottom) = (px(head.bottom() - 1.0), list.bottom());
+        // [Liam] While the list hasn't the keyboard, a selected row is grey
+        // with a blue tab on each divider: three pixels either side of it.
+        if let (false, Some(list)) = (self.list_focus, self.list_rect) {
+            let n = self.header_rects.len().saturating_sub(1);
+            for y in &sel_ys {
+                let y = y.intersection(list.y_range());
+                for r in self.header_rects.iter().take(n).filter(|_| y.span() > 0.0) {
+                    let x = px(r.right());
+                    painter.rect_filled(egui::Rect::from_x_y_ranges(x - 3.5 / ppp..=x + 3.5 / ppp, y), 0.0, p.sel);
+                }
+            }
+        }
+        if let Some(head) = self.header_rects.first() {
+            let (top, bottom) = (px(head.bottom() - 1.0), area.bottom());
             for r in &self.header_rects {
                 painter.vline(px(r.right()), top..=bottom, Stroke::new(1.0 / ppp, p.header_border));
             }
@@ -2334,6 +2449,49 @@ impl App {
                 };
                 self.click_play.single(r, started);
             }
+        }
+    }
+
+    /// The spectrum analyser: over the bottom of the list, from the end of its
+    /// rows to the waveform's top line, its sides on columns L and A
+    /// (`wave_frame`).
+    fn spectrum_ui(&mut self, ui: &egui::Ui, wave: egui::Rect) {
+        let p = self.pal();
+        let (Some(s), Some(list)) = (self.spectrum.as_mut(), self.list_rect) else { return };
+        let ppp = ui.ctx().pixels_per_point();
+        let snap = |x: f32, y: f32| egui::pos2((x * ppp).round() / ppp, (y * ppp).round() / ppp);
+        let rect = egui::Rect::from_min_max(snap(wave.left() + WAVE_PAD, list.bottom()), snap(wave.right() - WAVE_PAD, wave.top()));
+        if rect.height() < ROW_H {
+            s.rest(); // the window is too low for it (`spectrum::rows_above`)
+            return;
+        }
+        // [Liam] Its top edge is a handle: drag for another height (kept),
+        // double-click for the one it has by itself.
+        let grip = egui::Rect::from_x_y_ranges(rect.x_range(), rect.top() - 3.0..=rect.top() + 3.0);
+        let handle = ui.interact(grip, egui::Id::unique("spectrum height"), egui::Sense::click_and_drag());
+        if handle.hovered() || handle.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        }
+        if handle.double_clicked() {
+            self.cfg.spectrum_h = None;
+        } else if handle.dragged()
+            && let Some(at) = handle.interact_pointer_pos()
+        {
+            // Half a row on, so the edge turns up at the row nearest the pointer.
+            self.cfg.spectrum_h = Some((wave.top() - at.y + ROW_H / 2.0).max(0.0));
+        }
+        let colors = spectrum::Colors { bg: p.bg, edge: p.header_border, fill: p.wave_out, curve: p.playhead, accent: p.accent, text: p.text, dim: p.dim };
+        let player = &self.player;
+        let from = spectrum::Source {
+            tap: &player.shared.tap,
+            rate: player.out_rate,
+            state: player.state(),
+            sound: player.current.as_ref().map_or(0, |c| c.generation),
+        };
+        if s.show(ui, rect, &colors, from) {
+            // Every refresh at 60 Hz, every other one at 120 or 144, every
+            // third at 240: 60 to 80 frames a second.
+            ui.ctx().request_repaint_after(Duration::from_millis(12));
         }
     }
 
@@ -2406,13 +2564,23 @@ impl App {
         let peaks = wave.peaks.read();
         let block = *wave.block.read();
         let expected = wave.expected_blocks.read().unwrap_or(peaks.len()).max(1);
-        let duration = info
-            .as_ref()
-            .and_then(|i| i.duration.or_else(|| (i.rate > 0).then(|| (expected * block) as f64 / i.rate as f64)));
+        // One length for the wave, the playhead, clicks and close-ups: the
+        // header's, until the file has been read to its end. A header can
+        // claim twice the audio there is (a file cut short), or a part of
+        // it (a chained Ogg, a VBR MP3 without a Xing header).
+        let rate = info.as_ref().map_or(0, |i| i.rate);
+        let read = wave.read_frames().filter(|_| rate > 0);
+        if is_current && let Some(n) = read {
+            self.player.correct_length(n);
+        }
+        let duration = read
+            .map(|n| n as f64 / rate as f64)
+            .or_else(|| info.as_ref().and_then(|i| i.duration))
+            .or_else(|| (rate > 0).then(|| (expected * block) as f64 / rate as f64));
         let pos = if is_current { self.player.position() } else { 0.0 };
         let state = self.player.state();
         let frac = match (duration, is_current && state != State::Idle) {
-            (Some(d), true) if d > 0.0 => (pos / d).clamp(0.0, 1.0) as f32,
+            (Some(d), true) if d > 0.0 => (pos / d).clamp(0.0, 1.0),
             _ => 0.0,
         };
         let w = rect.width().max(1.0);
@@ -2420,25 +2588,26 @@ impl App {
         let mid = rect.center().y;
         let half = rect.height() * 0.5 - 4.0;
         // The file's length in frames, for the zoom's limit and close-ups.
-        let frames = info
-            .as_ref()
-            .and_then(|i| i.frames.or_else(|| duration.map(|d| (d * i.rate as f64) as u64)))
+        let frames = read
+            .or_else(|| info.as_ref().and_then(|i| i.frames))
+            .or_else(|| duration.map(|d| (d * rate as f64) as u64))
             .filter(|_| duration.is_some_and(|d| d > 0.0))
             .unwrap_or(0);
+        if is_current && state == State::Playing {
+            self.wave_view = self.wave_view.following(self.wave_last_frac, frac);
+        }
+        self.wave_last_frac = frac;
         // The wheel: zoom about the pointer (the middle, if it has left).
         if frames > 0 && wheel != [0.0; 3] {
             let at = resp.hover_pos().or_else(|| ui.ctx().pointer_latest_pos()).map_or(0.5, |h| ((h.x - rect.left()) / w).clamp(0.0, 1.0));
             // As far in as 8 points a sample.
             let max = frames as f64 * 8.0 / cols.max(1) as f64;
             self.wave_view = self.wave_view.zoomed(wheel[0] as f64, at as f64, max).slid(-wheel[2] as f64).taller(wheel[1]);
-        } else if is_current && state == State::Playing {
-            self.wave_view = self.wave_view.following(self.wave_last_frac, frac as f64);
         }
-        self.wave_last_frac = frac as f64;
         let view = self.wave_view;
         let x_of = |f: f64| rect.left() + (view.x_of(f) as f32) * w;
         let in_view = |x: f32| x >= rect.left() - 0.5 && x <= rect.right() + 0.5;
-        let play_x = x_of(frac as f64);
+        let play_x = x_of(frac);
         let sel = self.selection_for(&path);
         // Selection as an x range on screen (zoomed in, it may reach past
         // either edge).
@@ -2460,16 +2629,31 @@ impl App {
         let ppp = ui.ctx().pixels_per_point();
         let snap = |v: f32| (v * ppp).round() / ppp;
         let play_at = (frac > 0.0).then_some(play_x);
-        // Zoomed in past the overview's blocks (fewer than one a column):
-        // a close-up of the part in view, decoded in the background. Until
-        // it arrives the overview stands in, in steps.
-        let close_up = (view.zoom > 1.0 && frames > 0 && (expected as f64 / view.zoom) < cols as f64)
-            .then(|| {
+        // Zoomed in past the overview's blocks (fewer than one a column) a
+        // long file has finer ones. Past those too, or while they haven't
+        // been read as far as this: a close-up of the part in view, decoded
+        // in the background. Until it arrives, or if the file can't be read
+        // any more, the finest blocks there are stand in, in steps.
+        let too_few = |blocks: f64| view.zoom > 1.0 && blocks / view.zoom < cols as f64;
+        let (fine, mut blocks) = (wave.fine.read(), expected as f64);
+        let mut level: &[(f32, f32)] = &peaks;
+        let mut close_up = None;
+        if frames > 0 && too_few(blocks) {
+            if !fine.is_empty() {
+                level = &fine;
+                blocks = frames as f64 * FINE as f64 / block as f64;
+            }
+            let read_this_far = read.is_some() || view.blocks_at(cols - 1, cols, blocks).end <= level.len();
+            if too_few(blocks) || !read_this_far {
                 let from = (view.start * frames as f64) as u64;
                 let to = ((view.at(1.0) * frames as f64).ceil() as u64).clamp(from + 1, frames.max(from + 1));
-                self.details.get(&DetailKey { path: path.clone(), stamp, from, to, bins: cols })
-            })
-            .flatten();
+                let key = DetailKey { path: path.clone(), stamp, from, to, bins: cols };
+                close_up = self.details.get(&key);
+                if let Some(wait) = self.details.retry_in(&key) {
+                    ui.ctx().request_repaint_after(wait.max(Duration::from_millis(16)));
+                }
+            }
+        }
         for x in 0..cols {
             let (mut lo, mut hi) = (0f32, 0f32);
             if let Some(bins) = &close_up {
@@ -2479,16 +2663,16 @@ impl App {
                 (lo, hi) = bins[(x * bins.len() / cols).min(bins.len() - 1)];
             } else {
                 // Unzoomed this is whole-number arithmetic, as it always was.
-                let (b0, b1) = if view.zoom == 1.0 {
-                    (x * expected / cols, (x + 1) * expected / cols)
+                let b = if view.zoom == 1.0 {
+                    let from = x * expected / cols;
+                    from..((x + 1) * expected / cols).max(from + 1)
                 } else {
-                    let b = |x: usize| (view.at(x as f64 / cols as f64) * expected as f64) as usize;
-                    (b(x), b(x + 1))
+                    view.blocks_at(x, cols, blocks)
                 };
-                if b0 >= peaks.len() {
+                if b.start >= level.len() {
                     break;
                 }
-                for &(a, b) in &peaks[b0..b1.max(b0 + 1).min(peaks.len())] {
+                for &(a, b) in &level[b.start..b.end.min(level.len())] {
                     lo = lo.min(a);
                     hi = hi.max(b);
                 }
@@ -2501,7 +2685,7 @@ impl App {
             mesh.add_colored_rect(egui::Rect::from_x_y_ranges(px..=px + 1.0, y0..=y1), c);
         }
         painter.add(egui::Shape::mesh(mesh));
-        drop(peaks);
+        drop((peaks, fine));
         if wave.failed.load(Relaxed) {
             painter.text(rect.center(), egui::Align2::CENTER_CENTER, "No preview", FontId::proportional(12.0), p.dim);
         }
@@ -2615,6 +2799,8 @@ impl App {
             match self.selection_for(&path) {
                 // Anything under ~3 px is a sloppy click, not a selection.
                 Some((a, b)) if (b - a) / d * view.zoom * w as f64 >= 3.0 => {
+                    let (a, b) = at_least_a_sample(a, b, rate, d);
+                    self.wsel = Some((path.clone(), a, b));
                     self.player.play_range(path.clone(), a, Some(b));
                 }
                 _ => self.wsel = None,
@@ -3167,6 +3353,7 @@ impl App {
             ("Click / drag wave", "seek / select"),
             ("Right-drag wave", "new selection"),
             ("Ctrl+drag wave", "scrub"),
+            ("Ctrl+E", "spectrum"),
         ];
         if DRAG_OUT_SUPPORTED {
             keys.push(("Drag row / selection", "copy file / WAV"));
@@ -3254,28 +3441,39 @@ impl App {
     }
 }
 
+/// While a sound with `left` seconds to go plays (None: its length isn't
+/// known), when to look at the player again if no frame is drawn sooner: as
+/// it ends (+5 ms for the callback to say so), and four times a second until
+/// then, for a lost output device. eframe puts off a minimised window's
+/// wake-ups to 100 ms after the last, so none comes shortly before the end.
+fn next_look(left: Option<f64>) -> Duration {
+    const EVERY: f64 = 0.25;
+    let secs = left.filter(|l| *l < EVERY + 0.15).map_or(EVERY, |l| (l + 0.005).max(0.016));
+    Duration::from_secs_f64(secs)
+}
+
 /// Autoplay Next gives up after this many files in a row fail to play.
 const MAX_NEXT_FAILS: u32 = 20;
 
-/// The row Autoplay Next plays after `row` (the file that just ended):
-/// none after the last row, or after a selection was auditioned.
-fn next_row(row: Option<usize>, was_range: bool, len: usize) -> Option<usize> {
-    row.filter(|_| !was_range).map(|r| r + 1).filter(|&r| r < len)
+/// The row Autoplay Next plays: `after`, the one following the file that
+/// just ended. Past the last row: none, or with `looping` the first.
+fn next_row(after: usize, looping: bool, len: usize) -> Option<usize> {
+    if after < len { Some(after) } else { (looping && len > 0).then_some(0) }
 }
 
-/// Shuffle Playlist: the row to play after `row`, picked by `rnd` from the
-/// rows that haven't `played`. When every row has: none, or with
-/// `looping` any row but this one (the only row, if there is one), and
-/// true: a new round starts.
-fn shuffled_row(row: usize, len: usize, looping: bool, played: impl Fn(usize) -> bool, rnd: u64) -> (Option<usize>, bool) {
+/// Shuffle Playlist: the row to play after `row` (None: that file has been
+/// taken out of the list), picked by `rnd` from the rows that haven't
+/// `played`. When every row has: none, or with `looping` any row but this
+/// one (the only row, if there is one), and true: a new round starts.
+fn shuffled_row(row: Option<usize>, len: usize, looping: bool, played: impl Fn(usize) -> bool, rnd: u64) -> (Option<usize>, bool) {
     let pick = |rows: Vec<usize>| (!rows.is_empty()).then(|| rows[(rnd % rows.len() as u64) as usize]);
-    if let Some(r) = pick((0..len).filter(|&r| r != row && !played(r)).collect()) {
+    if let Some(r) = pick((0..len).filter(|&r| Some(r) != row && !played(r)).collect()) {
         return (Some(r), false);
     }
     if !looping || len == 0 {
         return (None, false);
     }
-    (pick((0..len).filter(|&r| r != row).collect()).or(Some(row.min(len - 1))), true)
+    (pick((0..len).filter(|&r| Some(r) != row).collect()).or(Some(0)), true)
 }
 
 /// Player state icon in the status bar.
@@ -3659,6 +3857,16 @@ impl eframe::App for App {
         }
     }
 
+    /// What has to go on without a window to see it in. eframe calls this
+    /// before every `ui`, and alone while the window is minimised.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.player.poll();
+        self.autoplay_next();
+        if self.player.state() == State::Playing {
+            ctx.request_repaint_after(next_look(self.player.time_left()));
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.styled != Some(self.cfg.dark) {
@@ -3667,8 +3875,6 @@ impl eframe::App for App {
         }
         let p = self.pal();
         let search_id = egui::Id::unique("search");
-        self.player.poll();
-        self.autoplay_next();
 
         let focused = ctx.input(|i| i.focused);
         if focused && !self.window_focused {
@@ -3691,6 +3897,15 @@ impl eframe::App for App {
         egui::Panel::top("menu")
             .frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(2, 1)))
             .show(ui, |ui| self.menu(ui));
+        // View › Spectrum. Switched off there is no analyser at all. After the
+        // keys and the menu, before the list: it's there in the same frame.
+        if self.cfg.spectrum != self.spectrum.is_some() {
+            self.player.shared.tap.set_on(self.cfg.spectrum);
+            self.spectrum = self.cfg.spectrum.then(|| Box::new(Spectrum::new(&ctx, self.player.out_rate)));
+            if self.sel_rect.is_some() && self.sel_row.is_some() {
+                self.scroll_to = self.sel_row; // it mustn't pop up over the selected row
+            }
+        }
         // [Liam] No egui separator under the search panel: over the headings
         // it doubled their black top line. Grey panel meets grey gutter and
         // scroll column with no line, like the rest of the frame.
@@ -3750,6 +3965,7 @@ impl eframe::App for App {
                     let outline = egui::Rect::from_min_max(egui::pos2(end(r.left()), start(r.top())), egui::pos2(start(r.right()), end(r.bottom())));
                     ui.painter().set(fill_slot, egui::Shape::rect_filled(outline.expand(0.5 / ppp), 0.0, p.search_bg));
                     ui.painter().rect_stroke(outline, 0.0, Stroke::new(1.0 / ppp, border), egui::StrokeKind::Middle);
+                    self.search_outline = Some(outline);
                 }
                 // [Liam] A blue bar between pasted paths, pencil thin, as tall
                 // as the caret, in the middle of the widened gap.
@@ -3832,6 +4048,7 @@ impl eframe::App for App {
             .show(ui, |ui| self.waveform(ui));
         ui.set_style(saved);
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.list_bg)).show(ui, |ui| self.table(ui));
+        self.spectrum_ui(ui, wave.response.rect);
         self.wave_frame(ui, wave.response.rect);
 
         if self.show_folders {
@@ -3983,7 +4200,7 @@ mod tests {
         assert_eq!(seek_for(vec![]), None);
     }
 
-    fn wheel(unit: egui::MouseWheelUnit, y: f32) -> Event {
+    pub fn wheel(unit: egui::MouseWheelUnit, y: f32) -> Event {
         Event::MouseWheel {
             unit,
             delta: Vec2::new(0.0, y),
@@ -4143,6 +4360,33 @@ mod tests {
         assert_eq!(wheel_steps(&[wheel(egui::MouseWheelUnit::Point, -ROW_H)], &mut acc, WHEEL_ROWS_PER_NOTCH, ROW_H), -1);
     }
 
+    /// Scrolled to its end the list stays there, the last result in full view.
+    #[test]
+    fn the_list_scrolls_to_its_very_end() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(300.0, 10.2 * ROW_H));
+        let (results, mut view) = (100, screen.height());
+        for _ in 0..3 {
+            let end = list_geom(view, results + 1).1 as f32 * ROW_H;
+            let raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            let _ = ctx.run_ui(raw, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let table = TableBuilder::new(ui).column(Column::remainder()).vertical_scroll_offset(end);
+                let out = table.body(|body| {
+                    body.rows(ROW_H, results + 1, |mut row| {
+                        if row.index() >= results {
+                            return blank_row(row);
+                        }
+                        row.col(|_| {});
+                    });
+                });
+                view = out.inner_rect.height();
+                assert_eq!(out.state.clamped_offset().y, end);
+                assert!(results as f32 * ROW_H <= end + view, "the last result is cut off");
+            });
+        }
+    }
+
     #[test]
     fn scroll_bar_maps_to_whole_rows() {
         let (track_top, track_h) = (100.0, 400.0);
@@ -4274,7 +4518,7 @@ mod tests {
             let mut order = vec![row];
             for _ in 0..n - 1 {
                 x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
-                let (next, again) = shuffled_row(row, n, looping, |r| played.contains(&r), x >> 33);
+                let (next, again) = shuffled_row(Some(row), n, looping, |r| played.contains(&r), x >> 33);
                 assert!(!again);
                 row = next.expect("files left");
                 assert!(played.insert(row), "row {row} played twice: {order:?}");
@@ -4283,14 +4527,15 @@ mod tests {
             assert_eq!(played.len(), n);
             assert_ne!(order, [2, 3, 4, 5, 6, 0, 1], "not just the list's order");
             // Every file has had its turn.
-            let (next, again) = shuffled_row(row, n, looping, |r| played.contains(&r), 5);
+            let (next, again) = shuffled_row(Some(row), n, looping, |r| played.contains(&r), 5);
             assert_eq!(again, looping);
             assert_eq!(next.is_some(), looping);
             assert_ne!(next, Some(row), "a new round doesn't start with the file that just ended");
         }
-        assert_eq!(shuffled_row(0, 1, true, |_| true, 9), (Some(0), true), "one file: it again");
-        assert_eq!(shuffled_row(0, 1, false, |_| true, 9), (None, false));
-        assert_eq!(shuffled_row(0, 0, true, |_| true, 9), (None, false));
+        assert_eq!(shuffled_row(Some(0), 1, true, |_| true, 9), (Some(0), true), "one file: it again");
+        assert_eq!(shuffled_row(None, 2, true, |_| true, 9), (Some(1), true), "it was taken out of the list");
+        assert_eq!(shuffled_row(Some(0), 1, false, |_| true, 9), (None, false));
+        assert_eq!(shuffled_row(Some(0), 0, true, |_| true, 9), (None, false));
     }
 
     #[test]
@@ -4300,6 +4545,14 @@ mod tests {
         assert!(back.shuffle_playlist && back.loop_playlist);
         let old = load_config("(roots:[])");
         assert!(!old.shuffle_playlist && !old.loop_playlist);
+    }
+
+    #[test]
+    fn the_spectrum_is_off_until_it_is_ticked() {
+        assert!(!Config::without_roots().spectrum && !load_config("(roots:[])").spectrum);
+        let c = Config { spectrum: true, ..Config::without_roots() };
+        assert!(load_config(&ron::to_string(&c).unwrap()).spectrum);
+        assert!(load_config("(sort:Unheard,spectrum:true)").spectrum, "read field by field");
     }
 
     #[test]
@@ -4332,7 +4585,7 @@ mod tests {
     }
 
     #[test]
-    fn zoomed_waveform_follows_playback_off_its_right_edge() {
+    fn zoomed_waveform_follows_playback_out_of_view() {
         let v = WaveView::FULL.zoomed(4.0, 0.0, 1000.0); // shows 0 to about 0.41
         let end = v.at(1.0);
         assert_eq!(v.following(end - 0.02, end - 0.01), v, "still in view");
@@ -4340,14 +4593,41 @@ mod tests {
         assert!((next.start - (end + 0.001)).abs() < 1e-9, "the page turns to the playhead");
         assert_eq!(v.following(0.8, 0.81), v, "playing somewhere else: the view stays where it was put");
         assert_eq!(WaveView::FULL.following(0.99, 1.0), WaveView::FULL);
+        // Looping, from the last page back to the first; and a seek back.
+        let last = v.with_start(1.0);
+        assert_eq!(last.following(0.999, 0.0).start, 0.0);
+        assert_eq!(last.following(0.999, 0.3).start, 0.3);
+        assert_eq!(v.with_start(0.5).following(0.999, 0.0).start, 0.5, "moved elsewhere by hand: it stays");
+        assert_eq!(last.following(0.98, 0.99), last, "still in view");
+    }
+
+    /// Two samples a few points apart at full zoom: a drag between them
+    /// played nothing, and exported "past the end".
+    #[test]
+    fn a_selection_is_at_least_one_sample() {
+        let r = 48_000.0;
+        let frames = |(a, b): (f64, f64)| ((a * r).round() as u64, ((b - a) * r).round() as u64);
+        assert_eq!(frames(at_least_a_sample(100.4 / r, 100.8 / r, 48_000, 1.0)), (100, 1));
+        assert_eq!(frames(at_least_a_sample(100.4 / r, 103.4 / r, 48_000, 1.0)), (100, 3), "longer ones are left alone");
+        assert_eq!(frames(at_least_a_sample(1.0 - 0.3 / r, 1.0, 48_000, 1.0)), (47_999, 1), "the last sample, not one past it");
+        let p = std::env::temp_dir().join(format!("totems-onesample-{}.wav", std::process::id()));
+        app_tests::wav(&p, 48_000);
+        let dir = p.with_extension("out");
+        for (a, b) in [(100.4, 100.8), (47_999.7, 48_000.0)] {
+            let (a, b) = at_least_a_sample(a / r, b / r, 48_000, 1.0);
+            let out = crate::region::export_to(&dir, &p, a, b).unwrap();
+            assert_eq!(crate::decode::Source::open(&out).unwrap().info.frames, Some(1));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_file(p);
     }
 
     #[test]
     fn autoplay_next_moves_on_one_row() {
-        assert_eq!(next_row(Some(3), false, 10), Some(4));
-        assert_eq!(next_row(Some(9), false, 10), None, "the last row is the end");
-        assert_eq!(next_row(Some(3), true, 10), None, "an auditioned selection doesn't move on");
-        assert_eq!(next_row(None, false, 10), None, "the file isn't in these results");
+        assert_eq!(next_row(4, false, 10), Some(4));
+        assert_eq!(next_row(10, false, 10), None, "the last row is the end");
+        assert_eq!(next_row(10, true, 10), Some(0), "or goes on from the first");
+        assert_eq!(next_row(0, true, 0), None, "nothing left");
     }
 
     #[test]
@@ -4495,6 +4775,306 @@ mod tests {
         for t in [0i64, 59, 60, 1_700_000_000, 1_700_000_059, -1, -61, 1_711_846_800, 1_711_850_399, i64::MAX / 2] {
             assert_eq!(fmt_date(t), fmt_date_uncached(t), "{t}");
             assert_eq!(fmt_date(t), fmt_date(t));
+        }
+    }
+}
+
+/// The whole app without a window: `logic` alone is a minimised one. It
+/// plays through the real output device, silently; the tests skip without.
+#[cfg(test)]
+mod app_tests {
+    use super::*;
+    use std::time::Instant;
+
+    struct Settings(String);
+
+    impl eframe::Storage for Settings {
+        fn get_string(&self, key: &str) -> Option<String> {
+            (key == "config").then(|| self.0.clone())
+        }
+        fn set_string(&mut self, _: &str, _: String) {}
+        fn remove_string(&mut self, _: &str) {}
+        fn flush(&mut self) {}
+    }
+
+    struct Rig {
+        app: App,
+        ctx: egui::Context,
+        frame: eframe::Frame,
+        dir: PathBuf,
+        /// When eframe would next wake a minimised window.
+        due: Arc<parking_lot::Mutex<Option<Instant>>>,
+    }
+
+    impl Rig {
+        /// Files `0.wav`, `1.wav`... of these lengths (seconds) in a playlist
+        /// that's the search. None without an output device.
+        fn new(name: &str, secs: &[f64], set: impl FnOnce(&mut Config)) -> Option<Rig> {
+            crate::indexer::sweep_test_temp();
+            let dir = std::env::temp_dir().join(format!("totems-app-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(dir.join("lists")).unwrap();
+            let mut list = String::new();
+            for (i, s) in secs.iter().enumerate() {
+                let p = dir.join(format!("{i}.wav"));
+                wav(&p, (s * 48000.0) as u32);
+                list += &format!("{}\n", p.display());
+            }
+            std::fs::write(dir.join("lists").join("t.m3u8"), list).unwrap();
+            let mut cfg = Config { roots: vec![dir.clone()], playlist_dir: Some(dir.join("lists")), volume_db: MIN_DB, ..Config::without_roots() };
+            set(&mut cfg);
+            let ctx = egui::Context::default();
+            let due = Arc::new(parking_lot::Mutex::new(None));
+            let d = due.clone();
+            ctx.set_request_repaint_callback(move |r| {
+                let at = Instant::now() + r.delay.clamp(Duration::from_millis(100), Duration::from_secs(3600));
+                let mut due = d.lock();
+                *due = Some(due.map_or(at, |t: Instant| t.min(at)));
+            });
+            let settings = Settings(ron::to_string(&cfg).unwrap());
+            let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            cc.storage = Some(&settings);
+            let mut rig = Rig { app: App::new(&cc), ctx, frame: eframe::Frame::_new_kittest(), dir, due };
+            if rig.app.player.device_error.is_some() {
+                eprintln!("no output device; skipping");
+                return None;
+            }
+            rig.app.query = "pl:t".into();
+            rig.frames_until(|a| a.results.len() == secs.len());
+            Some(rig)
+        }
+
+        /// Draw one frame of a visible window.
+        fn frame(&mut self, events: Vec<Event>) {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 600.0))),
+                events,
+                ..Default::default()
+            };
+            let (app, frame) = (&mut self.app, &mut self.frame);
+            eframe::App::raw_input_hook(app, &self.ctx, &mut raw);
+            let _ = self.ctx.run_ui(raw, |ui| {
+                eframe::App::logic(app, ui.ctx(), frame);
+                eframe::App::ui(app, ui, frame);
+            });
+        }
+
+        /// Draw frames until `done`.
+        fn frames_until(&mut self, done: impl Fn(&App) -> bool) {
+            let t = Instant::now();
+            while !done(&self.app) {
+                assert!(t.elapsed() < Duration::from_secs(10), "never happened: {} results", self.app.results.len());
+                self.frame(Vec::new());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// Where fraction `x` of the waveform strip is on screen.
+        fn on_wave(&self, x: f32) -> egui::Pos2 {
+            let r = self.app.wave_rect.unwrap().shrink2(Vec2::new(WAVE_PAD, 0.0));
+            egui::pos2(egui::lerp(r.x_range(), x), r.center().y)
+        }
+
+        fn click_wave(&mut self, x: f32) {
+            let pos = self.on_wave(x);
+            self.frame(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                self.frame(vec![Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+            }
+        }
+
+        /// Minimised: `logic` runs when a repaint asked for is due, and not
+        /// otherwise, until `done` or nothing more is due. Returns the rows
+        /// played, starting with the current one, and how often it woke.
+        fn minimised_until(&mut self, done: impl Fn(&App) -> bool) -> (Vec<String>, usize) {
+            let playing = |a: &App| a.player.current.as_ref().map(|c| (c.load_gen, c.path.file_stem().unwrap().to_string_lossy().into_owned()));
+            let (mut seen, mut names, mut wakes) = (0, Vec::new(), 0);
+            let t = Instant::now();
+            loop {
+                if let Some((load, name)) = playing(&self.app)
+                    && load != seen
+                {
+                    seen = load;
+                    names.push(name);
+                }
+                let due = *self.due.lock();
+                let Some(due) = due.filter(|_| !done(&self.app)) else { return (names, wakes) };
+                assert!(t.elapsed() < Duration::from_secs(20), "still going after 20 s: {names:?}");
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                *self.due.lock() = None;
+                let (app, frame) = (&mut self.app, &mut self.frame);
+                let _ = self.ctx.run_logic(&egui::RawInput::default(), |ctx| eframe::App::logic(app, ctx, frame));
+                wakes += 1;
+            }
+        }
+
+        fn play(&mut self, row: usize) {
+            self.app.select(row, false, false);
+            self.app.play_selected(0.0);
+            self.ctx.request_repaint_after(Duration::from_millis(16)); // the last frame drawn
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            self.app.player.stop();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    pub fn wav(path: &std::path::Path, frames: u32) {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + frames * 2).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        b.extend_from_slice(&48000u32.to_le_bytes());
+        b.extend_from_slice(&96000u32.to_le_bytes());
+        b.extend_from_slice(b"\x02\0\x10\0data");
+        b.extend_from_slice(&(frames * 2).to_le_bytes());
+        b.resize(b.len() + frames as usize * 2, 1);
+        std::fs::write(path, b).unwrap();
+    }
+
+    fn ended(a: &App) -> bool {
+        a.player.state() == State::Ended && a.player.current.as_ref().is_some_and(|c| c.load_gen == a.advanced_gen)
+    }
+
+    /// Minimised, eframe calls `logic` and never `ui`: hands-free playback
+    /// stopped after the file that was playing.
+    #[test]
+    fn playback_goes_on_while_minimised() {
+        let Some(mut r) = Rig::new("min", &[0.6, 0.6, 0.6], |c| c.autoplay_next = true) else { return };
+        r.play(0);
+        let t = Instant::now();
+        let (names, wakes) = r.minimised_until(ended);
+        assert_eq!(names, ["0", "1", "2"]);
+        assert!(t.elapsed() < Duration::from_secs_f64(1.8 + 1.0), "took {:?} for 1.8 s of audio", t.elapsed());
+        assert!(wakes < 30, "woke {wakes} times");
+    }
+
+    /// A header claiming three times the audio there is: the wave filled the
+    /// strip, while clicks and the playhead went by the header.
+    #[test]
+    fn a_lying_header_does_not_stretch_the_waveform() {
+        let Some(mut r) = Rig::new("lie", &[4.0], |_| ()) else { return };
+        let p = r.dir.join("0.wav");
+        let mut b = std::fs::read(&p).unwrap();
+        let data = 3 * (b.len() as u32 - 44);
+        b[4..8].copy_from_slice(&(data + 36).to_le_bytes());
+        b[40..44].copy_from_slice(&data.to_le_bytes());
+        std::fs::write(&p, b).unwrap();
+        assert_eq!(crate::decode::Source::open(&p).unwrap().info.duration, Some(12.0), "what the header says");
+        r.play(0);
+        let length = |a: &App| a.player.info().and_then(|i| i.duration);
+        r.frames_until(|a| length(a).is_some_and(|d| d != 12.0));
+        assert_eq!(length(&r.app), Some(4.0));
+        r.click_wave(0.5);
+        let at = r.app.player.current.as_ref().unwrap().requested_pos;
+        assert!((at - 2.0).abs() < 0.02, "a click on the middle went to {at} s of 4");
+        // Zoomed in about the middle, the same spot is the same time.
+        let pos = r.on_wave(0.5);
+        let wheel = |notches| tests::wheel(egui::MouseWheelUnit::Line, notches);
+        r.frame(vec![Event::PointerMoved(pos)]);
+        r.frame(vec![wheel(12.0)]);
+        assert!(r.app.wave_view.zoom > 10.0);
+        r.click_wave(0.5);
+        let at = r.app.player.current.as_ref().unwrap().requested_pos;
+        assert!((at - 2.0).abs() < 0.02, "zoomed in, to {at} s");
+        // Played from there, it runs off the right edge and is followed;
+        // sought back to the start out of view, it is followed again, on
+        // the very frame a notch of the wheel turns too.
+        r.app.player.seek(2.0);
+        r.frames_until(|a| a.wave_view.start > 0.52);
+        r.app.player.seek(0.0);
+        r.frame(vec![wheel(1.0)]);
+        assert!(r.app.wave_view.start < 0.05, "left at {}", r.app.wave_view.start);
+    }
+
+    /// The UI's share of a frame, zoomed in ever further on a 13-minute
+    /// file (the drawing without its tessellation): `cargo test --release
+    /// bench_zoomed_frame -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_zoomed_frame() {
+        let Some(mut r) = Rig::new("zoomed", &[780.0], |_| ()) else { return };
+        r.app.select(0, false, false);
+        r.frames_until(|a| a.wave_rect.is_some());
+        let stamp = |a: &App| a.res_index.as_ref().map(|ix| (ix.size[0], ix.mtime[0])).unwrap();
+        let path = r.dir.join("0.wav");
+        r.frames_until(|a| a.waves.get(&path, stamp(a)).done.load(Relaxed));
+        for zoom in [1.0, 2.0, 2.5, 5.0, 20.0, 60.0] {
+            r.app.wave_view = WaveView { zoom, start: 0.3, gain: 1.0 }.with_start(0.3);
+            (0..20).for_each(|_| r.frame(Vec::new()));
+            std::thread::sleep(Duration::from_millis(500)); // a close-up, if it needs one
+            let mut us: Vec<f64> = (0..2000)
+                .map(|_| {
+                    let t = Instant::now();
+                    r.frame(Vec::new());
+                    t.elapsed().as_secs_f64() * 1e6
+                })
+                .collect();
+            us.sort_by(f64::total_cmp);
+            println!("zoom {zoom:>4}: median {:.0} us, 5 % below {:.0}, 95 % below {:.0}", us[1000], us[100], us[1900]);
+        }
+    }
+
+    #[test]
+    fn the_next_look_at_the_player_meets_the_end() {
+        let ms = |left: Option<f64>| next_look(left).as_millis();
+        assert_eq!((ms(None), ms(Some(60.0)), ms(Some(0.41))), (250, 250, 250));
+        assert_eq!((ms(Some(0.39)), ms(Some(0.1)), ms(Some(0.0))), (395, 105, 16));
+    }
+
+    /// With Shuffle on and Loop Playlist off, a finished round was never
+    /// forgotten: every file started after it played alone.
+    #[test]
+    fn a_finished_shuffle_round_does_not_stop_the_next() {
+        let Some(mut r) = Rig::new("shuffle", &[0.15; 4], |c| c.shuffle_playlist = true) else { return };
+        for start in [0, 1, 3] {
+            r.play(start);
+            let (mut names, _) = r.minimised_until(ended);
+            assert_eq!(names[0], start.to_string());
+            names.sort();
+            assert_eq!(names, ["0", "1", "2", "3"], "started from {start}");
+        }
+    }
+
+    /// Delete on the playing row took the file out of the results, and with
+    /// it the place to go on from when it ended.
+    #[test]
+    fn a_removed_file_that_plays_is_followed_by_the_next() {
+        let Some(mut r) = Rig::new("delete", &[0.6; 5], |c| c.autoplay_next = true) else { return };
+        r.play(1);
+        r.app.remove_from_playlist();
+        r.frames_until(|a| a.results.len() == 4);
+        // A row above goes too, so its place moves up one.
+        r.app.select(0, false, false);
+        r.app.remove_from_playlist();
+        r.frames_until(|a| a.results.len() == 3);
+        assert_eq!(r.minimised_until(ended).0, ["1", "2", "3", "4"]);
+        // The last row: the end, or with Loop Playlist the first.
+        r.play(2);
+        r.app.remove_from_playlist();
+        r.frames_until(|a| a.results.len() == 2);
+        assert_eq!(r.minimised_until(ended).0, ["4"]);
+        r.app.cfg.loop_playlist = true;
+        r.play(1);
+        r.app.remove_from_playlist();
+        r.frames_until(|a| a.results.len() == 1);
+        let second = |a: &App| a.player.current.as_ref().is_some_and(|c| c.path.ends_with("2.wav"));
+        assert_eq!(r.minimised_until(second).0, ["3", "2"]);
+    }
+
+    /// Loop Playlist over files with no audio in them, which end without an
+    /// error, went round for ever.
+    #[test]
+    fn a_playlist_of_empty_files_gives_up() {
+        for shuffle in [false, true] {
+            let name = if shuffle { "empty-shuffle" } else { "empty" };
+            let set = |c: &mut Config| (c.loop_playlist, c.shuffle_playlist) = (true, shuffle);
+            let Some(mut r) = Rig::new(name, &[0.0; 3], set) else { return };
+            r.play(0);
+            let (names, _) = r.minimised_until(|a| a.notice.is_some());
+            assert_eq!(names.len(), MAX_NEXT_FAILS as usize);
         }
     }
 }

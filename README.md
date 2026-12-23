@@ -80,7 +80,7 @@ headings. It does two things, search and playback, and is built to be as fast as
   search), with Autoplay Next on or off. Shuffle: when a file ends, another one plays, picked
   at random, each file once; the list keeps its order. Loop Playlist: after the last file it
   goes on from the first (with Shuffle: a new random round). Loop, which repeats one file,
-  wins over both.
+  wins over both. All of these go on while Totems is minimised.
 - **Loop** (Playback menu): the file, or the waveform selection, repeats with no gap; the
   playhead and time wrap back each pass. Plain loops are sample-exact, for sounds made to
   loop. **Crossfade Loop** blends the last 10 ms of each pass into the start of the next
@@ -107,7 +107,8 @@ headings. It does two things, search and playback, and is built to be as fast as
   - **Mouse wheel** over it zooms in and out along the time axis, about the pointer, as far in
     as single samples. **Ctrl+wheel** makes the wave taller (up to 64 times), for quiet
     sounds. **Shift+wheel** slides a zoomed view left and right. A zoomed view follows
-    playback when it runs off the right edge, and another file starts unzoomed.
+    playback when it runs out of view, also back to the start of a loop, and another file
+    starts unzoomed.
   - **Click** to move the playhead there. Playback continues from that point, or starts there
     if stopped. If paused, it stays paused at the new spot. The wave is inset from the left
     edge; a click in that gap goes to 0:00.
@@ -125,6 +126,15 @@ headings. It does two things, search and playback, and is built to be as fast as
     sample-exact and keeps the source's sample rate, channels and bit depth: 16/24-bit and
     32-bit float stay as they are, and MP3/AAC/OGG become 24-bit WAV. It's named like
     `Door_Slam_01 [0.5-1.7].wav` (start and end in seconds).
+- **Spectrum analyser** (**View › Spectrum**, or **Ctrl+E**; off until you tick it): pops up over
+  the bottom of the list, just above the waveform. It draws what's playing from 30 Hz to 16 kHz,
+  0 to −90 dB, as it goes to the device (so the volume moves it too). A blue line above the curve
+  marks where it has just been, and the strongest peaks, up to three, are named with their note
+  and frequency. The notes are in Japanese letters: ハ ニ ホ ヘ ト イ ロ are C D E F G A B, `#` is a
+  sharp, `-` a natural, then the octave (ハ#5 is C#5, 554 Hz). Drag its top edge for another
+  height (double-click the edge for the usual one). The rows end where it starts, so
+  nothing in the list is out of reach behind it. In a window too low for it, it isn't drawn.
+  Playback is bit-exact with it on, and switched off it costs nothing.
 - **Volume** fader in the status bar, from +24 dB (for quiet files) down to −∞, with the most
   travel round 0 dB. It glides (30 ms) so moving it flows and never clicks, and output stays
   bit-exact at 0 dB. Above 0 dB the label turns orange in a thin box. Double-click resets to
@@ -157,6 +167,7 @@ headings. It does two things, search and playback, and is built to be as fast as
 | Ctrl+F | back to search, select query |
 | Ctrl+1 … Ctrl+0 | search a bookmarked folder (File › Bookmarks…) |
 | Ctrl+P / Ctrl+Shift+P | add the selected files / every result to a playlist (↑ ↓ Enter, or click) |
+| Ctrl+E | spectrum analyser on / off |
 | Tab after `pl:` | fill in playlist names |
 | Delete, Ctrl+Z (in a `pl:` search, list focused) | take the row out of its playlist / put it back |
 | Alt+↑ / Alt+↓ (in a `pl:` search) | move the row up / down in its playlist |

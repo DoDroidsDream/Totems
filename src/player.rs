@@ -9,6 +9,7 @@
 
 use crate::decode::{Info, Source};
 use crate::dsp::{Resampler, map_channels};
+use crate::spectrum::Tap;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
@@ -68,6 +69,8 @@ pub struct Shared {
     /// While looping, the position display wraps every this many seconds
     /// (f64 bits; 0: no wrap). Set by the callback at a `Wrap` marker.
     pub period_bits: AtomicU64,
+    /// What the spectrum analyser listens to (off unless it's shown).
+    pub tap: Tap,
 }
 
 pub struct Volume(AtomicU32);
@@ -454,6 +457,12 @@ impl Player {
         loading_of(&self.shared, self.current.as_ref(), self.stream.is_some())
     }
 
+    /// The current sound is over and not one sample of it was heard: an
+    /// empty file ends without an error.
+    pub fn played_nothing(&self) -> bool {
+        self.state() == State::Ended && self.shared.frames_out.load(Acquire) == 0
+    }
+
     /// Current playback position in seconds.
     pub fn position(&self) -> f64 {
         let Some(c) = &self.current else { return 0.0 };
@@ -477,6 +486,18 @@ impl Player {
         let c = self.current.as_ref()?;
         let g = self.shared.info.lock();
         g.as_ref().filter(|(generation, _)| *generation == c.generation).map(|(_, i)| i.clone())
+    }
+
+    /// The current file turned out to hold `frames` frames, not what its
+    /// header says: the times shown and `time_left` go by that.
+    pub fn correct_length(&self, frames: u64) {
+        let Some(c) = &self.current else { return };
+        let mut g = self.shared.info.lock();
+        if let Some((_, i)) = g.as_mut().filter(|(generation, i)| *generation == c.generation && i.rate > 0)
+            && i.frames != Some(frames)
+        {
+            (i.frames, i.duration) = (Some(frames), Some(frames as f64 / i.rate as f64));
+        }
     }
 
     pub fn error(&self) -> Option<String> {
@@ -769,6 +790,8 @@ impl Renderer {
         self.shared.frames_out.fetch_add(frames_out, Release);
         self.shared.popped.store(self.popped, Release);
         self.apply_volume(out);
+        // Last, so the analyser gets exactly what the device does.
+        self.shared.tap.write(out, ch);
     }
 
     /// One frame through markers, fades and switches.
@@ -827,6 +850,9 @@ impl Renderer {
             self.end_at = None;
             if self.shared.cur_gen.load(Relaxed) == generation {
                 self.active = false;
+                // What was played first: whoever sees the end may ask
+                // (`Player::played_nothing`).
+                self.shared.frames_out.fetch_add(std::mem::take(frames_out), Release);
                 self.shared.finished_gen.store(generation, Release);
             }
         }
@@ -1095,9 +1121,10 @@ fn decoder_thread(rx: Receiver<Cmd>, shared: Arc<Shared>, repaint: Arc<dyn Fn() 
                     match Source::open(&path) {
                         Ok(mut src) => {
                             // Starting at or past the end plays nothing (a
-                            // failed seek would otherwise leave it at 0).
-                            let past_end = start > 0.0
-                                && (src.info.duration.is_some_and(|d| start >= d) || src.seek(start).is_err());
+                            // failed seek would otherwise leave it at 0). Not
+                            // judged by the stated length: a chained Ogg or
+                            // an MP3 with no Xing header goes on past it.
+                            let past_end = start > 0.0 && src.seek(start).is_err();
                             *shared.info.lock() = Some((generation, src.info.clone()));
                             let remaining = end
                                 .filter(|e| *e > start && src.info.rate > 0)
@@ -1463,6 +1490,49 @@ mod tests {
         assert!(got[n..].iter().all(|s| *s == 0.0));
     }
 
+    /// The spectrum analyser only listens: with its tap on, what's played is
+    /// the same to the bit, through a switch, a pause and the volume, and the
+    /// tap holds just what the device got.
+    #[test]
+    fn the_spectrum_tap_changes_nothing() {
+        let (a, b) = (tmp("tap_a.wav"), tmp("tap_b.wav"));
+        write_wav(&a, 48000, &tone(48000, 0.3, 440.0));
+        write_wav(&b, 44100, &tone(44100, 0.3, 700.0));
+        let play = |tap_on: bool| {
+            let mut h = harness(48000);
+            h.shared.tap.set_on(tap_on);
+            let mut got: Vec<f32> = Vec::new();
+            let mut listen = |h: &mut Harness, blocks: usize| {
+                for _ in 0..blocks {
+                    let mut out = vec![0f32; 480 * 2];
+                    h.r.render(&mut out);
+                    got.extend(out);
+                }
+            };
+            h.tx.send(Cmd::Load { path: a.clone(), generation: 2, start: 0.0, end: None }).unwrap();
+            wait_queued(&h, 2, 480 * 12);
+            listen(&mut h, 5);
+            h.shared.volume.set(0.5);
+            listen(&mut h, 5);
+            h.shared.paused.store(true, SeqCst);
+            listen(&mut h, 2);
+            h.shared.paused.store(false, SeqCst);
+            h.tx.send(Cmd::Load { path: b.clone(), generation: 3, start: 0.0, end: None }).unwrap();
+            wait_queued(&h, 3, 480 * 20);
+            listen(&mut h, 20);
+            let mut heard = vec![Default::default(); 8192];
+            (got, h.shared.tap.latest(&mut heard), heard)
+        };
+        let (off, none, _) = play(false);
+        let (on, some, heard) = play(true);
+        assert!(!none && some);
+        assert!(on.iter().any(|s| s.abs() > 0.1));
+        assert_eq!(on.len(), off.len());
+        assert!(on.iter().zip(&off).all(|(a, b)| a.to_bits() == b.to_bits()));
+        let last = on[on.len() - 2 * heard.len()..].chunks(2);
+        assert!(heard.iter().zip(last).all(|(z, f)| (z.re.to_bits(), z.im.to_bits()) == (f[0].to_bits(), f[1].to_bits())));
+    }
+
     /// B5: clicking a file that ends at once (0 samples) or fails to open
     /// showed ▶ for a frame, because `state()` says Playing from the moment
     /// `play()` is called. Displays must only show playing once the audio
@@ -1709,6 +1779,30 @@ mod tests {
         assert_eq!(audible, 0, "start past the end replayed {audible} frames from 0");
     }
 
+    /// A click past the length the header states, in a file that goes on
+    /// longer (here a chained Ogg), plays from there. Needs ffmpeg.
+    #[test]
+    fn load_past_the_stated_length_plays_what_is_there() {
+        let (one, two) = (tmp("link.ogg"), tmp("links.ogg"));
+        let ok = std::process::Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "sine=f=440:r=48000:d=2", "-c:a", "libvorbis"])
+            .arg(&one)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            eprintln!("ffmpeg not found; skipping");
+            return;
+        }
+        let b = std::fs::read(&one).unwrap();
+        std::fs::write(&two, [&b[..], &b[..]].concat()).unwrap();
+        assert_eq!(Source::open(&two).unwrap().info.duration, Some(2.0), "stated: the first link's");
+        let mut h = harness(48000);
+        h.tx.send(Cmd::Load { path: two, generation: 2, start: 3.0, end: None }).unwrap();
+        wait_queued(&h, 2, 4800);
+        let audible = render_for(&mut h, 4800).iter().filter(|s| **s != 0.0).count();
+        assert!(audible > 4000, "{audible} of 4800 frames");
+    }
+
     /// When the device dies mid-sound (unplugged), playback moves to the
     /// new default device from the same spot instead of freezing on ▶.
     /// Uses the real output device, silently; skipped without one.
@@ -1721,6 +1815,7 @@ mod tests {
             return;
         }
         player.set_volume_db(MIN_DB);
+        player.shared.tap.set_on(true); // the spectrum analyser is shown
         player.play(p.clone(), 1.0);
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(player.state(), State::Playing);
@@ -1728,6 +1823,7 @@ mod tests {
         let generation = player.current.as_ref().unwrap().generation;
         player.shared.dead.store(true, SeqCst);
         player.poll();
+        let tapped = player.shared.tap.frames_written();
         let c = player.current.clone().unwrap();
         assert!(c.generation > generation, "restarted");
         assert_eq!(c.path, p);
@@ -1735,6 +1831,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(player.state(), State::Playing);
         assert!(player.position() > before, "plays on");
+        assert!(player.shared.tap.frames_written() > tapped, "the analyser hears the new device");
         player.stop();
     }
 
@@ -2383,9 +2480,10 @@ mod tests {
     fn bench_render() {
         let rate = 48000;
         let ch = 2;
-        for (name, vol) in [("0 dB", 1.0f32), ("-6 dB", 0.5), ("+6 dB soft", 2.0)] {
+        for (name, vol, tap) in [("0 dB", 1.0f32, false), ("-6 dB", 0.5, false), ("+6 dB soft", 2.0, false), ("0 dB + tap", 1.0, true)] {
             let shared = Arc::new(Shared::default());
             shared.volume.set(vol);
+            shared.tap.set_on(tap); // the spectrum analyser
             shared.soft_clip.store(true, SeqCst);
             let (mut dp, dc) = rtrb::RingBuffer::new(rate * ch * 2);
             let (mut mp, mc) = rtrb::RingBuffer::new(256);
