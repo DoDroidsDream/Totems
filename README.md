@@ -76,6 +76,11 @@ headings. It does two things, search and playback, and is built to be as fast as
   and played, so you can listen down a list hands-free. Esc stops it; files that won't play are
   skipped (it gives up after 20 in a row). An auditioned waveform selection doesn't move on,
   and neither does the list while several rows are selected.
+- **Shuffle Playlist** and **Loop Playlist** (Playback menu) work in a playlist view (a `pl:`
+  search), with Autoplay Next on or off. Shuffle: when a file ends, another one plays, picked
+  at random, each file once; the list keeps its order. Loop Playlist: after the last file it
+  goes on from the first (with Shuffle: a new random round). Loop, which repeats one file,
+  wins over both.
 - **Loop** (Playback menu): the file, or the waveform selection, repeats with no gap; the
   playhead and time wrap back each pass. Plain loops are sample-exact, for sounds made to
   loop. **Crossfade Loop** blends the last 10 ms of each pass into the start of the next

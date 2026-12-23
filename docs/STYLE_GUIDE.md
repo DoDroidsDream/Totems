@@ -373,7 +373,9 @@ The selection label (`0:01.200 – 0:02.500 (1.300 s)`, 11 px) sits top left on 
 
 ### Status bar
 
-`frame_bg`, margin 0×3. Left: count ("12,345 objects"), or progress ("Indexing… 1,204 files in
+`frame_bg`, margin 0×3. **[Liam]** The left text starts 12 px in (`WAVE_PAD`), under the
+waveform's bottom left corner, so the frame's left side stays clear (2026-12-23; it was 6 px).
+Left: count ("12,345 objects"), or progress ("Indexing… 1,204 files in
 48,210 folders"; after the count while a scan runs: "12,345 objects   ·   Indexing… …"), or a
 notice (info 2 s in `dim`, error 5 s in red). The folder count is there so a scan of drives
 with no audio never looks stuck. Right: player status (`▶ 0:12 / 0:30    48 kHz · 24-bit · Stereo ·
@@ -418,7 +420,7 @@ The menus, in order:
 |---|---|
 | File | Folders…, Bookmarks…, Playlists…, Rebuild Index, Exit |
 | Search | Match Case, Match Path, Enable Regex (checkboxes) |
-| Playback | Autoplay on Select, Autoplay Next, Loop, Crossfade Loop (checkboxes); Output ▸ (radio buttons: Windows Default, a line, then each device by name, numbers in order: "Analog (3+4)" before "Analog (11+12)"; a chosen device that's unplugged is listed last as "Name (not connected)"). Picking one closes the menu and the status bar says "Output: Name" |
+| Playback | Autoplay on Select, Autoplay Next, **[Liam]** Shuffle Playlist, Loop Playlist (2026-12-23: playlist views only; shuffle changes the order played, never the order shown), a line, Loop, Crossfade Loop (checkboxes); Output ▸ (radio buttons: Windows Default, a line, then each device by name, numbers in order: "Analog (3+4)" before "Analog (11+12)"; a chosen device that's unplugged is listed last as "Name (not connected)"). Picking one closes the menu and the status bar says "Output: Name" |
 | View | Dark; Classic Dark (greyed out unless Dark is on): the dark colours from before 2026-11-26, `DARK_CLASSIC`: `list_bg` and `search_bg` `#1F1F1F`, `frame_bg` and `scroll_track` `#2B2B2B`, the rest as Dark. Colour changes to Dark don't touch it |
 | Help | Search Syntax, Reset Folders to Defaults |
 

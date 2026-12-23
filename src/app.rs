@@ -42,6 +42,11 @@ pub struct Config {
     pub autoplay: bool,
     /// When a sound plays to its end, play the next row.
     pub autoplay_next: bool,
+    /// In a playlist view (`pl:` search): when a file ends, play another
+    /// one at random, each file once before any plays again.
+    pub shuffle_playlist: bool,
+    /// In a playlist view: after its last file, go on from the first.
+    pub loop_playlist: bool,
     /// Loop the sound (or the selection being auditioned).
     pub looping: bool,
     /// Crossfade loop joins (off: sample-exact).
@@ -82,6 +87,8 @@ impl Config {
             soft_clip: true,
             autoplay: true,
             autoplay_next: false,
+            shuffle_playlist: false,
+            loop_playlist: false,
             looping: false,
             loop_xfade: false,
             bookmarks: Vec::new(),
@@ -114,6 +121,8 @@ fn load_config(text: &str) -> Config {
             soft_clip: field(&fields, "soft_clip").unwrap_or(base.soft_clip),
             autoplay: field(&fields, "autoplay").unwrap_or(base.autoplay),
             autoplay_next: field(&fields, "autoplay_next").unwrap_or(base.autoplay_next),
+            shuffle_playlist: field(&fields, "shuffle_playlist").unwrap_or(base.shuffle_playlist),
+            loop_playlist: field(&fields, "loop_playlist").unwrap_or(base.loop_playlist),
             looping: field(&fields, "looping").unwrap_or(base.looping),
             loop_xfade: field(&fields, "loop_xfade").unwrap_or(base.loop_xfade),
             bookmarks: field(&fields, "bookmarks").unwrap_or_default(),
@@ -787,6 +796,11 @@ pub struct App {
     /// a row failed to play.
     advanced_gen: u64,
     next_fails: u32,
+    /// Shuffle Playlist: the files that have had their turn, and the
+    /// playlists (`res_lists`) they were played from.
+    shuffle_played: std::collections::HashSet<PathBuf>,
+    shuffle_for: Vec<String>,
+    shuffle_rng: u64,
     /// Playlists, as edited (saved in the background by `pl_io`).
     pls: Arc<Playlists>,
     pl_io: crate::playlist::Io,
@@ -902,6 +916,10 @@ impl App {
             status_shown: None,
             advanced_gen: 0,
             next_fails: 0,
+            shuffle_played: Default::default(),
+            shuffle_for: Vec::new(),
+            // Any odd number will do: a different order each run.
+            shuffle_rng: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1,
             pls: Arc::new(Playlists { dir: pl_dir, lists: Vec::new() }),
             pl_io,
             pl_gen: 0,
@@ -1125,7 +1143,9 @@ impl App {
     /// Autoplay Next: a file that played to its end (not stopped with Esc,
     /// not a selection being auditioned) moves the list on one row and
     /// plays it. Files that won't play are skipped, up to `MAX_NEXT_FAILS`
-    /// in a row.
+    /// in a row. [Liam] In a playlist view, Shuffle Playlist and Loop
+    /// Playlist carry on too (Autoplay Next on or not): a random file that
+    /// hasn't had its turn, and from the last file back to the first.
     fn autoplay_next(&mut self) {
         if self.player.state() != State::Ended {
             return;
@@ -1138,7 +1158,9 @@ impl App {
         // later doesn't jump on from a file that ended long ago.
         self.advanced_gen = cur.load_gen;
         // Moving on would drop a selection of several rows.
-        if !self.cfg.autoplay_next || self.cfg.looping || !self.multi.is_empty() {
+        let in_pl = !self.res_lists.is_empty();
+        let (shuffle, loop_pl) = (in_pl && self.cfg.shuffle_playlist, in_pl && self.cfg.loop_playlist);
+        if !(self.cfg.autoplay_next || shuffle || loop_pl) || self.cfg.looping || !self.multi.is_empty() {
             return;
         }
         self.next_fails = if self.player.error().is_some() { self.next_fails + 1 } else { 0 };
@@ -1148,7 +1170,31 @@ impl App {
             return;
         }
         let row = self.res_index.as_ref().and_then(|ix| row_of(ix, &self.results, &cur.path));
-        if let Some(next) = next_row(row, cur.end.is_some(), self.results.len()) {
+        let n = self.results.len();
+        let next = match row.filter(|_| cur.end.is_none() && (shuffle || loop_pl)) {
+            Some(r) if shuffle => {
+                if self.shuffle_for != self.res_lists {
+                    self.shuffle_for = self.res_lists.clone();
+                    self.shuffle_played.clear();
+                }
+                self.shuffle_played.insert(cur.path.clone());
+                // xorshift: no need for more.
+                let mut x = self.shuffle_rng;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.shuffle_rng = x;
+                let (next, again) =
+                    shuffled_row(r, n, loop_pl, |i| self.entry_path(i).is_some_and(|p| self.shuffle_played.contains(&p)), x);
+                if again {
+                    self.shuffle_played.clear();
+                }
+                next
+            }
+            Some(r) => Some(if r + 1 < n { r + 1 } else { 0 }),
+            None => next_row(row, cur.end.is_some(), n),
+        };
+        if let Some(next) = next {
             self.select(next, true, false);
             self.play_selected(0.0);
         }
@@ -1705,6 +1751,10 @@ impl App {
                     .on_hover_text("Play a file as soon as it's selected. Off: Enter, Space or double-click plays.");
                 ui.checkbox(&mut self.cfg.autoplay_next, "Autoplay Next")
                     .on_hover_text("When a file plays to its end, play the next one in the list. Loop wins.");
+                ui.checkbox(&mut self.cfg.shuffle_playlist, "Shuffle Playlist")
+                    .on_hover_text("In a playlist (a pl: search): when a file ends, play another at random, each file once. The list keeps its order.");
+                ui.checkbox(&mut self.cfg.loop_playlist, "Loop Playlist")
+                    .on_hover_text("In a playlist (a pl: search): after the last file, go on from the first.");
                 ui.separator();
                 if ui.checkbox(&mut self.cfg.looping, "Loop").on_hover_text("Repeat the file, or the waveform selection.").changed() {
                     self.player.set_loop(self.cfg.looping);
@@ -2451,7 +2501,10 @@ impl App {
     fn status(&mut self, ui: &mut egui::Ui) {
         let p = self.pal();
         ui.horizontal(|ui| {
-            ui.add_space(6.0);
+            // [Liam] The text starts under the waveform's bottom left
+            // corner (column L), not left of it: the frame's left side
+            // stays clear all the way down.
+            ui.add_space(WAVE_PAD);
             let notice = self.notice.as_ref().and_then(|n| n.remaining().map(|left| (n, left)));
             let left = if let Some((n, left)) = notice {
                 ui.ctx().request_repaint_after(Duration::from_secs_f32(left));
@@ -3071,6 +3124,21 @@ const MAX_NEXT_FAILS: u32 = 20;
 /// none after the last row, or after a selection was auditioned.
 fn next_row(row: Option<usize>, was_range: bool, len: usize) -> Option<usize> {
     row.filter(|_| !was_range).map(|r| r + 1).filter(|&r| r < len)
+}
+
+/// Shuffle Playlist: the row to play after `row`, picked by `rnd` from the
+/// rows that haven't `played`. When every row has: none, or with
+/// `looping` any row but this one (the only row, if there is one), and
+/// true: a new round starts.
+fn shuffled_row(row: usize, len: usize, looping: bool, played: impl Fn(usize) -> bool, rnd: u64) -> (Option<usize>, bool) {
+    let pick = |rows: Vec<usize>| (!rows.is_empty()).then(|| rows[(rnd % rows.len() as u64) as usize]);
+    if let Some(r) = pick((0..len).filter(|&r| r != row && !played(r)).collect()) {
+        return (Some(r), false);
+    }
+    if !looping || len == 0 {
+        return (None, false);
+    }
+    (pick((0..len).filter(|&r| r != row).collect()).or(Some(row.min(len - 1))), true)
 }
 
 /// Player state icon in the status bar.
@@ -4034,6 +4102,42 @@ mod tests {
         // What it fills in searches those playlists.
         let q = Query::parse(r#"pl:"Impacts;Ivory Keys" "#, &Options::default()).unwrap();
         assert!(q.has_playlist());
+    }
+
+    #[test]
+    fn shuffle_plays_every_file_once_then_stops_or_starts_over() {
+        for looping in [false, true] {
+            let (n, mut row, mut x) = (7usize, 2usize, 0x9E37_79B9_7F4A_7C15u64);
+            let mut played = std::collections::HashSet::from([row]);
+            let mut order = vec![row];
+            for _ in 0..n - 1 {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let (next, again) = shuffled_row(row, n, looping, |r| played.contains(&r), x >> 33);
+                assert!(!again);
+                row = next.expect("files left");
+                assert!(played.insert(row), "row {row} played twice: {order:?}");
+                order.push(row);
+            }
+            assert_eq!(played.len(), n);
+            assert_ne!(order, [2, 3, 4, 5, 6, 0, 1], "not just the list's order");
+            // Every file has had its turn.
+            let (next, again) = shuffled_row(row, n, looping, |r| played.contains(&r), 5);
+            assert_eq!(again, looping);
+            assert_eq!(next.is_some(), looping);
+            assert_ne!(next, Some(row), "a new round doesn't start with the file that just ended");
+        }
+        assert_eq!(shuffled_row(0, 1, true, |_| true, 9), (Some(0), true), "one file: it again");
+        assert_eq!(shuffled_row(0, 1, false, |_| true, 9), (None, false));
+        assert_eq!(shuffled_row(0, 0, true, |_| true, 9), (None, false));
+    }
+
+    #[test]
+    fn playlist_options_survive_a_save() {
+        let c = Config { shuffle_playlist: true, loop_playlist: true, ..Config::without_roots() };
+        let back = load_config(&ron::to_string(&c).unwrap());
+        assert!(back.shuffle_playlist && back.loop_playlist);
+        let old = load_config("(roots:[])");
+        assert!(!old.shuffle_playlist && !old.loop_playlist);
     }
 
     #[test]
