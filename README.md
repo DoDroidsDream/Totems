@@ -104,6 +104,10 @@ headings. It does two things, search and playback, and is built to be as fast as
 - **Survives unplugging:** unplug the headphones or interface and playback carries on from
   the same spot on the default device (paused stays paused).
 - **Waveform strip** for the selected file, drawn as it decodes:
+  - **Mouse wheel** over it zooms in and out along the time axis, about the pointer, as far in
+    as single samples. **Ctrl+wheel** makes the wave taller (up to 64 times), for quiet
+    sounds. **Shift+wheel** slides a zoomed view left and right. A zoomed view follows
+    playback when it runs off the right edge, and another file starts unzoomed.
   - **Click** to move the playhead there. Playback continues from that point, or starts there
     if stopped. If paused, it stays paused at the new spot. The wave is inset from the left
     edge; a click in that gap goes to 0:00.
@@ -172,6 +176,9 @@ headings. It does two things, search and playback, and is built to be as fast as
 | Ctrl+drag waveform | scrub |
 | right-click waveform | move the playhead, keeping the selection |
 | drag waveform top edge | make the waveform taller or shorter |
+| wheel on waveform | zoom in / out along time, about the pointer |
+| Ctrl+wheel on waveform | zoom the wave's height |
+| Shift+wheel on waveform | slide a zoomed view |
 
 ## Build
 

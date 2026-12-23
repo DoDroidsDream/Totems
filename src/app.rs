@@ -8,7 +8,7 @@ use crate::player::{MAX_DB, MIN_DB, Player, State};
 use crate::playlist::{Playlist, Playlists};
 use crate::query::{Options, Query, SortKey, mentions_playlist, search_in};
 use crate::selection::{MAX_COPY, Multi, clipboard_text};
-use crate::workers::{InfoCache, Waves};
+use crate::workers::{DetailKey, Details, InfoCache, Waves};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Event, FontFamily, FontId, Key, Layout, Modifiers, RichText, Sense,
     Stroke, TextFormat, Vec2, text::LayoutJob,
@@ -446,6 +446,70 @@ const WAVE_H: f32 = 56.0;
 const WAVE_H_MIN: f32 = 32.0;
 const WAVE_H_MAX: f32 = 400.0;
 
+/// The part of a file the waveform strip shows. [Liam] The wheel over the
+/// strip zooms along the time axis, about the pointer; Ctrl+wheel makes the
+/// wave taller; Shift+wheel slides a zoomed view.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct WaveView {
+    /// Times magnified along the time axis: 1 shows the whole file.
+    zoom: f64,
+    /// The left edge, as a fraction of the file.
+    start: f64,
+    /// Times magnified in height: 1 puts full scale at the strip's edges.
+    gain: f32,
+}
+
+impl WaveView {
+    const FULL: WaveView = WaveView { zoom: 1.0, start: 0.0, gain: 1.0 };
+    /// One wheel notch.
+    const STEP: f64 = 1.25;
+    const MAX_GAIN: f32 = 64.0;
+
+    /// The fraction of the file at `x` (0 to 1 across the strip).
+    fn at(&self, x: f64) -> f64 {
+        self.start + x / self.zoom
+    }
+
+    /// Where fraction `f` of the file is across the strip (outside 0 to 1:
+    /// out of view).
+    fn x_of(&self, f: f64) -> f64 {
+        (f - self.start) * self.zoom
+    }
+
+    fn with_start(self, start: f64) -> Self {
+        Self { start: start.clamp(0.0, 1.0 - 1.0 / self.zoom), ..self }
+    }
+
+    /// `notches` in (out if negative), up to `max`, keeping what is at `x`
+    /// (0 to 1 across the strip) where it is.
+    fn zoomed(self, notches: f64, x: f64, max: f64) -> Self {
+        let anchor = self.at(x);
+        let mut zoom = (self.zoom * Self::STEP.powf(notches)).clamp(1.0, max.max(1.0));
+        if zoom < 1.001 {
+            zoom = 1.0; // all the way out is exactly the whole file
+        }
+        Self { zoom, ..self }.with_start(anchor - x / zoom)
+    }
+
+    /// Slide by `notches` tenths of the view.
+    fn slid(self, notches: f64) -> Self {
+        self.with_start(self.start + notches * 0.1 / self.zoom)
+    }
+
+    fn taller(self, notches: f32) -> Self {
+        let gain = (self.gain * (Self::STEP as f32).powf(notches)).clamp(1.0, Self::MAX_GAIN);
+        Self { gain: if gain < 1.001 { 1.0 } else { gain }, ..self }
+    }
+
+    /// Playback went from `before` to `now` (fractions of the file): if
+    /// that took it off the right edge, the view turns the page. A view
+    /// moved elsewhere by hand stays put.
+    fn following(self, before: f64, now: f64) -> Self {
+        let end = self.start + 1.0 / self.zoom;
+        if self.zoom > 1.0 && before >= self.start && before < end && now >= end { self.with_start(now) } else { self }
+    }
+}
+
 /// Whether the app's shortcuts may use the keyboard this frame: not while
 /// another text field (the Folders path box) has focus, or Enter, Space,
 /// arrows and Home/End would be taken from it.
@@ -748,6 +812,8 @@ pub struct App {
     player: Player,
     infos: Arc<InfoCache>,
     waves: Arc<Waves>,
+    /// Close-up peaks for the zoomed waveform.
+    details: Arc<Details>,
     show_folders: bool,
     folder_input: String,
     show_bookmarks: bool,
@@ -768,6 +834,17 @@ pub struct App {
     wave_drag: Option<f64>,
     /// A Ctrl+left drag on the waveform is scrubbing.
     wave_scrub: bool,
+    /// The part of the file the waveform shows, the file it is for (another
+    /// file starts unzoomed), and where the strip was last frame.
+    wave_view: WaveView,
+    wave_view_for: Option<PathBuf>,
+    wave_rect: Option<egui::Rect>,
+    /// Wheel notches over the waveform not yet applied: zoom along (plain),
+    /// zoom up (Ctrl), slide (Shift).
+    wave_wheel: [f32; 3],
+    /// Where playback was when the waveform was last drawn, as a fraction
+    /// of the file: the view follows when it runs off the right edge.
+    wave_last_frac: f64,
     /// Transient message for the status bar.
     notice: Option<Notice>,
     /// The OS drag loop swallows the mouse-up; replay it to egui.
@@ -885,7 +962,8 @@ impl App {
             page_rows: 20,
             player,
             infos: InfoCache::new(threads, repaint.clone()),
-            waves: Waves::new(repaint),
+            waves: Waves::new(repaint.clone()),
+            details: Details::new(repaint),
             show_folders: false,
             folder_input: String::new(),
             show_bookmarks: false,
@@ -900,6 +978,11 @@ impl App {
             wsel: None,
             wave_drag: None,
             wave_scrub: false,
+            wave_view: WaveView::FULL,
+            wave_view_for: None,
+            wave_rect: None,
+            wave_wheel: [0.0; 3],
+            wave_last_frac: 0.0,
             notice: None,
             release_pointer: false,
             scroll_intent: ScrollIntent::default(),
@@ -2290,6 +2373,8 @@ impl App {
         if resp.is_pointer_button_down_on() {
             self.list_focus = true;
         }
+        self.wave_rect = Some(rect);
+        let wheel = std::mem::take(&mut self.wave_wheel);
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, p.bg);
         // The wave is inset by the same pad on both sides, framed by black
@@ -2304,6 +2389,10 @@ impl App {
         let Some(path) = self.sel_path.clone().or_else(|| self.player.current.as_ref().map(|c| c.path.clone())) else {
             return;
         };
+        if self.wave_view_for.as_ref() != Some(&path) {
+            self.wave_view_for = Some(path.clone());
+            self.wave_view = WaveView::FULL;
+        }
         // The file's size and mtime from the index: a file rewritten in
         // place gets a fresh waveform and Length (B34).
         let stamp = self.res_index.as_ref().and_then(|ix| ix.find(&path).map(|i| (ix.size[i], ix.mtime[i]))).unwrap_or((0, 0));
@@ -2327,38 +2416,84 @@ impl App {
             _ => 0.0,
         };
         let w = rect.width().max(1.0);
+        let cols = w as usize;
         let mid = rect.center().y;
         let half = rect.height() * 0.5 - 4.0;
-        let play_x = rect.left() + frac * w;
+        // The file's length in frames, for the zoom's limit and close-ups.
+        let frames = info
+            .as_ref()
+            .and_then(|i| i.frames.or_else(|| duration.map(|d| (d * i.rate as f64) as u64)))
+            .filter(|_| duration.is_some_and(|d| d > 0.0))
+            .unwrap_or(0);
+        // The wheel: zoom about the pointer (the middle, if it has left).
+        if frames > 0 && wheel != [0.0; 3] {
+            let at = resp.hover_pos().or_else(|| ui.ctx().pointer_latest_pos()).map_or(0.5, |h| ((h.x - rect.left()) / w).clamp(0.0, 1.0));
+            // As far in as 8 points a sample.
+            let max = frames as f64 * 8.0 / cols.max(1) as f64;
+            self.wave_view = self.wave_view.zoomed(wheel[0] as f64, at as f64, max).slid(-wheel[2] as f64).taller(wheel[1]);
+        } else if is_current && state == State::Playing {
+            self.wave_view = self.wave_view.following(self.wave_last_frac, frac as f64);
+        }
+        self.wave_last_frac = frac as f64;
+        let view = self.wave_view;
+        let x_of = |f: f64| rect.left() + (view.x_of(f) as f32) * w;
+        let in_view = |x: f32| x >= rect.left() - 0.5 && x <= rect.right() + 0.5;
+        let play_x = x_of(frac as f64);
         let sel = self.selection_for(&path);
-        // Selection as an x range on screen.
+        // Selection as an x range on screen (zoomed in, it may reach past
+        // either edge).
         let sel_x = match (sel, duration.filter(|d| *d > 0.0)) {
-            (Some((a, b)), Some(d)) => Some((rect.left() + (a / d) as f32 * w, rect.left() + (b / d) as f32 * w)),
+            (Some((a, b)), Some(d)) => Some((x_of(a / d), x_of(b / d))),
             _ => None,
         };
         if let Some((xa, xb)) = sel_x {
-            let r = egui::Rect::from_x_y_ranges(xa..=xb.max(xa + 1.0), rect.top() + 1.0..=rect.bottom());
-            painter.rect_filled(r, 0.0, p.accent.gamma_multiply(0.16));
-            for x in [xa, xb] {
+            let (fa, fb) = (xa.max(rect.left()), xb.max(xa + 1.0).min(rect.right()));
+            let r = egui::Rect::from_x_y_ranges(fa..=fb, rect.top() + 1.0..=rect.bottom());
+            if fb > fa {
+                painter.rect_filled(r, 0.0, p.accent.gamma_multiply(0.16));
+            }
+            for x in [xa, xb].into_iter().filter(|x| in_view(*x)) {
                 painter.line_segment([egui::pos2(x, r.top()), egui::pos2(x, r.bottom())], Stroke::new(1.0, p.accent.gamma_multiply(0.7)));
             }
         }
-        let cols = w as usize;
         let mut mesh = egui::Mesh::default();
         let ppp = ui.ctx().pixels_per_point();
         let snap = |v: f32| (v * ppp).round() / ppp;
         let play_at = (frac > 0.0).then_some(play_x);
+        // Zoomed in past the overview's blocks (fewer than one a column):
+        // a close-up of the part in view, decoded in the background. Until
+        // it arrives the overview stands in, in steps.
+        let close_up = (view.zoom > 1.0 && frames > 0 && (expected as f64 / view.zoom) < cols as f64)
+            .then(|| {
+                let from = (view.start * frames as f64) as u64;
+                let to = ((view.at(1.0) * frames as f64).ceil() as u64).clamp(from + 1, frames.max(from + 1));
+                self.details.get(&DetailKey { path: path.clone(), stamp, from, to, bins: cols })
+            })
+            .flatten();
         for x in 0..cols {
-            let b0 = x * expected / cols;
-            let b1 = ((x + 1) * expected / cols).max(b0 + 1);
-            if b0 >= peaks.len() {
-                break;
-            }
             let (mut lo, mut hi) = (0f32, 0f32);
-            for &(a, b) in &peaks[b0..b1.min(peaks.len())] {
-                lo = lo.min(a);
-                hi = hi.max(b);
+            if let Some(bins) = &close_up {
+                if bins.is_empty() {
+                    break;
+                }
+                (lo, hi) = bins[(x * bins.len() / cols).min(bins.len() - 1)];
+            } else {
+                // Unzoomed this is whole-number arithmetic, as it always was.
+                let (b0, b1) = if view.zoom == 1.0 {
+                    (x * expected / cols, (x + 1) * expected / cols)
+                } else {
+                    let b = |x: usize| (view.at(x as f64 / cols as f64) * expected as f64) as usize;
+                    (b(x), b(x + 1))
+                };
+                if b0 >= peaks.len() {
+                    break;
+                }
+                for &(a, b) in &peaks[b0..b1.max(b0 + 1).min(peaks.len())] {
+                    lo = lo.min(a);
+                    hi = hi.max(b);
+                }
             }
+            let (lo, hi) = (lo * view.gain, hi * view.gain);
             let px = rect.left() + x as f32;
             let y0 = snap(mid - hi.clamp(-1.0, 1.0) * half);
             let y1 = snap(mid - lo.clamp(-1.0, 1.0) * half).max(y0 + 1.0 / ppp);
@@ -2382,7 +2517,7 @@ impl App {
         // downward triangle on each selection edge...
         let top = rect.top() + 1.0;
         if let Some((xa, xb)) = sel_x {
-            for x in [xa, xb] {
+            for x in [xa, xb].into_iter().filter(|x| in_view(*x)) {
                 let pts = vec![
                     egui::pos2(x - CROWN_HALF, top),
                     egui::pos2(x + CROWN_HALF, top),
@@ -2394,7 +2529,7 @@ impl App {
         // ...and a purple playhead with a small black-outlined orange square
         // on top. Hidden once playback has ended, so it doesn't sit at the
         // end of the timeline after a sound finishes.
-        if let Some(x) = play_at.filter(|_| state != State::Ended && !(is_current && self.player.loading())) {
+        if let Some(x) = play_at.filter(|x| in_view(*x) && state != State::Ended && !(is_current && self.player.loading())) {
             painter.line_segment([egui::pos2(x, top), egui::pos2(x, rect.bottom())], Stroke::new(1.0, p.playhead));
             let h = PLAYHEAD_CROWN_HALF;
             // Keep the whole crown inside the strip at either end.
@@ -2416,7 +2551,7 @@ impl App {
         // a new selection, from anywhere, inside the old one too. Ctrl+left
         // drag: scrub. Right click: seek, keeping the selection.
         let Some(d) = duration.filter(|d| *d > 0.0) else { return };
-        let t_at = |x: f32| ((x - rect.left()) / w).clamp(0.0, 1.0) as f64 * d;
+        let t_at = |x: f32| view.at(((x - rect.left()) / w).clamp(0.0, 1.0) as f64) * d;
         let in_sel = |t: f64| sel.is_some_and(|(a, b)| t >= a && t <= b);
         let ctx = ui.ctx().clone();
         // Inside the selection, playing stays inside it (it still stops or
@@ -2479,7 +2614,7 @@ impl App {
         if (resp.drag_stopped_by(Primary) || resp.drag_stopped_by(Secondary)) && self.wave_drag.take().is_some() {
             match self.selection_for(&path) {
                 // Anything under ~3 px is a sloppy click, not a selection.
-                Some((a, b)) if (b - a) / d * w as f64 >= 3.0 => {
+                Some((a, b)) if (b - a) / d * view.zoom * w as f64 >= 3.0 => {
                     self.player.play_range(path.clone(), a, Some(b));
                 }
                 _ => self.wsel = None,
@@ -3027,6 +3162,8 @@ impl App {
             ("Right-click name", "copy path"),
             ("Right-click path", "copy folder"),
             ("Click ▶ status", "go to playing file"),
+            ("Wheel on waveform", "zoom in / out"),
+            ("Ctrl+wheel  /  Shift+wheel", "taller  /  slide"),
             ("Click / drag wave", "seek / select"),
             ("Right-drag wave", "new selection"),
             ("Ctrl+drag wave", "scrub"),
@@ -3478,6 +3615,31 @@ impl eframe::App for App {
                     raw.events.retain(|e| !is_list_wheel(e));
                     self.list_wheel_rows -= wheel_steps(&wheel, &mut self.list_wheel_acc, WHEEL_ROWS_PER_NOTCH, ROW_H);
                 }
+            }
+        }
+        // [Liam] The wheel over the waveform zooms it: along the time axis,
+        // with Ctrl in height, with Shift it slides a zoomed view.
+        if let Some(wave) = self.wave_rect {
+            let pos = raw
+                .events
+                .iter()
+                .rev()
+                .find_map(|e| if let Event::PointerMoved(p) = e { Some(*p) } else { None })
+                .or_else(|| ctx.input(|i| i.pointer.latest_pos()));
+            if pos.is_some_and(|p| wheel_over_list(ctx, wave, p)) {
+                raw.events.retain(|e| {
+                    let Event::MouseWheel { unit, delta, modifiers, .. } = e else { return true };
+                    let notches = |d: f32| match unit {
+                        egui::MouseWheelUnit::Line => d,
+                        egui::MouseWheelUnit::Point => d / WHEEL_POINTS_PER_STEP,
+                        egui::MouseWheelUnit::Page => d * 10.0,
+                    };
+                    let slot = if modifiers.command || modifiers.ctrl { 1 } else if modifiers.shift { 2 } else { 0 };
+                    self.wave_wheel[slot] += notches(delta.y);
+                    // A sideways wheel or trackpad slides too.
+                    self.wave_wheel[2] += notches(delta.x);
+                    false
+                });
             }
         }
         if std::mem::take(&mut self.release_pointer) {
@@ -4138,6 +4300,46 @@ mod tests {
         assert!(back.shuffle_playlist && back.loop_playlist);
         let old = load_config("(roots:[])");
         assert!(!old.shuffle_playlist && !old.loop_playlist);
+    }
+
+    #[test]
+    fn waveform_zoom_keeps_what_is_under_the_pointer() {
+        let v = WaveView::FULL.zoomed(3.0, 0.25, 1000.0);
+        assert!((v.zoom - 1.25f64.powi(3)).abs() < 1e-9);
+        assert!((v.at(0.25) - 0.25).abs() < 1e-9, "the point under the pointer stays");
+        assert!((v.x_of(v.at(0.7)) - 0.7).abs() < 1e-9);
+        // At the edges the view stops at the file's ends.
+        let left = WaveView::FULL.zoomed(4.0, 0.0, 1000.0);
+        assert_eq!(left.start, 0.0);
+        let right = WaveView::FULL.zoomed(4.0, 1.0, 1000.0);
+        assert!((right.at(1.0) - 1.0).abs() < 1e-9);
+        // Out again: exactly the whole file, wherever the pointer is.
+        assert_eq!(v.zoomed(-3.0, 0.9, 1000.0), WaveView::FULL);
+        assert_eq!(v.zoomed(-50.0, 0.1, 1000.0), WaveView::FULL);
+        // No further in than the limit; a short file may not zoom at all.
+        assert_eq!(WaveView::FULL.zoomed(99.0, 0.5, 16.0).zoom, 16.0);
+        assert_eq!(WaveView::FULL.zoomed(5.0, 0.5, 0.3), WaveView::FULL);
+        // Sliding stays inside the file and does nothing unzoomed.
+        assert_eq!(v.slid(-100.0).start, 0.0);
+        assert!((v.slid(100.0).at(1.0) - 1.0).abs() < 1e-9);
+        assert_eq!(WaveView::FULL.slid(3.0), WaveView::FULL);
+        // Height: 1 to 64 times, and it leaves the time axis alone.
+        let t = v.taller(2.0);
+        assert!((t.gain - 1.5625).abs() < 1e-5);
+        assert_eq!((t.zoom, t.start), (v.zoom, v.start));
+        assert_eq!(v.taller(-9.0).gain, 1.0);
+        assert_eq!(v.taller(99.0).gain, WaveView::MAX_GAIN);
+    }
+
+    #[test]
+    fn zoomed_waveform_follows_playback_off_its_right_edge() {
+        let v = WaveView::FULL.zoomed(4.0, 0.0, 1000.0); // shows 0 to about 0.41
+        let end = v.at(1.0);
+        assert_eq!(v.following(end - 0.02, end - 0.01), v, "still in view");
+        let next = v.following(end - 0.01, end + 0.001);
+        assert!((next.start - (end + 0.001)).abs() < 1e-9, "the page turns to the playhead");
+        assert_eq!(v.following(0.8, 0.81), v, "playing somewhere else: the view stays where it was put");
+        assert_eq!(WaveView::FULL.following(0.99, 1.0), WaveView::FULL);
     }
 
     #[test]

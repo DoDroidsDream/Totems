@@ -42,7 +42,7 @@ numbers go stale.
 | Keyboard shortcuts | `fn handle_keys`, `fn raw_input_hook`, `fn keyboard_is_ours` |
 | Menu bar, output device menu | `fn menu`, `fn output_menu` |
 | Results list: headings, rows, clicks, scrolling | `fn header_cell`, `fn table`, `fn name_job`, `fn list_top_row`, `fn bar_handle`, `struct ScrollIntent` |
-| Waveform strip, time selection, scrub | `fn waveform`, `fn wave_frame`, `fn selection_for`, `fn consume_seek` |
+| Waveform strip, time selection, scrub, wheel zoom | `fn waveform`, `fn wave_frame`, `fn selection_for`, `fn consume_seek`, `struct WaveView` (wheel events are taken in `raw_input_hook`, as the list's are) |
 | Status bar, transport icon, messages | `fn status`, `fn player_status`, `fn paint_transport`, `struct Notice`, `fn go_to_playing` |
 | Volume fader | `fn volume_ui`, `fn fader_db`, `fn fader_pos` |
 | Search box caret, bars between pasted paths | `fn paint_caret`, `fn search_job` |
@@ -63,6 +63,7 @@ numbers go stale.
 | `scan0..n` | the folder walk of a scan (`index::scan_pool`) | Its own rayon pool. **Never run blocking or self-spawning work on rayon's global pool**: a worker takes its own jobs and steals from others before it takes one sent in from outside, so on the shared pool a typed search waited 4–7 s for the start-up rescan (now ≈ 3 ms, worst 17 ms), and so did `Multi::remap` on the UI thread and the first partial index |
 | `info0..3` | header probes for visible rows | LIFO, queue capped at 256 |
 | `waveform` | full decode to min/max peaks | Latest wins; cancels mid-file when a newer request arrives |
+| `wavezoom` | close-up peaks for a zoomed waveform (`workers::Details`): seek, then decode only the part in view into one (min, max) per strip column | Latest wins; cancels when a newer request arrives. Only asked for once the overview has fewer than one block a column; until it arrives the overview is drawn in its place |
 | `playlists` | every playlist read and write | One thread, jobs in order, so a reload always sees the saves queued before it. The UI edits its in-memory copy at once and queues the save (temp file + rename); a reload asked for before the latest edit is dropped (`pl_edits` tag) |
 
 ## Data layout (index)
@@ -273,6 +274,7 @@ Measured on 4 cores in Linux CI; Windows desktops are typically faster. Rows mar
 | Scan 79k audio files / 3.3k dirs (warm, Windows, SATA SSD) | ≈ 17 ms (was 45 ms with jwalk + re-list) | `TOTEMS_SCAN='F:\Samples' cargo test --release scan_root -- --ignored --nocapture` |
 | Open to first decoded audio | ≤ 3 ms (real files, warm: WAV 0.07 ms, FLAC 0.2 ms, MP3 0.09 ms median) | `TOTEMS_AUDIO_LIST=files.txt cargo test --release bench_open_first -- --ignored --nocapture` |
 | Keypress to sound | 1 device buffer (~10 ms); never a gap after a switch, rendered in real time | `switching_is_click_free_and_immediate`, `a_switch_never_starves_the_new_sound`, `rapid_switching_never_clicks` |
+| Waveform close-up, 1,900 columns | background; 25 s WAV 0.2–4 ms; 13 min 24-bit FLAC 338 ms at 2.2 times (the least zoom that needs one), 45 ms at 20 times, 1.7 ms at 1,000 times | `TOTEMS_WAVE=file cargo test --release bench_wave_close_up -- --ignored --nocapture` |
 | Waveform, 10 min 48 kHz stereo | ≈ decode time (WAV 120 ms, FLAC 250 ms; was 235 / 361 ms) | `TOTEMS_WAVE=file cargo test --release bench_waveform -- --ignored --nocapture` |
 | Resampler, 44.1→48 kHz stereo | ≤ 1 ms per second of audio (was 10 ms) | `cargo test --release bench_resampler -- --ignored --nocapture` |
 | Resampler setup per Load | ≤ 1 µs (cached kernel; cold 44.1→48 kHz build 0.36 ms, was 1.1 ms on every Load) | `cargo test --release bench_resampler_new -- --ignored --nocapture` |

@@ -37,7 +37,7 @@ app's own code isn't.
   `target/release`, so build a second copy and drive that:
   `CARGO_TARGET_DIR=target/preview cargo build --release`, then
   `pwsh -STA -NoProfile -File .claude/tools/drive-preview.ps1 -Dir <folder for shots> -Steps '<steps>'`
-  (steps: `click:x,y`, `rclick:x,y`, `keys:^v`, `clip:text`, `getclip`, `wait:ms`, `shot:name`;
+  (steps: `click:x,y`, `rclick:x,y`, `wheel:x,y,notches` (`cwheel` with Ctrl, `swheel` with Shift), `keys:^v`, `clip:text`, `getclip`, `wait:ms`, `shot:name`;
   x,y in physical pixels of the client area). It puts the preview on top, clicks with the real
   mouse, sends keys only while the preview is the foreground window, captures with
   `PrintWindow`, restores the clipboard and stops the preview. The preview shares Liam's

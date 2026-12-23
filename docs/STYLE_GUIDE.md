@@ -371,6 +371,14 @@ faint `dim` line. Cursor: text beam to select, grab inside a selection, resize w
 The selection label (`0:01.200 – 0:02.500 (1.300 s)`, 11 px) sits top left on a translucent
 `bg` chip.
 
+**[Liam]** (2026-12-23) The wheel over the strip zooms it along the time axis, about the
+pointer, 1.25 times a notch, from the whole file down to 8 points a sample. Ctrl+wheel zooms
+the height (1 to 64 times, clipped at the strip's edges); Shift+wheel, or a sideways wheel,
+slides a zoomed view by a tenth. No scroll bar, no zoom buttons and no zoom readout. A zoomed
+view turns the page when playback runs off its right edge (not if it was moved elsewhere), and
+another file starts unzoomed. Selection edges, crowns and the playhead are simply not drawn
+when out of view.
+
 ### Status bar
 
 `frame_bg`, margin 0×3. **[Liam]** The left text starts 12 px in (`WAVE_PAD`), under the

@@ -293,9 +293,154 @@ fn compute(
     true
 }
 
+// ------------------------------------------------------ waveform close-up
+
+/// Which close-up: frames `from..to` of a file, in `bins` (min, max) pairs.
+#[derive(Clone, PartialEq, Debug)]
+pub struct DetailKey {
+    pub path: PathBuf,
+    pub stamp: Stamp,
+    pub from: u64,
+    pub to: u64,
+    pub bins: usize,
+}
+
+type Peaks = Arc<Vec<(f32, f32)>>;
+
+/// Peaks for the zoomed-in waveform. The overview (`Wave`) holds about
+/// 4,096 blocks for the whole file, far too few once a part of it fills
+/// the strip, so the part in view is decoded again at the strip's own
+/// resolution. One at a time, latest wins, off the UI thread.
+pub struct Details {
+    ready: Mutex<Option<(DetailKey, Peaks)>>,
+    asked: Mutex<Option<DetailKey>>,
+    tx: crossbeam_channel::Sender<DetailKey>,
+}
+
+impl Details {
+    pub fn new(repaint: Repaint) -> Arc<Self> {
+        let (tx, rx) = crossbeam_channel::unbounded::<DetailKey>();
+        let me = Arc::new(Self { ready: Mutex::new(None), asked: Mutex::new(None), tx });
+        let weak = Arc::downgrade(&me);
+        std::thread::Builder::new()
+            .name("wavezoom".into())
+            .spawn(move || {
+                while let Ok(mut key) = rx.recv() {
+                    while let Ok(k) = rx.try_recv() {
+                        key = k;
+                    }
+                    // None: a newer request came in; that one is next.
+                    let Some(peaks) = detail(&key, &rx) else { continue };
+                    let Some(me) = weak.upgrade() else { return };
+                    *me.ready.lock() = Some((key, Arc::new(peaks)));
+                    repaint();
+                }
+            })
+            .expect("spawn waveform close-up worker");
+        me
+    }
+
+    /// The close-up for `key` if it's ready. If not, it is asked for (once)
+    /// and the UI is repainted when it arrives.
+    pub fn get(&self, key: &DetailKey) -> Option<Peaks> {
+        if let Some((k, p)) = &*self.ready.lock()
+            && k == key
+        {
+            return Some(p.clone());
+        }
+        let mut asked = self.asked.lock();
+        if asked.as_ref() != Some(key) {
+            *asked = Some(key.clone());
+            let _ = self.tx.send(key.clone());
+        }
+        None
+    }
+}
+
+/// Decode `key`'s frames into its bins. None if a newer request arrived.
+/// A file that won't open or seek gives silence (the overview already
+/// says "No preview").
+fn detail(key: &DetailKey, rx: &crossbeam_channel::Receiver<DetailKey>) -> Option<Vec<(f32, f32)>> {
+    let len = key.to.saturating_sub(key.from);
+    let bins = key.bins.min(len as usize);
+    let mut out = vec![(0f32, 0f32); bins];
+    let Ok(mut src) = Source::open(&key.path) else { return Some(out) };
+    if bins == 0 || src.info.rate == 0 || src.seek(key.from as f64 / src.info.rate as f64).is_err() {
+        return Some(out);
+    }
+    let mut buf = Vec::new();
+    let (mut pos, mut packets) = (0u64, 0usize);
+    while pos < len
+        && let Some(ch) = src.next(&mut buf)
+    {
+        let mut rest = &buf[..buf.len() / ch * ch];
+        while !rest.is_empty() && pos < len {
+            // The bin `pos` is in, and the frames left in it.
+            let bin = (pos * bins as u64 / len) as usize;
+            let end = ((bin as u64 + 1) * len).div_ceil(bins as u64);
+            let take = ((end - pos) as usize).min(rest.len() / ch).max(1);
+            let (seg, tail) = rest.split_at(take * ch);
+            rest = tail;
+            let (a, b) = min_max(seg);
+            out[bin] = (out[bin].0.min(a), out[bin].1.max(b));
+            pos += take as u64;
+        }
+        packets += 1;
+        if packets.is_multiple_of(32) && !rx.is_empty() {
+            return None;
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A close-up's bins hold the frames they stand for: a ramp read back
+    /// from the middle of a file, with fewer bins than frames and the same
+    /// number.
+    #[test]
+    fn close_up_peaks_are_the_frames_asked_for() {
+        crate::indexer::sweep_test_temp();
+        let p = std::env::temp_dir().join(format!("totems-detail-{}.wav", std::process::id()));
+        let n = 4800u32;
+        let mut b = Vec::new();
+        b.extend_from_slice(b"RIFF");
+        b.extend_from_slice(&(36 + n * 2).to_le_bytes());
+        b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&1u16.to_le_bytes());
+        b.extend_from_slice(&48000u32.to_le_bytes());
+        b.extend_from_slice(&96000u32.to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.extend_from_slice(&16u16.to_le_bytes());
+        b.extend_from_slice(b"data");
+        b.extend_from_slice(&(n * 2).to_le_bytes());
+        for i in 0..n {
+            b.extend_from_slice(&(i as i16).to_le_bytes()); // sample i is i
+        }
+        std::fs::write(&p, b).unwrap();
+        let (_tx, rx) = crossbeam_channel::unbounded();
+        let v = |x: f32| (x * 32768.0).round() as i64;
+        let key = DetailKey { path: p.clone(), stamp: (0, 0), from: 1000, to: 3000, bins: 200 };
+        let got = detail(&key, &rx).unwrap();
+        assert_eq!(got.len(), 200);
+        for (i, (lo, hi)) in got.iter().enumerate() {
+            // Bin i is frames 1000 + 10 i .. + 10; `lo` also counts silence.
+            assert_eq!((v(*lo), v(*hi)), (0, 1000 + 10 * i as i64 + 9), "bin {i}");
+        }
+        // More bins asked for than there are frames: one per frame.
+        let got = detail(&DetailKey { from: 4000, to: 4010, bins: 500, ..key.clone() }, &rx).unwrap();
+        assert_eq!(got.iter().map(|x| v(x.1)).collect::<Vec<_>>(), (4000..4010).collect::<Vec<_>>());
+        // Past the end, and a file that isn't there: silence, no panic.
+        let got = detail(&DetailKey { from: 4700, to: 5200, bins: 5, ..key.clone() }, &rx).unwrap();
+        assert_eq!((v(got[0].1), v(got[4].1)), (4799, 0));
+        let gone = detail(&DetailKey { path: p.with_extension("none"), ..key }, &rx).unwrap();
+        assert!(gone.iter().all(|x| *x == (0.0, 0.0)));
+        let _ = std::fs::remove_file(p);
+    }
 
     #[test]
     fn info_cache_is_capped_oldest_first() {
@@ -353,6 +498,26 @@ mod tests {
         // ffmpeg's sine is at 1/8 scale; every whole block spans a period.
         assert!(peaks[..peaks.len() - 1].iter().all(|&(lo, hi)| lo < -0.12 && hi > 0.12));
         let _ = std::fs::remove_file(&p);
+    }
+
+    /// Close-up cost at three zooms: `TOTEMS_WAVE=file cargo test --release
+    /// bench_wave_close_up -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_wave_close_up() {
+        let p = PathBuf::from(std::env::var("TOTEMS_WAVE").expect("set TOTEMS_WAVE"));
+        let _ = std::fs::read(&p);
+        let frames = Source::open(&p).unwrap().info.frames.expect("frame count");
+        let (_tx, rx) = crossbeam_channel::unbounded();
+        // The least zoom that needs a close-up on a 1,900 point strip
+        // (2.2 times), then 20 times and 1,000 times, from the middle.
+        for zoom in [2.2f64, 20.0, 1000.0] {
+            let from = frames / 2;
+            let key = DetailKey { path: p.clone(), stamp: (0, 0), from, to: from + (frames as f64 / zoom) as u64, bins: 1900 };
+            let t = std::time::Instant::now();
+            let got = detail(&key, &rx).unwrap();
+            println!("zoom {zoom:>6}: {:?} for {} frames, {} bins", t.elapsed(), key.to - key.from, got.len());
+        }
     }
 
     /// Waveform cost vs plain decoding: `TOTEMS_WAVE=file cargo test
