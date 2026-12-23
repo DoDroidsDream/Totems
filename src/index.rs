@@ -468,11 +468,14 @@ impl Index {
     /// v5: AppleDouble `._` files and `__MACOSX` folders are no longer
     /// indexed; bumping drops v4 caches that still contain them.
     /// v6: names and folders are lower-cased per character (`lower`).
-    const MAGIC: &'static [u8; 8] = b"TOTEMIX6";
+    /// v7: the folders switched off inside the roots are stored too, and
+    /// are no longer indexed.
+    const MAGIC: &'static [u8; 8] = b"TOTEMIX7";
 
     /// Persist the finished index column-by-column so loading is a memcpy,
-    /// not a rebuild.
-    pub fn save(&self, path: &Path, roots: &[PathBuf]) -> io::Result<()> {
+    /// not a rebuild. `roots` and `off` say what it was built for (the
+    /// indexer's `Scope`).
+    pub fn save(&self, path: &Path, roots: &[PathBuf], off: &[PathBuf]) -> io::Result<()> {
         if let Some(p) = path.parent() {
             std::fs::create_dir_all(p)?;
         }
@@ -485,9 +488,11 @@ impl Index {
         let write = || -> io::Result<()> {
             let mut w = BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
             w.write_all(Self::MAGIC)?;
-            write_u32(&mut w, roots.len() as u32)?;
-            for r in roots {
-                write_str(&mut w, &r.to_string_lossy())?;
+            for list in [roots, off] {
+                write_u32(&mut w, list.len() as u32)?;
+                for r in list {
+                    write_str(&mut w, &r.to_string_lossy())?;
+                }
             }
             for list in [&self.dirs, &self.dirs_lower] {
                 write_u32(&mut w, list.len() as u32)?;
@@ -522,28 +527,31 @@ impl Index {
         r
     }
 
-    /// Load a cache file; None if missing, corrupt, or built for other roots.
-    pub fn load(path: &Path, roots: &[PathBuf]) -> Option<Index> {
+    /// Load a cache file; None if missing, corrupt, or built for other roots
+    /// or other switched-off folders.
+    pub fn load(path: &Path, roots: &[PathBuf], off: &[PathBuf]) -> Option<Index> {
         // Column by column straight from the file: holding the whole file
         // and the columns at once doubled the startup peak.
         let file = std::fs::File::open(path).ok()?;
         let len = file.metadata().ok()?.len();
-        Self::parse(BufReader::with_capacity(1 << 20, file), len, roots)
+        Self::parse(BufReader::with_capacity(1 << 20, file), len, roots, off)
     }
 
     /// The cache format from any reader holding `len` bytes.
-    fn parse(r: impl Read, len: u64, roots: &[PathBuf]) -> Option<Index> {
+    fn parse(r: impl Read, len: u64, roots: &[PathBuf], off: &[PathBuf]) -> Option<Index> {
         let mut r = Reader { r, left: len };
         if r.take(8)? != Self::MAGIC {
             return None;
         }
-        let nroots = r.u32()? as usize;
-        let mut cached_roots = Vec::new();
-        for _ in 0..nroots {
-            cached_roots.push(PathBuf::from(r.str()?));
-        }
-        if cached_roots != roots {
-            return None;
+        for want in [roots, off] {
+            let n = r.u32()? as usize;
+            let mut cached = Vec::new();
+            for _ in 0..n {
+                cached.push(PathBuf::from(r.str()?));
+            }
+            if cached != want {
+                return None;
+            }
         }
         let mut strs = || -> Option<Vec<Box<str>>> {
             let n = r.u32()? as usize;
@@ -750,7 +758,7 @@ impl ScanSink {
             let stop = &stop;
             let skip = &skip;
             let folders = &*folders;
-            s.spawn(move || rayon::scope(|sc| walk_dir(sc, root.to_path_buf(), tx, stop, skip, folders)));
+            s.spawn(move || scan_pool().scope(|sc| walk_dir(sc, root.to_path_buf(), tx, stop, skip, folders)));
             let mut n = 0usize;
             let mut last = std::time::Instant::now();
             // Ends when every walker has finished (all senders dropped).
@@ -801,6 +809,19 @@ pub fn files_under(dir: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// The walk's own thread pool, never rayon's global one. A walk keeps
+/// spawning jobs for itself, and a rayon worker takes its own jobs and
+/// steals from other workers before it takes one sent in from outside: on
+/// the global pool a search waited for the walk to run out of work (4–7 s
+/// for a typed search during the start-up rescan, measured), and so did
+/// `Multi::remap` on the UI thread and the first partial index.
+fn scan_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new().thread_name(|i| format!("scan{i}")).build().expect("scan thread pool")
+    })
 }
 
 /// List `dir`, send its audio files, and walk its subfolders in parallel.
@@ -953,11 +974,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("totems-test-{}", std::process::id()));
         let p = dir.join("ix.bin");
         let roots = vec![PathBuf::from("/a")];
-        ix.save(&p, &roots).unwrap();
-        let back = Index::load(&p, &roots).unwrap();
+        ix.save(&p, &roots, &[]).unwrap();
+        let back = Index::load(&p, &roots, &[]).unwrap();
         assert_eq!(back.len(), ix.len());
         assert_eq!(back.name(3), "Whoosh_01.wav");
-        assert!(Index::load(&p, &[PathBuf::from("/other")]).is_none());
+        assert!(Index::load(&p, &[PathBuf::from("/other")], &[]).is_none());
+        // Built with nothing switched off: not the index for a root with a
+        // folder switched off inside it.
+        assert!(Index::load(&p, &roots, &[PathBuf::from("/a/off")]).is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1065,10 +1089,10 @@ mod tests {
             (0..5000).map(|i| RawEntry { dir: 0, name: format!("f{i}.wav"), size: i, mtime: 0 }).collect(),
         );
         let ok = std::thread::scope(|s| {
-            let hs: Vec<_> = (0..16).map(|_| s.spawn(|| ix.save(&p, &roots).is_ok())).collect();
+            let hs: Vec<_> = (0..16).map(|_| s.spawn(|| ix.save(&p, &roots, &[]).is_ok())).collect();
             hs.into_iter().all(|h| h.join().unwrap())
         });
-        let loaded = Index::load(&p, &roots).map(|ix| ix.len());
+        let loaded = Index::load(&p, &roots, &[]).map(|ix| ix.len());
         let _ = std::fs::remove_dir_all(&d);
         assert!(ok, "a save failed");
         assert_eq!(loaded, Some(5000));
@@ -1082,7 +1106,7 @@ mod tests {
         std::fs::create_dir_all(d.join("index.bin")).unwrap(); // a folder where the file goes: rename fails
         let ix = Index::build(vec!["/a".into()], vec![RawEntry { dir: 0, name: "a.wav".into(), size: 1, mtime: 0 }]);
         for _ in 0..3 {
-            assert!(ix.save(&d.join("index.bin"), &[PathBuf::from("/a")]).is_err());
+            assert!(ix.save(&d.join("index.bin"), &[PathBuf::from("/a")], &[]).is_err());
         }
         let temps = std::fs::read_dir(&d).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).count();
         let _ = std::fs::remove_dir_all(&d);
@@ -1139,6 +1163,7 @@ mod scan_bench {
         f.extend_from_slice(super::Index::MAGIC);
         u32le(&mut f, 1);
         bytes(&mut f, b"/a"); // roots
+        u32le(&mut f, 0); // folders switched off
         u32le(&mut f, 1);
         bytes(&mut f, b"/a"); // dirs
         u32le(&mut f, 1);
@@ -1159,7 +1184,7 @@ mod scan_bench {
         std::fs::create_dir_all(&d).unwrap();
         let p = d.join("ix.bin");
         std::fs::write(&p, &f).unwrap();
-        let ix = super::Index::load(&p, &[std::path::PathBuf::from("/a")]);
+        let ix = super::Index::load(&p, &[std::path::PathBuf::from("/a")], &[]);
         let _ = std::fs::remove_dir_all(d);
         assert!(ix.is_none(), "a cache whose first name starts mid-character was accepted");
     }

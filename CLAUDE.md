@@ -33,6 +33,15 @@ app's own code isn't.
   (`cargo run --release`): drag-out, audio device and file dialogs are only fully testable
   here. Optional tools for stress testing: `ffmpeg` and Python with numpy, to generate test
   audio.
+- **See every UI change yourself before reporting it.** Liam's running `totems.exe` locks
+  `target/release`, so build a second copy and drive that:
+  `CARGO_TARGET_DIR=target/preview cargo build --release`, then
+  `pwsh -STA -NoProfile -File .claude/tools/drive-preview.ps1 -Dir <folder for shots> -Steps '<steps>'`
+  (steps: `click:x,y`, `rclick:x,y`, `keys:^v`, `clip:text`, `getclip`, `wait:ms`, `shot:name`;
+  x,y in physical pixels of the client area). It puts the preview on top, clicks with the real
+  mouse, sends keys only while the preview is the foreground window, captures with
+  `PrintWindow`, restores the clipboard and stops the preview. The preview shares Liam's
+  settings and index: don't change folders or settings in it.
 - **On Linux:** needs `libasound2-dev` to build. Check the Windows build with
   `cargo build --release --target x86_64-pc-windows-gnu` (mingw-w64), and run the GUI under
   Xvfb + openbox with a PulseAudio null sink.

@@ -293,11 +293,26 @@ impl Player {
         if let Some(c) = resume
             && self.stream.is_some()
         {
-            let end = c.end.filter(|e| *e > pos);
-            self.play_range(c.path, pos, end);
-            // Paused stays paused, ready to go on from the same spot.
-            self.shared.paused.store(state == State::Paused, SeqCst);
+            self.resume(c, pos, state == State::Paused);
         }
+    }
+
+    /// Play `c` again from `pos`, as it was: a selection being auditioned
+    /// keeps its end and the start its loop goes back to.
+    fn resume(&mut self, c: Current, pos: f64, paused: bool) {
+        match (c.range_start, c.end.filter(|e| *e > pos)) {
+            // Loaded as the selection, then moved to `pos` inside it: a
+            // Load at `pos` would make `pos` the loop start.
+            (Some(a), Some(b)) => {
+                self.play_range(c.path, a, Some(b));
+                if pos > a {
+                    self.seek_in_range(pos);
+                }
+            }
+            (_, end) => self.play_range(c.path, pos, end),
+        }
+        // Paused stays paused, ready to go on from the same spot.
+        self.shared.paused.store(paused, SeqCst);
     }
 
     /// Call once per UI frame. If the output stream died (the device was
@@ -372,6 +387,12 @@ impl Player {
                 return;
             }
         }
+        self.seek_in_range(at);
+    }
+
+    /// Move to `at` inside the range being played, keeping its end and its
+    /// loop start.
+    fn seek_in_range(&mut self, at: f64) {
         let Some(cur) = self.current.clone() else { return };
         let generation = self.next_generation();
         self.current = Some(Current { generation, requested_pos: at, ..cur });
@@ -1388,6 +1409,26 @@ mod tests {
         out.chunks(2).map(|f| f[0]).collect()
     }
 
+    /// Wait until the next thing queued is sound `generation`'s start with
+    /// at least `frames` of its audio behind it. The decoder answers within
+    /// a few ms, but a fixed sleep was too short on a busy machine: the
+    /// render then came up short (`resampled_seek_position` failed now and
+    /// then).
+    fn wait_queued(h: &Harness, generation: u64, frames: usize) {
+        let t = std::time::Instant::now();
+        loop {
+            let end = h.r.popped + h.r.data.slots() as u64;
+            if let Ok(Marker::Start { generation: g, at, .. }) = h.r.markers.peek()
+                && *g == generation
+                && end.saturating_sub(*at) >= (frames * h.r.ch) as u64
+            {
+                return;
+            }
+            assert!(t.elapsed() < Duration::from_secs(10), "sound {generation} was never queued");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn tmp(name: &str) -> PathBuf {
         crate::indexer::sweep_test_temp();
         let d = std::env::temp_dir().join(format!("totems-player-{}", std::process::id()));
@@ -2164,10 +2205,10 @@ mod tests {
         write_wav(&a, 44100, &tone(44100, 4.0, 1000.0));
         let mut h = harness(48000);
         h.tx.send(Cmd::Load { path: a, generation: 2, start: 0.0, end: None }).unwrap();
-        std::thread::sleep(Duration::from_millis(30));
+        wait_queued(&h, 2, 4800);
         render(&mut h, 4800);
         h.tx.send(Cmd::Seek { generation: 3, secs: 2.0, keep_range: false }).unwrap();
-        std::thread::sleep(Duration::from_millis(30));
+        wait_queued(&h, 3, 4800);
         let out = render(&mut h, 4800);
         assert_eq!(h.shared.cur_gen.load(SeqCst), 3);
         let base = f64::from_bits(h.shared.base_bits.load(SeqCst));
@@ -2267,6 +2308,50 @@ mod tests {
                 assert!((audible as i64 - 9600).abs() <= 2, "plays 0.8–1.0 s: {audible}");
             }
         }
+    }
+
+    /// After the output was opened again (device unplugged or changed), a
+    /// looping selection went back to where playback was at that moment,
+    /// not to the selection's start, and a click inside it started it over.
+    #[test]
+    fn resuming_a_looping_selection_keeps_its_loop_start() {
+        let path = tmp("resume.wav");
+        write_wav(&path, 48000, &(0..96000).map(|i| (i / 4) as i16).collect::<Vec<_>>());
+        let at = |s: f32| s * 32768.0 * 4.0 / 48000.0; // seconds of a sample value
+        let mut h = harness(48000);
+        h.shared.looping.store(true, SeqCst);
+        // A player whose commands go to the harness's decoder, with no
+        // device (and none opened: `reopened_at` is a moment ago).
+        let mut p = Player {
+            stream: None,
+            tx: h.tx.clone(),
+            shared: h.shared.clone(),
+            out_rate: 48000,
+            next_gen: 1,
+            current: None,
+            device_error: None,
+            reopened_at: Some(std::time::Instant::now()),
+            device: None,
+            on_fallback: false,
+        };
+        // A 0.5–1.0 s selection was looping and had reached 0.8 s.
+        let was = Current { generation: 1, path: path.clone(), requested_pos: 0.5, load_gen: 1, end: Some(1.0), range_start: Some(0.5) };
+        p.resume(was, 0.8, false);
+        let c = p.current.clone().unwrap();
+        assert_eq!((c.range_start, c.end), (Some(0.5), Some(1.0)), "still the same selection");
+        let mut got = Vec::new();
+        for _ in 0..40 {
+            got.extend(render(&mut h, 480));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let first = got.iter().position(|s| *s != 0.0).expect("it plays");
+        assert!((at(got[first + 480]) - 0.81).abs() < 0.002, "goes on from 0.8 s: {}", at(got[first + 480]));
+        let wrap = got[first + 9600 + 48];
+        assert!((at(wrap) - 0.501).abs() < 0.002, "loops back to 0.5 s: {}", at(wrap));
+        // Paused stays paused.
+        p.resume(c, 0.7, true);
+        assert!(h.shared.paused.load(SeqCst));
+        assert_eq!(p.current.as_ref().unwrap().range_start, Some(0.5));
     }
 
     #[test]

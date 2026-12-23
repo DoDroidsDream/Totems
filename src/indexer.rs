@@ -16,7 +16,7 @@ type Repaint = Arc<dyn Fn() + Send + Sync>;
 
 enum Cmd {
     Rescan,
-    Roots(Vec<PathBuf>),
+    Roots(Scope),
     /// Changed paths; `true` marks structural events (create / rename /
     /// remove) that may require rescanning a folder.
     Changed(Vec<(PathBuf, bool)>),
@@ -33,7 +33,194 @@ pub struct Indexer {
     /// Folders listed by the scan under way (moves even where there's no audio).
     pub scanned_dirs: AtomicUsize,
     restart: AtomicBool,
+    /// Why the cache couldn't be written, until the UI has shown it.
+    save_error: parking_lot::Mutex<Option<String>>,
     tx: Sender<Cmd>,
+}
+
+/// What gets indexed: the folders switched on, and the listed folders
+/// switched off. A folder goes with the deepest listed folder it is, or is
+/// in: `F:\Samples` off inside `F:\` on is left out, and `F:\Samples\Kicks`
+/// on inside that is indexed again.
+#[derive(Clone, Default)]
+pub struct Scope {
+    pub on: Vec<PathBuf>,
+    pub off: Vec<PathBuf>,
+    /// Every listed folder: (key as `lower_key` makes it, on).
+    keys: Vec<(String, bool)>,
+}
+
+impl Scope {
+    /// Cleaned like `normalize_roots`. A folder that's off only matters
+    /// inside one that's on: elsewhere it is the same as not listed, so
+    /// unticking a whole root and removing it give the same scope.
+    pub fn new(on: &[PathBuf], off: &[PathBuf]) -> Scope {
+        let on = normalize_roots(on);
+        let on_keys: Vec<String> = on.iter().map(|r| lower_key(r)).collect();
+        let off = normalize_roots(off)
+            .into_iter()
+            .filter(|o| {
+                let k = lower_key(o);
+                !on_keys.contains(&k) && on_keys.iter().any(|r| under(&k, r))
+            })
+            .collect();
+        Scope::raw(on, off)
+    }
+
+    /// The lists as given.
+    fn raw(on: Vec<PathBuf>, off: Vec<PathBuf>) -> Scope {
+        let keys = on.iter().map(|r| (lower_key(r), true)).chain(off.iter().map(|r| (lower_key(r), false))).collect();
+        Scope { on, off, keys }
+    }
+
+    /// Every listed folder, on or off: a walk stops at each one inside it.
+    fn listed(&self) -> Vec<PathBuf> {
+        self.on.iter().chain(&self.off).cloned().collect()
+    }
+
+    /// The deepest listed folder `key` is, or is in: (its key's length, on).
+    fn owner(&self, key: &str) -> Option<(usize, bool)> {
+        self.keys.iter().filter(|(k, _)| under(key, k)).map(|(k, on)| (k.len(), *on)).max()
+    }
+
+    /// Is the folder `key` (lower-cased, `/`, no trailing one) indexed?
+    fn covers(&self, key: &str) -> bool {
+        self.owner(key).is_some_and(|(_, on)| on)
+    }
+
+    fn same(&self, other: &Scope) -> bool {
+        let sorted = |s: &Scope| {
+            let mut k = s.keys.clone();
+            k.sort();
+            k
+        };
+        sorted(self) == sorted(other)
+    }
+
+    /// The way from an index complete for `self` to one for `want` without
+    /// scanning everything again: the folders to scan (each walk leaves out
+    /// the listed folders inside it), and the scope the index is complete
+    /// for until they are in: `want` with those folders off. Everything
+    /// else `want` covers, `self` covered too.
+    fn toward(&self, want: &Scope) -> (Scope, Vec<PathBuf>) {
+        // On now and not covered before; or off before and covered now
+        // (ticked again, or taken off the list inside a folder that's on).
+        let mut trees: Vec<(String, PathBuf)> = Vec::new();
+        let new = want.on.iter().filter(|n| !self.covers(&lower_key(n)));
+        let back = self.off.iter().filter(|o| want.covers(&lower_key(o)));
+        for t in new.chain(back) {
+            let k = lower_key(t);
+            if !trees.iter().any(|(have, _)| *have == k) {
+                trees.push((k, t.clone()));
+            }
+        }
+        // A folder inside another one's walk comes with it, unless a listed
+        // folder lies between them, where that walk stops.
+        let keys: Vec<String> = trees.iter().map(|(k, _)| k.clone()).collect();
+        trees.retain(|(t, _)| {
+            !keys.iter().any(|u| u != t && under(t, u) && want.owner(t).is_none_or(|(len, _)| len <= u.len()))
+        });
+        let pending = |p: &PathBuf| trees.iter().any(|(k, _)| *k == lower_key(p));
+        let on = want.on.iter().filter(|r| !pending(r)).cloned().collect();
+        let off = want.off.iter().cloned().chain(trees.iter().map(|(_, t)| t.clone())).collect();
+        (Scope::raw(on, off), trees.into_iter().map(|(_, t)| t).collect())
+    }
+}
+
+/// The cache is the whole index (193 MB for 2.3M files), so a live change
+/// doesn't rewrite it at once: after `SAVE_QUIET` without another change, or
+/// `SAVE_MAX` after the first unsaved one (a recording keeps changing). Lost
+/// on a crash: nothing, the next start rescans anyway.
+const SAVE_QUIET: Duration = Duration::from_secs(60);
+const SAVE_MAX: Duration = Duration::from_secs(300);
+/// After a change to the folders: soon, so the next start loads a cache
+/// for these folders, but not once per tick clicked.
+const SAVE_SOON: Duration = Duration::from_secs(2);
+/// A failed save is tried again after this long, doubling up to `SAVE_RETRY_MAX`.
+const SAVE_RETRY: Duration = Duration::from_secs(30);
+const SAVE_RETRY_MAX: Duration = Duration::from_secs(600);
+
+/// When the cache is next written.
+struct SaveClock {
+    /// The oldest change not saved yet.
+    first: Option<Instant>,
+    last: Instant,
+    quiet: Duration,
+    /// Set by a failed save: not before then.
+    retry: Option<Instant>,
+    fails: u32,
+}
+
+impl SaveClock {
+    fn new(now: Instant) -> Self {
+        Self { first: None, last: now, quiet: SAVE_QUIET, retry: None, fails: 0 }
+    }
+
+    fn changed(&mut self, now: Instant) {
+        self.first.get_or_insert(now);
+        self.last = now;
+    }
+
+    fn soon(&mut self, now: Instant) {
+        self.changed(now);
+        self.quiet = SAVE_SOON;
+    }
+
+    /// How long until a save is due (zero: now); None: nothing to save.
+    fn due_in(&self, now: Instant) -> Option<Duration> {
+        let first = self.first?;
+        let at = self.retry.unwrap_or_else(|| (self.last + self.quiet).min(first + SAVE_MAX));
+        Some(at.saturating_duration_since(now))
+    }
+
+    fn saved(&mut self) {
+        *self = Self::new(self.last);
+    }
+
+    /// Returns whether this is the first failure in a row (worth telling
+    /// the user once, not at every retry).
+    fn failed(&mut self, now: Instant) -> bool {
+        self.first.get_or_insert(now);
+        self.retry = Some(now + (SAVE_RETRY * 2u32.pow(self.fails.min(8))).min(SAVE_RETRY_MAX));
+        self.fails += 1;
+        self.fails == 1
+    }
+}
+
+/// What the indexer thread has been told and hasn't acted on yet.
+struct Inbox {
+    want: Scope,
+    need_scan: bool,
+    /// The playlists' files; until the UI sends them, none.
+    extras: Vec<PathBuf>,
+    extras_new: bool,
+    changes: HashMap<PathBuf, bool>,
+    last_change: Instant,
+    /// When the oldest unapplied change arrived: a long copy keeps
+    /// resetting `last_change`, but the index still updates every 10 s.
+    first_change: Option<Instant>,
+}
+
+impl Inbox {
+    fn take(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::Rescan => self.need_scan = true,
+            // Only the latest list matters: a superseded one is never
+            // scanned (B39).
+            Cmd::Roots(s) => self.want = s,
+            Cmd::Extras(e) => {
+                self.extras = e;
+                self.extras_new = true;
+            }
+            Cmd::Changed(paths) => {
+                for (p, structural) in paths {
+                    *self.changes.entry(p).or_default() |= structural;
+                }
+                self.last_change = Instant::now();
+                self.first_change.get_or_insert(self.last_change);
+            }
+        }
+    }
 }
 
 pub fn cache_path() -> PathBuf {
@@ -108,7 +295,9 @@ pub fn normalize_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 /// The roots strictly inside `dir`, as (lower-cased last name, lower-cased
-/// path): a walk of `dir` leaves them to their own scans.
+/// path): a walk of `dir` leaves them to their own scans. Given every
+/// listed folder (`Scope::listed`), the walk also leaves out the ones
+/// switched off.
 pub fn nested_in(dir: &Path, roots: &[PathBuf]) -> Vec<(String, String)> {
     let d = lower_key(dir);
     roots
@@ -148,8 +337,10 @@ pub fn is_own(p: &Path) -> bool {
 }
 
 impl Indexer {
-    pub fn start(roots: Vec<PathBuf>, repaint: Repaint) -> Arc<Indexer> {
-        let roots = normalize_roots(&roots);
+    /// `roots`: the folders to index. `off`: listed folders switched off;
+    /// one inside a root is left out of it.
+    pub fn start(roots: Vec<PathBuf>, off: Vec<PathBuf>, repaint: Repaint) -> Arc<Indexer> {
+        let scope = Scope::new(&roots, &off);
         let (tx, rx) = crossbeam_channel::unbounded();
         let me = Arc::new(Indexer {
             current: RwLock::new(None),
@@ -158,12 +349,13 @@ impl Indexer {
             scanned: AtomicUsize::new(0),
             scanned_dirs: AtomicUsize::new(0),
             restart: AtomicBool::new(false),
+            save_error: Default::default(),
             tx: tx.clone(),
         });
         let m = me.clone();
         std::thread::Builder::new()
             .name("indexer".into())
-            .spawn(move || m.run(roots, rx, tx, repaint))
+            .spawn(move || m.run(scope, rx, tx, repaint))
             .expect("spawn indexer");
         me
     }
@@ -177,9 +369,11 @@ impl Indexer {
         let _ = self.tx.send(Cmd::Rescan);
     }
 
-    pub fn set_roots(&self, roots: Vec<PathBuf>) {
+    /// The folders changed. Not a rescan: what is no longer wanted leaves
+    /// the index at once, and only what is newly wanted is scanned.
+    pub fn set_roots(&self, roots: Vec<PathBuf>, off: Vec<PathBuf>) {
         self.restart.store(true, SeqCst);
-        let _ = self.tx.send(Cmd::Roots(normalize_roots(&roots)));
+        let _ = self.tx.send(Cmd::Roots(Scope::new(&roots, &off)));
     }
 
     /// The playlists' files (all of them; the indexer keeps the ones
@@ -188,183 +382,285 @@ impl Indexer {
         let _ = self.tx.send(Cmd::Extras(paths));
     }
 
+    /// Why the cache couldn't be written, once per run of failures (it is
+    /// retried by itself).
+    pub fn take_save_error(&self) -> Option<String> {
+        self.save_error.lock().take()
+    }
+
     /// Publish `ix`, its outside-the-roots folders marked.
-    fn publish(&self, mut ix: Index, roots: &[PathBuf], repaint: &Repaint) {
-        ix.outside = outside_dirs(&ix, roots);
+    fn publish(&self, mut ix: Index, scope: &Scope, repaint: &Repaint) {
+        ix.outside = outside_dirs(&ix, scope);
         *self.current.write() = Some(Arc::new(ix));
         self.version.fetch_add(1, SeqCst);
         repaint();
     }
 
-    fn run(self: Arc<Self>, mut roots: Vec<PathBuf>, rx: Receiver<Cmd>, tx: Sender<Cmd>, repaint: Repaint) {
-        let cache = cache_path();
-        let mut have_index = false;
-        // The playlists' files; until the UI sends them, none.
-        let mut extras: Vec<PathBuf> = Vec::new();
-        if let Some(ix) = Index::load(&cache, &roots) {
-            self.publish(ix, &roots, &repaint);
-            have_index = true;
+    fn write_cache(&self, ix: &Index, scope: &Scope, clock: &mut SaveClock, repaint: &Repaint) {
+        match ix.save(&cache_path(), &scope.on, &scope.off) {
+            Ok(()) => clock.saved(),
+            Err(e) => {
+                if clock.failed(Instant::now()) {
+                    *self.save_error.lock() = Some(e.to_string());
+                    repaint();
+                }
+            }
         }
-        let mut need_scan = true;
-        let mut _watcher: Option<notify::RecommendedWatcher> = None;
-        let mut changes: HashMap<PathBuf, bool> = HashMap::new();
-        let mut last_change = Instant::now();
-        // When the oldest unapplied change arrived: a long copy keeps
-        // resetting `last_change`, but the index still updates every 10 s.
-        let mut first_change: Option<Instant> = None;
+    }
+
+    fn scan_started(&self, repaint: &Repaint) {
+        self.scanning.store(true, SeqCst);
+        self.scanned.store(0, SeqCst);
+        self.scanned_dirs.store(0, SeqCst);
+        repaint();
+    }
+
+    fn run(self: Arc<Self>, want: Scope, rx: Receiver<Cmd>, tx: Sender<Cmd>, repaint: Repaint) {
+        let cache = cache_path();
+        // The scope the published index is complete for. None: there is no
+        // index yet, or only a partial one from a first scan under way.
+        // **A partial index never replaces a complete one**: once this is
+        // set, the index only ever changes by whole steps.
+        let mut have: Option<Scope> = None;
+        if let Some(ix) = Index::load(&cache, &want.on, &want.off) {
+            self.publish(ix, &want, &repaint);
+            have = Some(want.clone());
+        }
+        let mut inbox = Inbox {
+            want,
+            need_scan: true,
+            extras: Vec::new(),
+            extras_new: false,
+            changes: HashMap::new(),
+            last_change: Instant::now(),
+            first_change: None,
+        };
+        let mut watcher: Option<notify::RecommendedWatcher> = None;
+        let mut watched: Vec<PathBuf> = Vec::new();
         // Roots that don't exist (deleted, drive unplugged): polled, and
         // rescanned and watched again when they come back.
         let mut missing: Vec<PathBuf> = Vec::new();
-        let mut last_save = Instant::now();
-        let mut dirty = false;
+        let mut save = SaveClock::new(Instant::now());
 
         loop {
-            if need_scan {
-                need_scan = false;
-                // Commands that queued up meanwhile: only the latest roots
-                // matter, so a superseded list is never scanned (B39).
-                for cmd in rx.try_iter() {
-                    match cmd {
-                        Cmd::Roots(r) => {
-                            roots = r;
-                            changes.clear();
-                            first_change = None;
-                            have_index = false;
-                        }
-                        Cmd::Rescan => {}
-                        Cmd::Extras(e) => extras = e,
-                        Cmd::Changed(paths) => {
-                            for (p, structural) in paths {
-                                *changes.entry(p).or_default() |= structural;
-                            }
-                        }
-                    }
+            // Cleared before the queue is read: a command sent after this
+            // either is in the queue below or stops the scan it missed.
+            self.restart.store(false, SeqCst);
+            for cmd in rx.try_iter() {
+                inbox.take(cmd);
+            }
+
+            // The folders changed and there is a complete index: no full
+            // scan. What is no longer wanted goes now; what is newly wanted
+            // (`trees`) is scanned below and merged in.
+            let mut trees: Vec<PathBuf> = Vec::new();
+            if let Some((mid, t)) = have.as_ref().filter(|h| !h.same(&inbox.want)).map(|h| h.toward(&inbox.want)) {
+                // Watch before scanning, and keep the watches that stay.
+                rewatch(&mut watcher, &mut watched, &inbox.want.on, &tx);
+                missing = inbox.want.on.iter().filter(|r| !r.exists()).cloned().collect();
+                if let Some(cur) = self.index()
+                    && let Some(ix) = with_extras(&cur, &mid, &inbox.extras)
+                {
+                    self.publish(ix, &mid, &repaint);
                 }
-                self.restart.store(false, SeqCst);
-                self.scanning.store(true, SeqCst);
-                self.scanned.store(0, SeqCst);
-                self.scanned_dirs.store(0, SeqCst);
-                repaint();
+                inbox.extras_new = false;
+                have = Some(if t.is_empty() { inbox.want.clone() } else { mid });
+                trees = t;
+                save.soon(Instant::now());
+            }
+
+            if inbox.need_scan {
+                inbox.need_scan = false;
+                let scope = inbox.want.clone();
+                self.scan_started(&repaint);
                 // Watch before scanning: changes made during a long first
                 // scan queue up and are applied once it's done.
-                _watcher = start_watcher(&roots, tx.clone());
-                missing = roots.iter().filter(|r| !r.exists()).cloned().collect();
+                watcher = start_watcher(&scope.on, tx.clone());
+                watched = scope.on.clone();
+                missing = scope.on.iter().filter(|r| !r.exists()).cloned().collect();
+                let listed = scope.listed();
                 let mut sink = ScanSink::default();
                 let mut last_pub = Instant::now();
                 // Files in the last partial index published (None: none yet).
                 let mut pub_len: Option<usize> = None;
+                let first_run = have.is_none();
                 let mut cancelled = false;
-                for root in &roots {
+                for root in &scope.on {
                     let mut progress = |s: &ScanSink| {
                         self.scanned.store(s.entries.len(), Relaxed);
                         self.scanned_dirs.store(s.folders.load(Relaxed), Relaxed);
                         // First run: make results searchable while still
                         // scanning. The first one goes out even if empty, so
                         // the UI shows a count instead of a blank "Indexing…".
-                        if !have_index && last_pub.elapsed() > Duration::from_millis(1500) && pub_len != Some(s.entries.len()) {
+                        if first_run && last_pub.elapsed() > Duration::from_millis(1500) && pub_len != Some(s.entries.len()) {
                             last_pub = Instant::now();
                             pub_len = Some(s.entries.len());
-                            self.publish(Index::build(s.dirs.clone(), s.entries.clone()), &roots, &repaint);
+                            self.publish(Index::build(s.dirs.clone(), s.entries.clone()), &scope, &repaint);
                         } else {
                             repaint();
                         }
                         !self.restart.load(Relaxed)
                     };
-                    sink.skip = nested_in(root, &roots);
+                    sink.skip = nested_in(root, &listed);
                     if !sink.scan(root, &mut progress) {
                         cancelled = true;
-                        // Start over with whatever asked for the restart
-                        // (it may already have been drained above).
-                        need_scan = true;
                         break;
                     }
                 }
-                if !cancelled {
-                    let ix = Index::build(sink.dirs, sink.entries);
-                    let _ = ix.save(&cache, &roots);
-                    last_save = Instant::now();
-                    let ix = with_extras(&ix, &roots, &extras).unwrap_or(ix);
-                    self.publish(ix, &roots, &repaint);
-                    have_index = true;
+                if cancelled {
+                    // Start over with whatever asked for the restart.
+                    inbox.need_scan = true;
+                    self.scanning.store(false, SeqCst);
+                    continue;
+                }
+                let ix = Index::build(sink.dirs, sink.entries);
+                save.changed(Instant::now());
+                self.write_cache(&ix, &scope, &mut save, &repaint);
+                let ix = with_extras(&ix, &scope, &inbox.extras).unwrap_or(ix);
+                self.publish(ix, &scope, &repaint);
+                inbox.extras_new = false;
+                have = Some(scope);
+                self.scanning.store(false, SeqCst);
+                repaint();
+            } else if let Some(mid) = have.clone().filter(|_| !trees.is_empty()) {
+                self.scan_started(&repaint);
+                let listed = inbox.want.listed();
+                let mut sink = ScanSink::default();
+                let mut cancelled = false;
+                for t in &trees {
+                    let mut progress = |s: &ScanSink| {
+                        self.scanned.store(s.entries.len(), Relaxed);
+                        self.scanned_dirs.store(s.folders.load(Relaxed), Relaxed);
+                        repaint();
+                        !self.restart.load(Relaxed)
+                    };
+                    sink.skip = nested_in(t, &listed);
+                    if !sink.scan(t, &mut progress) {
+                        cancelled = true;
+                        break;
+                    }
                 }
                 self.scanning.store(false, SeqCst);
+                if cancelled {
+                    // The index is still complete for `mid`: the next round
+                    // works out what is missing from there.
+                    continue;
+                }
+                if let Some(cur) = self.index() {
+                    // Anything already indexed in a folder that just came
+                    // into scope is a playlist's file from when it was
+                    // outside: the walk found it again, perhaps spelled
+                    // another way.
+                    let stale: Vec<bool> = cur
+                        .dirs_lower
+                        .iter()
+                        .map(|d| {
+                            let d = d.trim_end_matches('/');
+                            !mid.covers(d) && inbox.want.covers(d)
+                        })
+                        .collect();
+                    let ScanSink { dirs, entries, .. } = sink;
+                    let add = entries.into_iter().map(|e| (dirs[e.dir as usize].clone(), e)).collect();
+                    let ix = cur.with_changes(|i| stale[cur.dir[i] as usize], add);
+                    let ix = with_extras(&ix, &inbox.want, &inbox.extras).unwrap_or(ix);
+                    self.publish(ix, &inbox.want, &repaint);
+                }
+                inbox.extras_new = false;
+                have = Some(inbox.want.clone());
+                save.soon(Instant::now());
                 repaint();
             }
 
-            let cmd = if !changes.is_empty() || dirty {
-                rx.recv_timeout(Duration::from_millis(250))
-            } else if !missing.is_empty() {
-                rx.recv_timeout(Duration::from_secs(2))
-            } else {
-                rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            // Sleep until there is something to do.
+            let mut wait: Option<Duration> = None;
+            let mut by = |d: Duration| wait = Some(wait.map_or(d, |w| w.min(d)));
+            if inbox.extras_new {
+                by(Duration::ZERO);
+            }
+            if !inbox.changes.is_empty() {
+                by(Duration::from_millis(250));
+            }
+            if !missing.is_empty() {
+                by(Duration::from_secs(2));
+            }
+            if let Some(d) = save.due_in(Instant::now()) {
+                by(d);
+            }
+            let cmd = match wait {
+                Some(d) => rx.recv_timeout(d),
+                None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             match cmd {
-                Ok(Cmd::Rescan) => need_scan = true,
-                Ok(Cmd::Roots(r)) => {
-                    roots = r;
-                    changes.clear();
-                    first_change = None;
-                    have_index = false;
-                    need_scan = true;
-                }
-                Ok(Cmd::Changed(paths)) => {
-                    for (p, structural) in paths {
-                        *changes.entry(p).or_default() |= structural;
-                    }
-                    last_change = Instant::now();
-                    first_change.get_or_insert(last_change);
-                }
-                Ok(Cmd::Extras(e)) => {
-                    extras = e;
-                    if let Some(cur) = self.index()
-                        && let Some(ix) = with_extras(&cur, &roots, &extras)
-                    {
-                        self.publish(ix, &roots, &repaint);
-                    }
-                }
+                Ok(cmd) => inbox.take(cmd),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
-            if need_scan {
-                continue;
+            let Some(scope) = have.as_ref().filter(|h| !inbox.need_scan && h.same(&inbox.want)) else { continue };
+            if inbox.extras_new {
+                inbox.extras_new = false;
+                if let Some(cur) = self.index()
+                    && let Some(ix) = with_extras(&cur, scope, &inbox.extras)
+                {
+                    self.publish(ix, scope, &repaint);
+                }
             }
             let back: Vec<PathBuf> = missing.iter().filter(|r| r.exists()).cloned().collect();
             if !back.is_empty() {
                 missing.retain(|r| !back.contains(r));
-                _watcher = start_watcher(&roots, tx.clone());
-                first_change = Some(Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now)); // apply now
-                changes.extend(back.into_iter().map(|r| (r, true)));
+                watcher = start_watcher(&scope.on, tx.clone());
+                watched = scope.on.clone();
+                inbox.first_change = Some(Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now)); // apply now
+                inbox.changes.extend(back.into_iter().map(|r| (r, true)));
             }
-            let quiet = last_change.elapsed() >= Duration::from_millis(200);
-            let overdue = first_change.is_some_and(|t| t.elapsed() >= Duration::from_secs(10));
-            if !changes.is_empty() && (quiet || overdue) {
-                first_change = None;
-                let batch: Vec<(PathBuf, bool)> = changes.drain().collect();
+            let quiet = inbox.last_change.elapsed() >= Duration::from_millis(200);
+            let overdue = inbox.first_change.is_some_and(|t| t.elapsed() >= Duration::from_secs(10));
+            if !inbox.changes.is_empty() && (quiet || overdue) {
+                inbox.first_change = None;
+                let batch: Vec<(PathBuf, bool)> = inbox.changes.drain().collect();
                 if batch.iter().any(|(_, structural)| *structural) {
                     // A root deleted (or its drive unplugged) is polled until
                     // it comes back; its watch is dead.
-                    for r in &roots {
+                    for r in &scope.on {
                         if !r.exists() && !missing.contains(r) {
                             missing.push(r.clone());
                         }
                     }
                 }
                 if let Some(cur) = self.index()
-                    && let Some(ix) = apply_changes(&cur, &batch, &roots)
+                    && let Some(ix) = apply_changes_in(&cur, &batch, scope)
                 {
-                    self.publish(ix, &roots, &repaint);
-                    dirty = true;
+                    self.publish(ix, scope, &repaint);
+                    save.changed(Instant::now());
                 }
             }
-            if dirty && changes.is_empty() && last_save.elapsed() > Duration::from_secs(10) {
-                if let Some(cur) = self.index() {
-                    let _ = cur.save(&cache, &roots);
+            // Due means now, whatever else is waiting: the sleep above is
+            // zero until this has run.
+            if save.due_in(Instant::now()).is_some_and(|d| d.is_zero()) {
+                match self.index() {
+                    Some(cur) => self.write_cache(&cur, scope, &mut save, &repaint),
+                    None => save.saved(),
                 }
-                last_save = Instant::now();
-                dirty = false;
             }
         }
     }
+}
+
+/// Watch `roots`, keeping the watches that stay: a new watcher misses what
+/// happens between the old one going and it starting, and after a change to
+/// the folders no full scan follows to pick that up.
+fn rewatch(w: &mut Option<notify::RecommendedWatcher>, watched: &mut Vec<PathBuf>, roots: &[PathBuf], tx: &Sender<Cmd>) {
+    match w {
+        Some(w) => {
+            for r in watched.iter().filter(|r| !roots.contains(r)) {
+                let _ = w.unwatch(r);
+            }
+            for r in roots.iter().filter(|r| !watched.contains(r)) {
+                let _ = w.watch(r, notify::RecursiveMode::Recursive);
+            }
+        }
+        None => *w = start_watcher(roots, tx.clone()),
+    }
+    *watched = roots.to_vec();
 }
 
 fn start_watcher(roots: &[PathBuf], tx: Sender<Cmd>) -> Option<notify::RecommendedWatcher> {
@@ -465,25 +761,24 @@ impl Spelling {
     }
 }
 
-/// Apply a batch of changed paths. Returns None if nothing relevant changed.
-/// Per folder of `ix`: lies outside every root.
-fn outside_dirs(ix: &Index, roots: &[PathBuf]) -> Vec<bool> {
-    let keys: Vec<String> = roots.iter().map(|r| lower_key(r)).collect();
-    let v: Vec<bool> =
-        ix.dirs_lower.iter().map(|d| !keys.iter().any(|k| under(d.trim_end_matches('/'), k))).collect();
+/// Per folder of `ix`: not in scope (outside every root, or in a folder
+/// that's switched off). Empty when none is.
+fn outside_dirs(ix: &Index, scope: &Scope) -> Vec<bool> {
+    let v: Vec<bool> = ix.dirs_lower.iter().map(|d| !scope.covers(d.trim_end_matches('/'))).collect();
     if v.iter().any(|&o| o) { v } else { Vec::new() }
 }
 
-/// `ix` with the playlists' files outside the roots (`extras`) in it, and
-/// no other outside files: None if it already is. New ones are stat'ed (a
+/// `ix` with the playlists' files outside the scope (`extras`) in it, and
+/// no other outside files: None if it already is, marks included (so this
+/// is also how a folder that was switched off leaves the index). New ones are stat'ed (a
 /// file that isn't there is left out: the playlist shows it as missing).
 /// Only full scans, cache loads and playlist changes call this; live
 /// updates never touch outside files, so they keep them.
-fn with_extras(ix: &Index, roots: &[PathBuf], extras: &[PathBuf]) -> Option<Index> {
-    let keys: Vec<String> = roots.iter().map(|r| lower_key(r)).collect();
-    let inside = |dir: &str| keys.iter().any(|k| under(dir, k));
-    // Wanted: path key → path.
+fn with_extras(ix: &Index, scope: &Scope, extras: &[PathBuf]) -> Option<Index> {
+    let inside = |dir: &str| scope.covers(dir);
+    // Wanted: path key → path, and the folders they are in.
     let mut want: HashMap<String, &PathBuf> = HashMap::new();
+    let mut want_dirs: HashSet<String> = HashSet::new();
     for p in extras {
         let (Some(dir), Some(name)) = (p.parent(), p.file_name().and_then(|n| n.to_str())) else { continue };
         let d = lower_key(dir);
@@ -491,8 +786,9 @@ fn with_extras(ix: &Index, roots: &[PathBuf], extras: &[PathBuf]) -> Option<Inde
             continue;
         }
         want.entry(format!("{d}/{}", crate::index::lower(name))).or_insert(p);
+        want_dirs.insert(d);
     }
-    let outside = outside_dirs(ix, roots);
+    let outside = outside_dirs(ix, scope);
     let mut have: HashSet<String> = HashSet::new();
     let mut drop: Vec<bool> = Vec::new();
     if !outside.is_empty() {
@@ -502,6 +798,12 @@ fn with_extras(ix: &Index, roots: &[PathBuf], extras: &[PathBuf]) -> Option<Inde
                 continue;
             }
             let d = ix.dirs_lower[ix.dir[i] as usize].trim_end_matches('/');
+            // A whole root switched off is a million of these: only a
+            // folder a playlist names costs a key (123 ms became 30).
+            if !want_dirs.contains(d) {
+                *gone = true;
+                continue;
+            }
             let k = format!("{d}/{}", String::from_utf8_lossy(ix.name_lower(i)));
             if want.contains_key(&k) {
                 have.insert(k);
@@ -523,13 +825,24 @@ fn with_extras(ix: &Index, roots: &[PathBuf], extras: &[PathBuf]) -> Option<Inde
         let entry = crate::index::RawEntry { dir: 0, name: name.to_string(), size: md.len(), mtime: crate::index::mtime_of(&md) };
         add.push((dir.to_string_lossy().into_owned(), entry));
     }
-    if add.is_empty() && !drop.contains(&true) {
+    // Nothing in or out, but a folder may have changed sides with all its
+    // files named by playlists: the marks still have to follow.
+    if add.is_empty() && !drop.contains(&true) && outside == ix.outside {
         return None;
     }
     Some(ix.with_changes(|i| drop.get(i).copied().unwrap_or(false), add))
 }
 
+/// `apply_changes_in` with nothing switched off.
+#[cfg(test)]
 fn apply_changes(ix: &Index, paths: &[(PathBuf, bool)], roots: &[PathBuf]) -> Option<Index> {
+    apply_changes_in(ix, paths, &Scope::raw(roots.to_vec(), Vec::new()))
+}
+
+/// Apply a batch of changed paths. Returns None if nothing relevant changed.
+fn apply_changes_in(ix: &Index, paths: &[(PathBuf, bool)], scope: &Scope) -> Option<Index> {
+    let roots = &scope.on[..];
+    let listed = scope.listed();
     let root_l: Vec<String> =
         roots.iter().map(|r| r.to_str().map(norm_lower).unwrap_or_default().trim_end_matches('/').to_string()).collect();
     // The root `p` (lower-cased) lies in: equal to it, or below it at a '/'.
@@ -592,6 +905,15 @@ fn apply_changes(ix: &Index, paths: &[(PathBuf, bool)], roots: &[PathBuf]) -> Op
             continue; // content change of a non-audio file or a folder
         }
         if in_skipped(p, &roots[ri]) || is_own(p) {
+            continue;
+        }
+        if !scope.covers(&key) {
+            // In a folder that's switched off, or that folder itself:
+            // nothing of its own is indexed. If it's gone, so are the roots
+            // inside it.
+            if *structural && has_indexed_under(&pl) && std::fs::symlink_metadata(p).is_err() {
+                remove_trees.push((key, p.clone()));
+            }
             continue;
         }
         match spelling.metadata(p) {
@@ -664,7 +986,7 @@ fn apply_changes(ix: &Index, paths: &[(PathBuf, bool)], roots: &[PathBuf]) -> Op
     let mut extra = ScanSink::default();
     for t in &add_trees {
         let mut keep_going = |_: &ScanSink| true;
-        extra.skip = nested_in(t, roots);
+        extra.skip = nested_in(t, &listed);
         extra.scan(t, &mut keep_going);
     }
     if remove_ids.is_empty() && remove_trees.is_empty() && add_files.is_empty() && extra.entries.is_empty() {
@@ -765,7 +1087,7 @@ mod tests {
         std::fs::write(outside.join("far.wav"), b"xyz").unwrap();
         std::fs::write(outside.join("far.txt"), b"x").unwrap();
 
-        let me = Indexer::start(vec![root.clone()], Arc::new(|| {}));
+        let me = Indexer::start(vec![root.clone()], Vec::new(), Arc::new(|| {}));
         assert!(wait_for(&me, |ix| ix.len() == 1));
         me.set_extras(vec![root.join("in.wav"), outside.join("far.wav"), outside.join("far.txt"), outside.join("gone.wav")]);
         assert!(wait_for(&me, |ix| ix.len() == 2), "the outside file joins the index");
@@ -824,7 +1146,7 @@ mod tests {
         std::fs::write(outside.join("pack/._two.flac"), b"x").unwrap();
         std::fs::write(outside.join("pack/__MACOSX/._two.flac"), b"x").unwrap();
 
-        let me = Indexer::start(vec![root.clone()], Arc::new(|| {}));
+        let me = Indexer::start(vec![root.clone()], Vec::new(), Arc::new(|| {}));
         assert!(wait_for(&me, |ix| ix.len() == 1));
         while me.scanning.load(SeqCst) {
             std::thread::sleep(Duration::from_millis(20));
@@ -1030,7 +1352,7 @@ mod tests {
         if junction {
             roots.push(lib.join("Linked"));
         }
-        let me = Indexer::start(roots, Arc::new(|| {}));
+        let me = Indexer::start(roots, Vec::new(), Arc::new(|| {}));
         let want = if junction { 4 } else { 3 };
         let ok = wait_for(&me, |ix| ix.len() == want);
         while me.scanning.load(SeqCst) {
@@ -1059,6 +1381,7 @@ mod tests {
         let (s2, sa) = (slot.clone(), saw_a.clone());
         let me = Indexer::start(
             vec![r0],
+            Vec::new(),
             Arc::new(move || {
                 if let Some(me) = s2.get()
                     && let Some(ix) = me.index()
@@ -1069,8 +1392,8 @@ mod tests {
             }),
         );
         let _ = slot.set(me.clone());
-        me.set_roots(vec![a]);
-        me.set_roots(vec![bb]);
+        me.set_roots(vec![a], Vec::new());
+        me.set_roots(vec![bb], Vec::new());
         let ok = wait_for(&me, |ix| ix.len() == 1 && ix.name(0) == "b_only.wav");
         let _ = std::fs::remove_dir_all(&b);
         assert!(ok);
@@ -1110,7 +1433,7 @@ mod tests {
         let b = tmpdir("rootback");
         let root = b.join("lib");
         put(&root.join("a.wav"), 1);
-        let me = Indexer::start(vec![root.clone()], Arc::new(|| {}));
+        let me = Indexer::start(vec![root.clone()], Vec::new(), Arc::new(|| {}));
         assert!(wait_for(&me, |ix| ix.len() == 1));
         while me.scanning.load(SeqCst) {
             std::thread::sleep(Duration::from_millis(20));
@@ -1144,7 +1467,7 @@ mod tests {
         // Every publish marks folders outside the roots (20k folders, 3 roots).
         let roots = [base.join("d1"), base.join("x"), base];
         let t = std::time::Instant::now();
-        let out = outside_dirs(&new, &roots);
+        let out = outside_dirs(&new, &Scope::new(&roots, &[]));
         println!("outside_dirs, 20k folders, 3 roots: {:?}", t.elapsed());
         assert!(out.is_empty());
     }
@@ -1214,7 +1537,7 @@ mod tests {
         let lib = b.join("Lib");
         put(&lib.join("Sub").join("old.wav"), 1);
         let roots = vec![lib.clone(), b.join("lib").join("sub")];
-        let me = Indexer::start(roots, Arc::new(|| {}));
+        let me = Indexer::start(roots, Vec::new(), Arc::new(|| {}));
         assert!(wait_for(&me, |ix| ix.len() == 1));
         while me.scanning.load(SeqCst) {
             std::thread::sleep(Duration::from_millis(20));
@@ -1625,6 +1948,31 @@ mod live_update_bench {
         time("case-only rename", &ix, &[(base.join("Big"), true), (base.join("big"), true)], &roots);
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    /// Unticking a folder: its files leave a 1M-file index with no scan.
+    /// `cargo test --release bench_folder_off -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_folder_off() {
+        let base = std::env::temp_dir().join("totems-offbench");
+        let mut ix = synth(&base, "Big");
+        let all = Scope::new(std::slice::from_ref(&base), &[]);
+        ix.outside = outside_dirs(&ix, &all);
+        for (what, off) in [("one folder", base.join("Big").join("d1")), ("the whole root", base.join("Big"))] {
+            let (mid, trees) = all.toward(&Scope::new(std::slice::from_ref(&base), &[off]));
+            assert!(trees.is_empty());
+            // With a playlist file in there, as there may be.
+            let extras = [base.join("Big").join("d1").join("Sound 0000001.wav")];
+            let mut best = std::time::Duration::MAX;
+            let mut n = 0;
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                n = with_extras(&ix, &mid, &extras).map_or(ix.len(), |i| i.len());
+                best = best.min(t.elapsed());
+            }
+            println!("switched off, {what}: {best:?}, 1000000 -> {n} files");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1657,5 +2005,228 @@ mod review_tests2 {
         let (got, want) = (p(&inc), p(&full(&roots)));
         let _ = std::fs::remove_dir_all(&b);
         assert_eq!(got, want);
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    fn tmpdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("totems-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+    fn put(p: &Path) {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"x").unwrap();
+    }
+    fn file_names(ix: &Index) -> Vec<String> {
+        let mut v: Vec<String> = (0..ix.len()).map(|i| ix.name(i).to_string()).collect();
+        v.sort();
+        v
+    }
+    fn p(s: &str) -> PathBuf {
+        PathBuf::from(s)
+    }
+    fn scope(on: &[&str], off: &[&str]) -> Scope {
+        Scope::new(&on.iter().map(|s| p(s)).collect::<Vec<_>>(), &off.iter().map(|s| p(s)).collect::<Vec<_>>())
+    }
+    fn wait_for(me: &Indexer, pred: impl Fn(&Index) -> bool) -> bool {
+        for _ in 0..200 {
+            if !me.scanning.load(SeqCst)
+                && let Some(ix) = me.index()
+                && pred(&ix)
+            {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        false
+    }
+
+    #[test]
+    fn the_deepest_listed_folder_decides() {
+        let s = scope(&["/lib", "/lib/off/kicks"], &["/lib/off", "/elsewhere/off"]);
+        assert!(s.covers("/lib") && s.covers("/lib/a/b"));
+        assert!(!s.covers("/lib/off") && !s.covers("/lib/off/x"));
+        assert!(s.covers("/lib/off/kicks") && s.covers("/lib/off/kicks/808"));
+        assert!(!s.covers("/library"), "a sibling that shares the prefix");
+        assert!(!s.covers("/other"));
+        assert_eq!(s.off.len(), 1, "off outside every root is the same as not listed");
+        assert!(scope(&["/a"], &["/b"]).same(&scope(&["/a"], &[])));
+        assert!(!scope(&["/a"], &["/a/b"]).same(&scope(&["/a"], &[])));
+        // Listed both ways (the app never does): on wins.
+        assert!(scope(&["/a"], &["/a"]).covers("/a/x"));
+    }
+
+    /// What a change to the folders leaves to scan.
+    #[test]
+    fn a_folder_change_scans_only_what_is_new() {
+        let step = |old: &Scope, new: &Scope| {
+            let (mid, trees) = old.toward(new);
+            let mut t: Vec<String> = trees.iter().map(|t| lower_key(t)).collect();
+            t.sort();
+            // Until they are scanned, none of them counts as indexed.
+            assert!(trees.iter().all(|t| !mid.covers(&lower_key(t))), "{t:?}");
+            t
+        };
+        let none: Vec<String> = Vec::new();
+        // Unticked, or removed: nothing to scan.
+        assert_eq!(step(&scope(&["/lib"], &[]), &scope(&["/lib"], &["/lib/x"])), none);
+        assert_eq!(step(&scope(&["/lib", "/b"], &[]), &scope(&["/lib"], &[])), none);
+        // A root inside another taken off the list: the outer one has it.
+        assert_eq!(step(&scope(&["/lib", "/lib/x"], &[]), &scope(&["/lib"], &[])), none);
+        // Ticked again, as a root of its own or by leaving the list.
+        assert_eq!(step(&scope(&["/lib"], &["/lib/x"]), &scope(&["/lib", "/lib/x"], &[])), ["/lib/x"]);
+        assert_eq!(step(&scope(&["/lib"], &["/lib/x"]), &scope(&["/lib"], &[])), ["/lib/x"]);
+        // A new root, with a folder off inside it: one walk, which skips it.
+        assert_eq!(step(&scope(&["/a"], &[]), &scope(&["/a", "/b"], &["/b/x"])), ["/b"]);
+        // A root inside a folder that was off, which leaves the list: the
+        // folder's walk stops at the root, so both are walked.
+        assert_eq!(
+            step(&scope(&["/lib"], &["/lib/x"]), &scope(&["/lib", "/lib/x/y"], &[])),
+            ["/lib/x", "/lib/x/y"]
+        );
+        // A folder that was off inside a new, wider root comes with its walk.
+        assert_eq!(step(&scope(&["/r/lib"], &["/r/lib/x"]), &scope(&["/r"], &[])), ["/r"]);
+        // Still off under the wider root: not walked.
+        assert_eq!(step(&scope(&["/r/lib"], &["/r/lib/x"]), &scope(&["/r"], &["/r/lib/x"])), ["/r"]);
+    }
+
+    #[test]
+    fn the_cache_is_saved_after_a_quiet_minute() {
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let secs = |n: u64| Some(Duration::from_secs(n));
+        let mut c = SaveClock::new(t0);
+        assert_eq!(c.due_in(s(0)), None, "nothing to save");
+        c.changed(s(0));
+        assert_eq!(c.due_in(s(0)), secs(60));
+        assert_eq!(c.due_in(s(70)), secs(0));
+        // A change every 10 s (a recording): still saved, 5 minutes in.
+        for n in 1..=29 {
+            c.changed(s(n * 10));
+        }
+        assert_eq!(c.due_in(s(290)), secs(10));
+        assert_eq!(c.due_in(s(300)), secs(0));
+        // A failed save: told once, tried again after 30 s, 60 s ... 10 min.
+        assert!(c.failed(s(300)));
+        assert_eq!(c.due_in(s(300)), secs(30));
+        c.changed(s(301));
+        assert_eq!(c.due_in(s(301)), secs(29), "a change doesn't bring the retry forward");
+        assert!(!c.failed(s(330)));
+        assert_eq!(c.due_in(s(330)), secs(60));
+        for _ in 0..20 {
+            assert!(!c.failed(s(400)));
+        }
+        assert_eq!(c.due_in(s(400)), secs(600));
+        c.saved();
+        assert_eq!(c.due_in(s(2000)), None);
+        // After the folders changed: soon.
+        c.soon(s(2000));
+        assert_eq!(c.due_in(s(2000)), secs(2));
+        c.saved();
+        c.changed(s(2100));
+        assert_eq!(c.due_in(s(2100)), secs(60));
+        assert!(c.failed(s(2100)), "a new run of failures is told again");
+    }
+
+    /// [Liam] A folder unticked inside a ticked one is not indexed, by scans
+    /// or live updates; a ticked one inside that is. Ticking it scans only
+    /// that folder and never shows fewer files meanwhile; unticking drops
+    /// its files with no scan at all.
+    #[test]
+    fn a_folder_inside_a_root_switches_off_and_on() {
+        let b = tmpdir("offinside");
+        let (lib, off) = (b.join("lib"), b.join("lib").join("off"));
+        let kicks = off.join("kicks");
+        put(&lib.join("keep.wav"));
+        put(&off.join("skip.wav"));
+        put(&off.join("deep").join("skip2.wav"));
+        put(&kicks.join("kick.wav"));
+        // The fewest files any published index held, once armed.
+        let slot: Arc<std::sync::OnceLock<Arc<Indexer>>> = Default::default();
+        let fewest = Arc::new(AtomicUsize::new(usize::MAX));
+        let (s2, f2) = (slot.clone(), fewest.clone());
+        let me = Indexer::start(
+            vec![lib.clone(), kicks.clone()],
+            vec![off.clone()],
+            Arc::new(move || {
+                if let Some(ix) = s2.get().and_then(|me| me.index()) {
+                    f2.fetch_min(ix.len(), SeqCst);
+                }
+            }),
+        );
+        let _ = slot.set(me.clone());
+        assert!(wait_for(&me, |ix| file_names(ix) == ["keep.wav", "kick.wav"]), "{:?}", me.index().map(|i| file_names(&i)));
+        std::thread::sleep(Duration::from_millis(200)); // watcher armed
+
+        // Live: a new file in the folder that's off stays out.
+        put(&off.join("late.wav"));
+        put(&lib.join("new.wav"));
+        assert!(wait_for(&me, |ix| ix.len() == 3));
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(file_names(&me.index().unwrap()), ["keep.wav", "kick.wav", "new.wav"]);
+
+        // A playlist's file in there is indexed like any outside file.
+        me.set_extras(vec![off.join("skip.wav")]);
+        assert!(wait_for(&me, |ix| ix.len() == 4));
+        let ix = me.index().unwrap();
+        assert!(ix.is_outside(ix.find(&off.join("skip.wav")).unwrap()));
+        assert!(!ix.is_outside(ix.find(&kicks.join("kick.wav")).unwrap()));
+
+        // Ticked: its three files join; `kicks` is not walked again.
+        fewest.store(usize::MAX, SeqCst);
+        me.set_roots(vec![lib.clone(), kicks.clone(), off.clone()], Vec::new());
+        assert!(wait_for(&me, |ix| ix.len() == 6), "{:?}", me.index().map(|i| file_names(&i)));
+        assert!(!me.index().unwrap().has_outside());
+        assert_eq!(me.scanned_dirs.load(SeqCst), 2, "only `off` and `off/deep` were listed");
+        assert!(fewest.load(SeqCst) >= 4, "a partial index was shown: {}", fewest.load(SeqCst));
+
+        // Unticked: gone, the playlist's file aside, and nothing scanned.
+        me.set_roots(vec![lib.clone(), kicks.clone()], vec![off.clone()]);
+        assert!(wait_for(&me, |ix| ix.len() == 4), "{:?}", me.index().map(|i| file_names(&i)));
+        assert_eq!(me.scanned_dirs.load(SeqCst), 2, "switching off scanned something");
+        me.set_extras(Vec::new());
+        assert!(wait_for(&me, |ix| file_names(ix) == ["keep.wav", "kick.wav", "new.wav"]));
+
+        // A whole root off and on again: the other root's files never leave.
+        fewest.store(usize::MAX, SeqCst);
+        me.set_roots(vec![kicks.clone()], Vec::new());
+        assert!(wait_for(&me, |ix| file_names(ix) == ["kick.wav"]));
+        me.set_roots(vec![lib.clone(), kicks.clone()], vec![off.clone()]);
+        assert!(wait_for(&me, |ix| ix.len() == 3));
+        assert_eq!(fewest.load(SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// Events in a folder that's off change nothing; when the folder goes,
+    /// the root inside it goes with it.
+    #[test]
+    fn live_events_in_a_folder_switched_off() {
+        let b = tmpdir("offlive");
+        let (lib, off) = (b.join("lib"), b.join("lib").join("off"));
+        put(&lib.join("keep.wav"));
+        put(&off.join("skip.wav"));
+        put(&off.join("kicks").join("kick.wav"));
+        let sc = Scope::new(&[lib.clone(), off.join("kicks")], std::slice::from_ref(&off));
+        let mut s = ScanSink::default();
+        for r in &sc.on {
+            s.skip = nested_in(r, &sc.listed());
+            s.scan(r, &mut |_| true);
+        }
+        let ix = Index::build(s.dirs, s.entries);
+        assert_eq!(file_names(&ix), ["keep.wav", "kick.wav"]);
+        put(&off.join("sub").join("new.wav"));
+        let quiet = [(off.join("skip.wav"), false), (off.join("sub"), true), (off.join("sub").join("new.wav"), true), (off.clone(), true)];
+        assert!(apply_changes_in(&ix, &quiet, &sc).is_none());
+        // A rescan of the root above (a rename, say) still leaves it out.
+        let got = apply_changes_in(&ix, &[(lib.clone(), true)], &sc).map(|i| file_names(&i));
+        assert!(got.is_none_or(|g| g == ["keep.wav", "kick.wav"]));
+        std::fs::remove_dir_all(&off).unwrap();
+        let got = apply_changes_in(&ix, &[(off.clone(), true)], &sc).map(|i| file_names(&i));
+        let _ = std::fs::remove_dir_all(&b);
+        assert_eq!(got, Some(vec!["keep.wav".to_string()]));
     }
 }

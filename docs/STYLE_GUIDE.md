@@ -75,7 +75,7 @@ Two more checks that follow from these:
    selection and the playing marker set a row apart.
 6. **Keyboard first, mouse complete.** Everything works from the keyboard. The mouse gets direct
    actions (click to seek, drag out, Ctrl+click to open). A right-click action must be named
-   somewhere you can see: Help lists "Right-click path", and the volume slider's tooltip names
+   somewhere you can see: Help lists "Right-click name" and "Right-click path", and the volume slider's tooltip names
    its right-click menu.
 7. **Never flash a state that isn't true.** Don't show ▶ until audio is really playing. Don't
    show it at all for sounds shorter than 0.1 s (`SHOWN_AFTER`). Don't show a playhead after the
@@ -282,13 +282,16 @@ ui.add(
 Has the caret whenever nothing else needs the keyboard, like a launcher. Blue `>` prompt painted
 7 px in, 13.5 px. Text starts 20 px in. **[Liam]** Caret: 1 *physical* pixel wide, 13 px tall,
 blinks 0.5 s on / 0.5 s off, solid right after any move. egui's own caret is hidden and not
-blinking (§9 trap 2). A pasted full path finds that file. The box sits on the grey search panel.
+blinking (§9 trap 2). A pasted full path finds that file. **[Liam]** Several pasted paths get
+a blue bar between them (2026-12-23): `accent`, one physical pixel, as tall as the caret, in a
+gap widened by 8 px (`PATH_GAP`, extra letter spacing on the space, `search_job`). It is paint,
+never text: copying from the box gives the paths alone. The box sits on the grey search panel.
 We paint its outline after the `TextEdit` (the frame keeps a transparent 1 pt stroke so the box
 keeps its size), so the outline is one physical pixel and ends exactly on column A.
 
 ### List
 
-Whole-row scrolling (§3.4). Selected row: `sel` fill across every cell, or `sel_inactive` when
+Whole-row scrolling (§3.4). Selected rows (one or several, all alike): `sel` fill across every cell, or `sel_inactive` when
 the list doesn't have focus. The playing file shows a 9 px ▶ in `accent`, 2 px in, on the grey gutter
 left of column L (painted after the gutter, so the gutter doesn't cover it). Mouse wheel moves 3 rows per notch. One blank spacer row after the last result lets the
 last real row sit fully in view.
@@ -428,7 +431,12 @@ options can conflict, the hover text says which wins ("Loop wins").
 Plain egui window, not collapsible, not resizable, sized to its content (`auto_sized()`).
 **[Liam]** Semilight 13 px title, centred over the whole window. One short `dim` 12 px line under
 it ("Indexed"), then 4 px space. List entries in 12 px with a × square in front of each, rows
-2 px apart, scrolling after 220 px. 6 px space, then one row: "Browse…" button, the "…" entry box
+2 px apart, scrolling after 220 px. **[Liam]** Folders has a second 13 px square after each
+folder, a tick (`tick_square`, 2026-12-23): ticked, the folder is indexed; cleared, it stays
+listed in `dim` and is not indexed or searched, also when it lies inside a folder that is
+ticked (2026-12-23, Liam unsure how it feels in practice). Adding a folder that is listed
+but unticked ticks it. The ticks stand in one column, its right side
+on the + square's. 6 px space, then one row: "Browse…" button, the "…" entry box
 (74 px), the + square. **[Liam]** The window ends 9 px past the + square: a right inner margin
 of 8 plus the 1 px border. No action buttons at the bottom; changes apply at once.
 
@@ -455,18 +463,22 @@ box ("Name, then Enter"). Esc or a click outside closes it.
 | ↑ ↓ PgUp PgDn, Ctrl+Home/End | Move selection; plays it if Autoplay is on. Home/End without Ctrl too, while the list has focus |
 | Ctrl+↑ / Ctrl+↓ | Top of list / next file with a different name |
 | Enter, double-click | Play from start (or the selection) |
-| Space | Play / pause |
+| Space | Play / pause. **[Liam]** A click on the waveform takes the keyboard from the search box like a click on a row does (`list_focus`), so Space never types a space after it |
 | ← → (Shift) | Seek 1 s (5 s) |
 | Ctrl+← | Back to the start of the selected file (stays paused if paused), from the list or the search box |
 | Esc | Closes Help, else stops, else clears the waveform selection, else back to search |
 | Ctrl+1 … Ctrl+0 | Bookmarked folder into the search box, caret at the end |
-| Ctrl+P / Ctrl+Shift+P | Add the selected file / every result to a playlist (menu) |
+| Ctrl+P / Ctrl+Shift+P | Add the selected files (every selected row, in list order) / every result to a playlist (menu) |
 | Tab after `pl:` | Fill in playlist names (instead of switching to the list) |
 | Delete, Ctrl+Z, Alt+↑ ↓ | In a `pl:` search: out of the playlist, put back, move. Delete and Ctrl+Z only while the list has focus (in the search box they edit text) |
 | Tab | Toggle search ↔ list |
 | Ctrl+F, Ctrl+L, F3 | Back to search, query selected |
-| Ctrl+C | Copy full path (status bar confirms) |
+| Ctrl+click a row (not its Path cell) | In or out of the selection. In: it becomes the current row and plays. The last selected row stays |
+| Shift+click, Shift+↑ ↓ | Select from the anchor row to this one, which becomes current and plays |
+| Ctrl+A, list focused | Select every result (in the search box: the text) |
+| Ctrl+C | Copy full path; several rows: every path, quoted, a space between, in list order (status bar confirms) |
 | Ctrl+click Path cell | Open Explorer with the file selected and bring it to the front (pointing-hand cursor while Ctrl is held over it) |
+| Right-click Name cell | Copy the file's path; all selected paths if it's one of several selected rows (status bar confirms) |
 | Right-click Path cell | Copy the folder path (status bar confirms) |
 | Click status ▶ | Select and scroll to the playing file |
 | Drag a row out | Copy the file to the drop target |

@@ -10,6 +10,7 @@ mod player;
 mod playlist;
 mod query;
 mod region;
+mod selection;
 mod workers;
 
 use eframe::egui;

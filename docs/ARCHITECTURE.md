@@ -12,7 +12,7 @@ development and CI. Drag-out is Windows-only.
 
 | File | Role |
 |---|---|
-| `src/index.rs` | In-memory database: columnar, name-sorted entries; rank tables; cache file (`TOTEMIX6`); filesystem scan (parallel `std::fs::read_dir` walk on rayon; each folder listed once, size/mtime taken from the listing, free on Windows, never a per-file stat) |
+| `src/index.rs` | In-memory database: columnar, name-sorted entries; rank tables; cache file (`TOTEMIX7`); filesystem scan (parallel `std::fs::read_dir` walk on rayon; each folder listed once, size/mtime taken from the listing, free on Windows, never a per-file stat) |
 | `src/indexer.rs` | Index lifecycle: cache load → background rescan → live updates via `notify`, batched and debounced |
 | `src/query.rs` | Query language (lexer, parser, AST) and the parallel search engine |
 | `src/decode.rs` | `Source`: symphonia wrapper: open, decode to interleaved f32, sample-accurate seek (each buffer starts at `pts + trim_start`; audio is dropped up to the target across packets; AAC seeks land 2048 frames early). Files symphonia refuses or opens with no length get a second try: MP3 inside WAV (tag 0x55/0x50) through a window on the data chunk, and RF64/BW64 or 0 / 0xFFFFFFFF sizes through a patched header (`wav_repair`) |
@@ -21,7 +21,35 @@ development and CI. Drag-out is Windows-only.
 | `src/workers.rs` | Background header probes (Length column) and waveform peak computation |
 | `src/region.rs` | Export a waveform selection to WAV; cleanup of exported files |
 | `src/playlist.rs` | Playlists: `.m3u8` files in one folder, parsed and written; the `playlists` I/O thread |
+| `src/selection.rs` | Several selected rows as sorted ranges (`Multi`), kept across new results; the text Ctrl+C copies |
 | `src/app.rs` | egui UI: search box, table, waveform, status bar, keyboard, drag-out |
+
+### Where things live in `src/app.rs`
+
+`app.rs` is about a quarter of the code and holds every UI job. Search for the name below and
+read that part, plus `struct App` (its state) and `App::ui` (the frame: what is drawn in what
+order). Read in full whatever you change and whatever calls it. Names, not line numbers: line
+numbers go stale.
+
+| Job | Search for |
+|---|---|
+| Saved settings, bookmarks | `struct Config`, `struct Bookmark` |
+| Colours, fonts, spacing | `struct Palette`, `fn apply_style` |
+| Search: send a query, take in results, keep the selection | `struct SearchReq`, `fn spawn_searcher`, `fn pump_search`, `fn reselect` |
+| Row selection and copying paths | `fn select`, `fn set_current`, `fn toggle_row`, `fn extend_to`, `fn copy_selection`, `fn select_all` |
+| What plays, and when | `fn play_selected`, `fn play_selected_or_range`, `fn autoplay_next`, `struct ClickPlay` |
+| Playlists | `fn pump_playlists`, `fn edit_playlist`, `fn playlist_menu`, `fn playlist_keys`, `fn playlists_window`, `fn complete_playlists` |
+| Keyboard shortcuts | `fn handle_keys`, `fn raw_input_hook`, `fn keyboard_is_ours` |
+| Menu bar, output device menu | `fn menu`, `fn output_menu` |
+| Results list: headings, rows, clicks, scrolling | `fn header_cell`, `fn table`, `fn name_job`, `fn list_top_row`, `fn bar_handle`, `struct ScrollIntent` |
+| Waveform strip, time selection, scrub | `fn waveform`, `fn wave_frame`, `fn selection_for`, `fn consume_seek` |
+| Status bar, transport icon, messages | `fn status`, `fn player_status`, `fn paint_transport`, `struct Notice`, `fn go_to_playing` |
+| Volume fader | `fn volume_ui`, `fn fader_db`, `fn fader_pos` |
+| Search box caret, bars between pasted paths | `fn paint_caret`, `fn search_job` |
+| Dialogs and Help | `fn folders_window`, `fn bookmarks_window`, `fn help_window`, `fn folder_entry_row`, `fn tick_square` |
+| Drag a file out, show in Explorer | `enum DragOut`, `fn start_os_drag`, `fn reveal_in_explorer` |
+| Number, size, date, time text | `fn fmt_size`, `fn fmt_date`, `fn fmt_len`, `fn fmt_time` |
+| Tests | `mod tests`, at the end of the file |
 
 ## Threads
 
@@ -29,9 +57,10 @@ development and CI. Drag-out is Windows-only.
 |---|---|---|
 | UI (main) | egui frame; sends requests, never waits on them | No disk I/O or decoding per frame. Exceptions: drag-out (OS modal loop) and region export at drag start |
 | `search` | parse + search + sort | Latest request wins; stale queries are dropped |
-| `indexer` | cache load, full scan, apply file-system change batches | Publishes a whole new `Arc<Index>`; never mutates a published one. The watcher is armed before a scan starts, so changes during it are applied afterwards. Batches apply after 200 ms of quiet, or 10 s after their first change at the latest (a file being recorded keeps changing). A batch is a merge (`Index::with_changes`): kept entries are already in order, so only new ones are lower-cased and sorted; ranks are recomputed from integer keys. The sorted folder list (`Index::sorted_dirs`) is built once per index, not per batch. A root that disappears is polled every 2 s and rescanned (and watched again) when it comes back |
+| `indexer` | cache load, full scan, folder changes, apply file-system change batches | Publishes a whole new `Arc<Index>`; never mutates a published one. **A partial index never replaces a complete one**: partial indexes are only published during a first scan with no cache (see "Folders" below). The watcher is armed before a scan starts, so changes during it are applied afterwards. Batches apply after 200 ms of quiet, or 10 s after their first change at the latest (a file being recorded keeps changing). A batch is a merge (`Index::with_changes`): kept entries are already in order, so only new ones are lower-cased and sorted; ranks are recomputed from integer keys. The sorted folder list (`Index::sorted_dirs`) is built once per index, not per batch. A root that disappears is polled every 2 s and rescanned (and watched again) when it comes back |
 | `decoder` | decode → map channels → resample → push to ring | Fills to ~250 ms of the *current* sound, then sleeps until ~150 ms are left (≈ 10 wake-ups a second; a command wakes it at once). Queued means audio after the latest Start that the callback hasn't consumed yet (`Shared::popped`, published once per callback): audio of a sound being switched away from is about to be skipped and doesn't count; coalesces commands (only the last Load matters) |
 | audio callback (cpal) | `Renderer::render` + `apply_volume` | **Real-time**: no allocation (scratch is preallocated for 0.5 s; growing is only a fallback), no locks, no syscalls, no logging, no unbounded loops. Never wakes the UI: while playing, the UI schedules its next frame no later than the sound's end (`Player::time_left`) |
+| `scan0..n` | the folder walk of a scan (`index::scan_pool`) | Its own rayon pool. **Never run blocking or self-spawning work on rayon's global pool**: a worker takes its own jobs and steals from others before it takes one sent in from outside, so on the shared pool a typed search waited 4–7 s for the start-up rescan (now ≈ 3 ms, worst 17 ms), and so did `Multi::remap` on the UI thread and the first partial index |
 | `info0..3` | header probes for visible rows | LIFO, queue capped at 256 |
 | `waveform` | full decode to min/max peaks | Latest wins; cancels mid-file when a newer request arrives |
 | `playlists` | every playlist read and write | One thread, jobs in order, so a reload always sees the saves queued before it. The UI edits its in-memory copy at once and queues the save (temp file + rename); a reload asked for before the latest edit is dropped (`pl_edits` tag) |
@@ -49,8 +78,12 @@ development and CI. Drag-out is Windows-only.
 - Queries nest at most 64 `< >` deep and runs of `!` fold without recursion: parsing, evaluating
   and dropping a query recurse per level on the search thread's 2 MiB stack.
 - The search prefilter scans `lower` with `memmem` over 16k-entry chunks in parallel, then
-  evaluates the full AST on candidates.
-- Cache: column-wise binary with magic `TOTEMIX6`. **Bump the magic whenever the layout
+  evaluates the full AST on candidates. It looks for the longest required name word, or a
+  wildcard term's longest literal (`*_0123.wav` → `_0123.wav`).
+- A search every file matches is not sorted: Name order is `0..n`, any other order is the
+  rank table read backwards.
+- Cache: column-wise binary with magic `TOTEMIX7`. It names the roots and the switched-off
+  folders it was built for, and is refused for any others. **Bump the magic whenever the layout
   changes, or when the rules for what gets indexed change** (so a stale cache can't bring
   excluded files back).
 - **What gets indexed:** `audio_ext_id` is the single gate for full scans, folder rescans and
@@ -62,6 +95,22 @@ development and CI. Drag-out is Windows-only.
   match, because case-sensitive folders can hold `kick.wav` and `Kick.wav`. Live updates
   resolve each event path to its on-disk spelling (Windows reports a case-only rename with
   both spellings, and both exist) and remove entries by id.
+- **Folders (`indexer::Scope`):** `Config::roots_off` names the folders of `Config::roots`
+  whose tick is cleared in File › Folders. The indexer gets both lists: the folders that are
+  on (`Config::active_roots()`) and the ones that are off. A folder goes with the deepest
+  listed folder it is, or is in (`Scope::covers`): `F:\Samples` off inside `F:\` on is not
+  walked, live changes in it are ignored, and `F:\Samples\Kicks` on inside that is indexed
+  again. A folder that's off outside every root is the same as one not listed. A playlist's
+  file in a folder that's off counts as outside (see "Playlist files outside the roots").
+- **A folder change is not a rescan.** The indexer keeps the scope its index is complete for
+  (`have`). On `set_roots` it works out the step (`Scope::toward`): what is no longer in scope
+  leaves the index at once (`with_extras`, one merge: 30–42 ms for 1M files), and only what
+  is newly in scope is walked (each walk stops at the listed folders inside it) and merged in
+  when done. Until then the index is complete for "the new scope with those folders off",
+  which is what `have` says, so a second change in the middle starts from there. The watches
+  that stay are kept (`rewatch`): no full scan follows to pick up what a new watcher misses.
+  The cache is written about 2 s after the last folder change. With no complete index yet
+  (first run), a folder change restarts the scan, as before.
 - **Roots:** `normalize_roots` (indexer) is the one place roots are cleaned: no trailing
   separator, `D:` means `D:\`, each folder once whatever its spelling. A root inside another
   is kept (the outer walk may never reach it: a junction, or under a skipped name); the outer
@@ -70,6 +119,13 @@ development and CI. Drag-out is Windows-only.
   scans or live updates. Commands queued during a scan are drained before the next one starts,
   so a superseded root list is never scanned. Cache saves use a unique temp name, removed if
   the save fails; temp files older than 10 minutes are swept.
+- **When the cache is written (`SaveClock`):** after a full scan, about 2 s after a folder
+  change, and for live changes after 60 s without another one, or 5 minutes after the first
+  unsaved one (it is the whole index: 193 MB for 2.3M files, and every change used to rewrite
+  it within 10 s). Nothing is lost by waiting: every start rescans. A save that fails is
+  retried after 30 s, doubling up to 10 minutes, and reported once per run of failures
+  (`Indexer::take_save_error` → a status bar notice). The indexer thread sleeps until its next
+  deadline; it doesn't poll.
 - **Scan progress:** `ScanSink::scan` calls `progress` every 2048 files and at least every
   250 ms, and counts every folder listed (`ScanSink::folders` → `Indexer::scanned_dirs`). On a
   first run (no cache) the indexer publishes a partial index after 1.5 s, empty or not, then
@@ -88,6 +144,23 @@ development and CI. Drag-out is Windows-only.
   parallel) as an ordered list plus a bit set. When it is the root or ANDed at the top, only
   its files are evaluated, already in playlist order (`SortKey::Playlist`); elsewhere (`!pl:x`,
   inside `|`) it is one more term, a bit test.
+- **Several quoted paths** (`"F:\a.wav" "F:\b.wav"` and nothing else, what Ctrl+C copies from
+  several rows): `quoted_paths` → `find_paths` looks each one up (`Index::find`; a folder through
+  `sorted_dirs`) instead of matching every file. In regex mode too: no name can hold a `"`.
+  `MAX_QUERY` applies; a single pasted path is exempt.
+
+## Selection
+
+- One row is *current* (`sel_row`, `sel_path`): it plays, the waveform shows it, and every key
+  that acts on "the selected file" means it. `App::multi` is empty while that is all that's
+  selected; otherwise it holds at least two rows, the current one always among them.
+- `Multi` is sorted, disjoint ranges: Ctrl+A over 1M rows is one range, and each painted row
+  asks with a binary search. Never store something per selected row in the UI.
+- Row numbers mean nothing in new results. `pump_search` remaps them (`Multi::remap`) before
+  the old results go: through entry ids when the index is the same, through file names when it
+  isn't. Files not in the new results drop out; if the current one did, the nearest selected
+  row becomes current without playing.
+- Ctrl+C copies at most `MAX_COPY` (100,000) paths; above that it copies nothing and says so.
 
 ## Playback engine invariants
 
@@ -139,7 +212,8 @@ development and CI. Drag-out is Windows-only.
   range's end and loop start; any other seek leaves range playback.
 - **Device loss:** the cpal error callback only sets `dead`. `Player::poll` (once per UI frame)
   opens the output again (`Player::reopen`) and replays the current sound from where it was,
-  at most once a second.
+  at most once a second. A selection being auditioned is loaded as that selection and then
+  moved to where it was (`Player::resume`), so its loop still goes back to its start.
 - **Output device:** Playback › Output. `Config::output_device` is None (the system default)
   or an `OutDevice` (cpal's `DeviceId` as a string, which is the same from run to run, plus
   the name to show when it's unplugged). `build_output` opens the chosen device, or the
@@ -184,7 +258,12 @@ Measured on 4 cores in Linux CI; Windows desktops are typically faster. Rows mar
 | Search, 1M files, typical query | ≤ 5 ms | `cargo test --release bench_1m -- --ignored --nocapture` |
 | Search, 1M files, regex worst case | ≤ 40 ms | same |
 | Re-sort 1M results by size | ≤ 25 ms | same |
+| Every file by Size or Path | ≈ 1.5 ms for 1M, 3.7 ms for 2.3M (was 28 ms: a sort) | same (`"" Size`); 2.3M: `bench_search_during_scan` |
+| Wildcard search (`*_123.wav`) | ≈ 0.2 ms for 1M, 0.9 ms for 2.3M (was 7.1 ms: every name matched) | same |
+| Folder switched off, 1M files | ≈ 42 ms (one folder) · ≈ 30 ms (the whole root); no scan | `cargo test --release bench_folder_off -- --ignored --nocapture` |
 | `pl:` search, 10k-file playlist over 1M files | ≈ 0.7 ms (6.9 ms before the lookups ran in parallel) | same |
+| 80 quoted paths over 1M files | ≈ 0.1 ms; ≈ 1.4 ms when one is a folder of 20k files | same |
+| Keeping a selection across new results, 1M rows | ≈ 0.8 ms (21 selected), ≈ 2 ms (all selected, re-sort), ≈ 14 ms (all selected, rescan) | `cargo test --release bench_selection -- --ignored --nocapture` |
 | Cache load, 1M files | ≈ 30 ms (streamed column by column; peak memory ≈ the index, not file + index) | same |
 | Index build, 1M files (background) | ≈ 0.53 s (one lower-case buffer, exact-size columns; inputs freed before ranking) | same |
 | Live update, 1M files, one file deleted | ≈ 40 ms (was 300 ms) | `cargo test --release bench_apply_changes -- --ignored --nocapture` |
@@ -199,6 +278,7 @@ Measured on 4 cores in Linux CI; Windows desktops are typically faster. Rows mar
 | Resampler setup per Load | ≤ 1 µs (cached kernel; cold 44.1→48 kHz build 0.36 ms, was 1.1 ms on every Load) | `cargo test --release bench_resampler_new -- --ignored --nocapture` |
 | Audio callback, 480-frame stereo buffer | ≈ 0.06 µs at 0 dB, ≈ 1 µs with volume or soft clip (was 4.8–6.4 µs) | `cargo test --release bench_render -- --ignored --nocapture` |
 | Region export (warm) | ≤ 3 ms for SFX-length ranges | `TOTEMS_AUDIO_DIR=… TOTEMS_OUT=… cargo test --release export_dir -- --ignored --nocapture` |
+| Search while a scan runs, 2.3M files | median 1.5–9 ms, worst 15 ms (was 4.3–6.7 s on the shared pool) | `TOTEMS_SCAN='C:\;F:\' cargo test --release bench_search_during_scan -- --ignored --nocapture` |
 | Idle CPU | ~0 (UI is reactive) | |
 | Decoder thread while playing | ≈ 0.1–0.2 % of a core (44.1→48 kHz stereo), ≈ 10 wake-ups/s | `cargo test --release bench_decoder_wakeups -- --ignored --nocapture` |
 

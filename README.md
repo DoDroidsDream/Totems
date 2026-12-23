@@ -14,14 +14,16 @@ headings. It does two things, search and playback, and is built to be as fast as
   plus mounted volumes). WAV/BWF/RF64, AIFF, FLAC, MP3, OGG, Opus, M4A/AAC/ALAC, CAF, WMA, APE,
   WavPack and more. WAVs that hold MP3 data (some sampler packs), RF64/BW64 recordings, and WAVs
   a crashed recorder left with zero sizes in their header play too. Configure
-  folders under **File › Folders…**. macOS metadata files
+  folders under **File › Folders…**; clear a folder's tick there to keep it listed but not
+  indexed or searched. To leave out one folder inside a drive you index, add it and clear its
+  tick. Ticks apply at once, without scanning everything again. macOS metadata files
   (`._Kick.wav`, `__MACOSX` folders) are never indexed; they aren't audio.
 - **Bookmarks** (**File › Bookmarks…**): folders you jump to with **Ctrl+1 … Ctrl+0**. The
   key fills the search box with the folder (quoted, caret at the end), so the list shows only
   files in it and its subfolders, and whatever you type next narrows that down. New bookmarks
   take the lowest free key; click a bookmark's key square to change it (a key belongs to one
   bookmark). Same cost as any search: a folder plus a word takes about 1.4 ms over 1M files.
-- **Playlists**: a bin and an ordered list at once. **Ctrl+P** adds the selected file (a small
+- **Playlists**: a bin and an ordered list at once. **Ctrl+P** adds the selected files (a small
   menu of playlists, then New…), **Ctrl+Shift+P** every result. `pl:Impacts` shows a playlist
   in its own order (click a heading to sort as usual); `pl:` then **Tab** fills in every
   playlist (`pl:Impacts;Vox`), `pl:Im` + Tab the ones starting with "Im". In a `pl:` search,
@@ -53,6 +55,7 @@ headings. It does two things, search and playback, and is built to be as fast as
 | `*.wav`  `kick_??` | wildcards, matched against the whole name |
 | `foley\door` | a term with a path separator matches the full path |
 | `F:\Samples\Vol. 1\(03).wav` | a query starting with a drive or `\\server` is one literal path, so a pasted path (Ctrl+C, or Explorer's Copy as path) finds its file |
+| `"F:\a b\x.wav" "F:\a b\y.wav"` | only quoted paths, two or more: each of those files (what Ctrl+C copies from several rows; folders list what's in them). Up to 8 KB, about 100 paths. The search box draws a blue bar between the paths; it's never part of the text, so it's never copied |
 | `ext:wav;flac` | extensions |
 | `size:>2mb`  `size:1mb..5mb`  `size:huge` | size filters |
 | `case:` `path:` `regex:` `nocase:` `nopath:` | per-term modifiers |
@@ -71,7 +74,8 @@ headings. It does two things, search and playback, and is built to be as fast as
   Enter, Space or double-click plays the selected file.
 - **Autoplay Next** (Playback menu): when a file plays to its end, the next row is selected
   and played, so you can listen down a list hands-free. Esc stops it; files that won't play are
-  skipped (it gives up after 20 in a row). An auditioned waveform selection doesn't move on.
+  skipped (it gives up after 20 in a row). An auditioned waveform selection doesn't move on,
+  and neither does the list while several rows are selected.
 - **Loop** (Playback menu): the file, or the waveform selection, repeats with no gap; the
   playhead and time wrap back each pass. Plain loops are sample-exact, for sounds made to
   loop. **Crossfade Loop** blends the last 10 ms of each pass into the start of the next
@@ -136,19 +140,23 @@ headings. It does two things, search and playback, and is built to be as fast as
 | Ctrl+↑ | jump to the top of the list |
 | Ctrl+↓ | jump to the next file with a different name (skips a run of identical names) |
 | Enter, double-click | play from start (or the waveform selection); double-clicking a new row plays it once, without a restart |
-| Space | play / pause (after navigating) |
+| Space | play / pause (after navigating, or after a click on a row or the waveform) |
 | ← → (Shift) | seek 1 s (5 s); after Esc, starts the selected file there |
 | Ctrl+← | back to the start of the selected file, from the list or the search box (stays paused if paused) |
 | Esc | stop, then clear the waveform selection |
 | Tab | toggle between search and list |
 | Ctrl+F | back to search, select query |
 | Ctrl+1 … Ctrl+0 | search a bookmarked folder (File › Bookmarks…) |
-| Ctrl+P / Ctrl+Shift+P | add the selected file / every result to a playlist (↑ ↓ Enter, or click) |
+| Ctrl+P / Ctrl+Shift+P | add the selected files / every result to a playlist (↑ ↓ Enter, or click) |
 | Tab after `pl:` | fill in playlist names |
 | Delete, Ctrl+Z (in a `pl:` search, list focused) | take the row out of its playlist / put it back |
 | Alt+↑ / Alt+↓ (in a `pl:` search) | move the row up / down in its playlist |
-| Ctrl+C | copy full path of selected file (the status bar confirms) |
+| Ctrl+click a row | add it to the selection (and play it), or take it out; the last selected row stays |
+| Shift+click, Shift+↑ ↓ | select everything from the first row clicked to this one |
+| Ctrl+A (list focused) | select every result |
+| Ctrl+C | copy the selected file's full path; with several rows selected, every path in list order, each in double quotes with a space between (up to 100,000; the status bar confirms) |
 | Ctrl+click a Path cell | open that folder in Explorer, with the file selected |
+| right-click a Name cell | copy that file's full path, or every selected path if the row is one of several selected |
 | right-click a Path cell | copy the folder path (the status bar confirms) |
 | click ▶ in the status bar | go back to the playing file (selects it and scrolls to it) |
 | drag a row out | copy the file to wherever it's dropped (Windows) |

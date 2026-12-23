@@ -15,6 +15,8 @@
 //!   pl:Impacts;Vox a playlist's files (`pl:` alone: every playlist)
 //!   F:\a b\c.wav   a whole query starting with a drive (or \\server) is one
 //!                  literal path, so a pasted path finds its file
+//!   "F:\a" "F:\b"  a query of quoted paths only: each of them (what Ctrl+C
+//!                  copies from several rows)
 
 use crate::index::{AUDIO_EXTS, Index};
 use crate::playlist::Playlists;
@@ -48,7 +50,10 @@ enum Node {
 
 enum Term {
     Text { finder: Box<memmem::Finder<'static>>, case: bool, path: bool },
-    Glob { pat: Vec<u8>, case: bool, path: bool },
+    /// `lit`: the pattern's longest run without a wildcard, when matching
+    /// lower-cased text. A match has to contain it, so the prefilter can
+    /// look for it.
+    Glob { pat: Vec<u8>, lit: Option<Box<memmem::Finder<'static>>>, case: bool, path: bool },
     Regex { re: regex::Regex, path: bool },
     /// Bit set of extension ids.
     Ext([u64; 4]),
@@ -326,7 +331,9 @@ fn text_term(text: &str, case: bool, path: bool, regex: bool) -> Result<Option<T
         if t.bytes().all(|b| b == b'*') {
             return Ok(None); // matches everything
         }
-        return Ok(Some(Term::Glob { pat: t.into_bytes(), case, path }));
+        let lit = t.split(['*', '?']).max_by_key(|l| l.len()).filter(|l| !case && !l.is_empty() && !l.contains('\0'));
+        let lit = lit.map(|l| Box::new(memmem::Finder::new(l.as_bytes()).into_owned()));
+        return Ok(Some(Term::Glob { pat: t.into_bytes(), lit, case, path }));
     }
     let finder = Box::new(memmem::Finder::new(t.as_bytes()).into_owned());
     Ok(Some(Term::Text { finder, case, path }))
@@ -370,6 +377,9 @@ pub struct Query {
     pub highlights: Vec<String>,
     /// Playlist names of each `pl:` term (empty: every playlist).
     pls: Vec<Vec<String>>,
+    /// The whole query is these paths (see `quoted_paths`), and whether
+    /// their case counts. `root` is then None.
+    paths: Option<(Vec<String>, bool)>,
 }
 
 /// Does the query name a playlist (`pl:` at the start of a word)? Cheap,
@@ -409,18 +419,98 @@ fn leading_path(q: &str) -> Option<(&str, &str)> {
     Some((p, rest.trim_start()))
 }
 
+/// A query of two or more quoted Windows paths and nothing else (Ctrl+C on
+/// several rows): any of them. No name can hold a `"`, so this can't be a
+/// regex anyone meant either.
+fn quoted_paths(q: &str) -> Option<Vec<String>> {
+    let mut rest = q.trim();
+    let mut out = Vec::new();
+    while !rest.is_empty() {
+        let (inner, after) = rest.strip_prefix('"')?.split_once('"')?;
+        if !after.is_empty() && !after.starts_with(char::is_whitespace) {
+            return None;
+        }
+        out.push(pasted_path(inner)?.to_string());
+        rest = after.trim_start();
+    }
+    (out.len() > 1).then_some(out)
+}
+
+/// Where the gaps between the paths of a several-quoted-paths query start:
+/// the byte offset of the first white-space character after each path but
+/// the last. Empty for any other query. The search box draws a divider
+/// there.
+pub fn path_gaps(q: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    // Too long to be searched: nothing to mark either. The search box asks
+    // every frame, and 100,000 pasted paths cost 36 ms each time.
+    if q.len() > MAX_QUERY || quoted_paths(q).is_none() {
+        return out;
+    }
+    // `rest` and `after` are tails of the query without its trailing space.
+    let end = q.trim_end().len();
+    let mut rest = q.trim();
+    while let Some((_, after)) = rest.strip_prefix('"').and_then(|r| r.split_once('"')) {
+        rest = after.trim_start();
+        if !rest.is_empty() {
+            out.push(end - after.len());
+        }
+    }
+    out
+}
+
+/// Entries that are one of `paths`, or inside one that's a folder, in id
+/// order. Each path is looked up, not matched against every file, so 80
+/// paths cost no more than one.
+fn find_paths(ix: &Index, paths: &[String], case: bool) -> Vec<u32> {
+    let mut ids = Vec::new();
+    let mut dirs = vec![false; ix.dirs.len()];
+    let mut any_dir = false;
+    for p in paths {
+        let path = std::path::Path::new(p);
+        let hit = if case { ix.find_exact(path) } else { ix.find(path) };
+        if let Some(i) = hit {
+            ids.push(i as u32);
+            continue;
+        }
+        let exact = format!("{}/", p.replace('\\', "/").trim_end_matches('/'));
+        let key = crate::index::lower(&exact);
+        // The folder itself, then its subfolders: a run in sorted order.
+        let sorted = ix.sorted_dirs();
+        let at = |k: &str| sorted.partition_point(|&d| *ix.dirs_lower[d as usize] < *k);
+        let own = &key[..key.len() - 1];
+        let own = sorted[at(own)..].iter().take_while(|&&d| *ix.dirs_lower[d as usize] == *own);
+        let under = sorted[at(&key)..].iter().take_while(|&&d| ix.dirs_lower[d as usize].starts_with(&*key));
+        for &d in own.chain(under) {
+            if !case || format!("{}/", ix.dirs[d as usize].replace('\\', "/")).starts_with(&exact) {
+                dirs[d as usize] = true;
+                any_dir = true;
+            }
+        }
+    }
+    if any_dir {
+        ids.par_extend((0..ix.len() as u32).into_par_iter().filter(|&i| dirs[ix.dir[i as usize] as usize]));
+    }
+    ids.par_sort_unstable();
+    ids.dedup();
+    ids
+}
+
 impl Query {
     pub fn parse(q: &str, opts: &Options) -> Result<Query, String> {
         if !opts.regex
             && let Some(p) = pasted_path(q)
         {
             let t = text_term(p, opts.match_case, true, false)?;
-            return Ok(Query { root: t.map(Node::Term), highlights: vec![], pls: vec![] });
+            return Ok(Query { root: t.map(Node::Term), highlights: vec![], pls: vec![], paths: None });
         }
         // Every term is checked against every file, so a pasted page of text
         // would hold the search thread for seconds.
         if q.len() > MAX_QUERY {
             return Err(format!("Search is too long (most is {} KB)", MAX_QUERY / 1024));
+        }
+        if let Some(paths) = quoted_paths(q) {
+            return Ok(Query { root: None, highlights: vec![], pls: vec![], paths: Some((paths, opts.match_case)) });
         }
         if opts.regex {
             // A quoted path in front (a bookmark), or a `pl:` word, stays a
@@ -436,7 +526,7 @@ impl Query {
                 (Some(f), Some(r)) => Some(Node::And(vec![Node::Term(f), Node::Term(r)])),
                 (f, r) => f.or(r).map(Node::Term),
             };
-            return Ok(Query { root, highlights: vec![], pls });
+            return Ok(Query { root, highlights: vec![], pls, paths: None });
         }
         let mut p = Parser { toks: lex(q), pos: 0, opts, err: None, depth: 0, pls: Vec::new() };
         let mut items = Vec::new();
@@ -460,7 +550,7 @@ impl Query {
         if let Some(r) = &root {
             collect_highlights(r, &mut highlights);
         }
-        Ok(Query { root, highlights, pls: p.pls })
+        Ok(Query { root, highlights, pls: p.pls, paths: None })
     }
 
     /// Does the query have a `pl:` term?
@@ -587,7 +677,7 @@ fn eval(n: &Node, ix: &Index, i: usize, b: &mut Bufs, sets: &[Vec<u64>]) -> bool
                 };
                 finder.find(hay).is_some()
             }
-            Term::Glob { pat, case, path } => {
+            Term::Glob { pat, case, path, .. } => {
                 let hay = if *path {
                     b.path(ix, i, *case)
                 } else if *case {
@@ -616,11 +706,14 @@ fn eval(n: &Node, ix: &Index, i: usize, b: &mut Bufs, sets: &[Vec<u64>]) -> bool
 }
 
 /// Pick a required, case-insensitive name substring to pre-filter with a
-/// single SIMD pass over the packed name buffer.
+/// single SIMD pass over the packed name buffer: a word, or a wildcard
+/// term's longest literal (`*_0123.wav` looks for `_0123.wav`; 7.1 ms of
+/// matching every name became 0.6 ms over 2.3M files).
 fn prefilter(root: &Node) -> Option<&memmem::Finder<'static>> {
     fn pick(n: &Node) -> Option<&memmem::Finder<'static>> {
         match n {
             Node::Term(Term::Text { finder, case: false, path: false }) => Some(finder),
+            Node::Term(Term::Glob { lit: Some(lit), case: false, path: false, .. }) => Some(lit),
             _ => None,
         }
     }
@@ -700,16 +793,29 @@ pub fn search_in(ix: &Index, q: &Query, sort: SortKey, ascending: bool, pls: &Pl
     let sets: Vec<Vec<u64>> = resolved.iter_mut().map(|r| std::mem::take(&mut r.set)).collect();
     let sets = &sets[..];
     let top = q.top_pl();
-    let mut ids: Vec<u32> = match (&q.root, top) {
+    let rank = match sort {
+        SortKey::Name | SortKey::Playlist => None,
+        SortKey::Path => Some(&ix.rank_path),
+        SortKey::Size => Some(&ix.rank_size),
+        SortKey::Modified => Some(&ix.rank_mtime),
+    };
+    let pl_order = sort == SortKey::Playlist && top.is_some();
+    // None: every file, with no list made of them yet.
+    let hits: Option<Vec<u32>> = match (&q.root, top) {
         (Some(root), Some(t)) => {
             // Only the playlist's files can match: check just those, in
             // playlist order.
             found.lists = std::mem::take(&mut resolved[t].lists);
             let mut b = Bufs::new();
-            resolved[t].order.iter().copied().filter(|&i| eval(root, ix, i as usize, &mut b, sets)).collect()
+            Some(resolved[t].order.iter().copied().filter(|&i| eval(root, ix, i as usize, &mut b, sets)).collect())
         }
-        (None, _) => (0..n as u32).collect(),
-        (Some(root), None) => {
+        (None, _) => match &q.paths {
+            // Kept apart from "every file" below: it can't be all of them
+            // unless the index is tiny.
+            Some((paths, case)) => return ordered(ix, q, find_paths(ix, paths, *case), rank, ascending, found),
+            None => None,
+        },
+        (Some(root), None) => Some({
             if let Some(f) = prefilter(root) {
                 // Parallel scan of the packed lower-case name buffer.
                 let chunks = n.div_ceil(CHUNK);
@@ -754,24 +860,49 @@ pub fn search_in(ix: &Index, q: &Query, sort: SortKey, ascending: bool, pls: &Pl
                     .collect();
                 parts.concat()
             }
+        }),
+    };
+    let mut ids = match hits {
+        Some(v) if v.len() < n || pl_order => v,
+        // Every file (each id comes up once, so n of them is all of them).
+        // In Name order that is 0..n. In another order it is the rank
+        // table read backwards, not a sort: 7 ms against 28 ms for 2.3M.
+        _ => {
+            let mut v: Vec<u32> = (0..n as u32).collect();
+            if let Some(r) = rank {
+                for (i, &k) in r.iter().enumerate() {
+                    v[k as usize] = i as u32;
+                }
+            }
+            if !q.has_playlist() && ix.has_outside() {
+                v.retain(|&i| !ix.is_outside(i as usize));
+            }
+            if !ascending {
+                v.reverse();
+            }
+            found.ids = v;
+            return found;
         }
     };
-    if !q.has_playlist() && ix.has_outside() {
-        ids.retain(|&i| !ix.is_outside(i as usize));
-    }
-    if sort == SortKey::Playlist && top.is_some() {
+    if pl_order {
+        if !q.has_playlist() && ix.has_outside() {
+            ids.retain(|&i| !ix.is_outside(i as usize));
+        }
         found.ids = ids; // already in playlist order
         return found;
     }
     if top.is_some() {
         ids.par_sort_unstable(); // id order is Name order
     }
-    let rank = match sort {
-        SortKey::Name | SortKey::Playlist => None,
-        SortKey::Path => Some(&ix.rank_path),
-        SortKey::Size => Some(&ix.rank_size),
-        SortKey::Modified => Some(&ix.rank_mtime),
-    };
+    ordered(ix, q, ids, rank, ascending, found)
+}
+
+/// `ids` (in id order, which is Name order) without the files outside the
+/// indexed folders, in the order asked for.
+fn ordered(ix: &Index, q: &Query, mut ids: Vec<u32>, rank: Option<&Vec<u32>>, ascending: bool, mut found: Found) -> Found {
+    if !q.has_playlist() && ix.has_outside() {
+        ids.retain(|&i| !ix.is_outside(i as usize));
+    }
     if let Some(r) = rank {
         ids.par_sort_unstable_by_key(|&i| r[i as usize]);
     }
@@ -843,6 +974,75 @@ mod tests {
         );
         assert_eq!(hits(r#""f:\samples\big fish audio e-lab\vol. 1\!!x y.wav""#).len(), 1, "quoted, any case, with !");
         assert_eq!(hits(r"F:\Samples\Big Fish Audio e-Lab\Vol. 1").len(), 3, "a folder lists its files");
+    }
+
+    #[test]
+    fn path_gaps_sit_between_quoted_paths() {
+        let q = "  \"F:\\a b\\x.wav\"  \"F:\\c.wav\"\r\n\"F:\\d.wav\"  ";
+        let gaps = path_gaps(q);
+        assert_eq!(gaps.len(), 2);
+        for g in &gaps {
+            assert_eq!(q.as_bytes()[g - 1], b'"', "right after a closing quote");
+            assert!(q.as_bytes()[*g].is_ascii_whitespace());
+        }
+        assert!(gaps[0] < gaps[1]);
+        for q in [r#""F:\a.wav""#, r#""F:\a.wav" kick"#, "kick snare", "", r#""F:\a.wav" "#] {
+            assert!(path_gaps(q).is_empty(), "{q}");
+        }
+    }
+
+    #[test]
+    fn several_quoted_paths_parse() {
+        let two = Some(vec![r"F:\a b\x.wav".to_string(), r"\\nas\y !z.wav".to_string()]);
+        assert_eq!(quoted_paths(r#""F:\a b\x.wav" "\\nas\y !z.wav""#), two);
+        assert_eq!(quoted_paths("  \"F:\\a b\\x.wav\"\r\n\"\\\\nas\\y !z.wav\" "), two, "one a line, as Explorer copies them");
+        for q in [
+            "",
+            r#""F:\a b\x.wav""#,             // one path: `pasted_path`
+            r#""F:\sfx\" door"#,            // a bookmark and a word
+            r#""F:\sfx\" "door slam""#,     // a bookmark and a phrase
+            r#""F:\sfx\" "F:\b.wav" x"#,
+            r#""F:\sfx\" !"F:\b.wav""#,
+            r#""F:\a" | "F:\b""#,
+            r#""F:\a""F:\b""#,
+            r#""F:\a" "F:\b"#,             // still typing
+            r"F:\a F:\b",
+            r#""door" "slam""#,
+        ] {
+            assert_eq!(quoted_paths(q), None, "{q}");
+        }
+    }
+
+    /// Ctrl+C several rows, paste into search: exactly those files.
+    #[cfg(windows)]
+    #[test]
+    fn pasting_several_copied_paths_finds_the_files() {
+        let e = |dir, name: &str| RawEntry { dir, name: name.into(), size: 1, mtime: 0 };
+        let ix = Index::build(
+            vec![r"F:\a b".into(), r"F:\a b\sub".into(), r"F:\a bc".into(), r"F:\".into()],
+            vec![e(0, "x.wav"), e(0, "x.wav.wav"), e(0, "!!y (1).wav"), e(1, "x.wav"), e(1, "z.wav"), e(2, "x.wav"), e(3, "root.wav")],
+        );
+        let hits = |q: &str, o: Options| {
+            let q = Query::parse(q, &o).unwrap();
+            search(&ix, &q, SortKey::Name, true).iter().map(|&i| ix.full_path(i as usize).display().to_string()).collect::<Vec<_>>()
+        };
+        let o = Options::default();
+        let copied = crate::selection::clipboard_text([r"F:\a b\!!y (1).wav", r"F:\a b\x.wav"].map(Into::into).into_iter());
+        let both = [r"F:\a b\!!y (1).wav", r"F:\a b\x.wav"];
+        assert_eq!(hits(&copied, o), both);
+        assert_eq!(hits(&copied, Options { regex: true, ..o }), both);
+        assert_eq!(hits(&copied.to_uppercase(), o), both);
+        assert!(hits(&copied.to_uppercase(), Options { match_case: true, ..o }).is_empty());
+        assert_eq!(hits(&copied, Options { match_case: true, ..o }), both);
+        // A file that's gone finds nothing; named twice, it shows once.
+        assert_eq!(hits(r#""F:\gone.wav" "F:\root.wav" "F:\root.wav""#, o), [r"F:\root.wav"]);
+        // Folders list what's in them, like a single pasted folder.
+        assert_eq!(hits(r#""F:\a b\sub" "F:\root.wav""#, o), [r"F:\root.wav", r"F:\a b\sub\x.wav", r"F:\a b\sub\z.wav"]);
+        assert_eq!(hits(r#""F:\a b\" "F:\gone.wav""#, o).len(), 5, "not the folder called 'a bc'");
+        assert_eq!(hits(r#""F:\" "F:\gone.wav""#, o).len(), 7);
+        // Unchanged: a folder in front of words filters by both.
+        assert_eq!(hits(r#""F:\a b\" z"#, o), [r"F:\a b\sub\z.wav"]);
+        assert_eq!(hits(r#""F:\a b\" "x.wav.wav""#, o), [r"F:\a b\x.wav.wav"]);
     }
 
     #[test]
@@ -1088,6 +1288,73 @@ mod tests {
         let long_path = format!(r"C:\{}\x.wav", "d".repeat(20_000));
         assert!(Query::parse(&long_path, &Options::default()).is_ok(), "pasted paths are exempt");
     }
+
+    /// Text too long to search gets no dividers: working them out for
+    /// 100,000 pasted paths took 36 ms, every frame.
+    #[test]
+    fn too_long_a_paste_has_no_gaps() {
+        let paths = |n: usize| (0..n).map(|i| format!("\"F:\\sfx\\file {i:05}.wav\" ")).collect::<String>();
+        assert_eq!(path_gaps(&paths(3)).len(), 2);
+        assert!(paths(400).len() > MAX_QUERY);
+        assert!(path_gaps(&paths(400)).is_empty());
+    }
+
+    /// A wildcard term is looked for by its longest literal first: the
+    /// results are those of matching every name.
+    #[test]
+    fn wildcards_through_the_prefilter_find_the_same() {
+        let names: Vec<String> = (0..3000)
+            .map(|i| format!("{}_{}é_{:04}.{}", ["door", "DOOR", "café", "wind"][i % 4], ["a", "bb", "", "ΟΔΟΣ"][i / 4 % 4], i, ["wav", "flac"][i % 2]))
+            .collect();
+        let entries = names.iter().enumerate().map(|(i, n)| RawEntry { dir: (i % 3) as u32, name: n.clone(), size: i as u64, mtime: 0 }).collect();
+        let ix = Index::build(vec![r"C:\a".into(), r"C:\b_0012".into(), r"C:\c".into()], entries);
+        let o = Options::default();
+        for q in [
+            "*_0012.wav", "door*12?.wav", "?oor_*", "caf?_*é_*7.flac", "*é*", "d*r_bb*_00??.wav", "*_00?2.* !door", "wind* *.flac",
+            "*οδος*", "*.w?v", "???", "*zzz*", "do*|wi*", "<*_0012.wav|*_0013.flac>", "path:*b_0012*door*", "case:DOOR*_00*",
+        ] {
+            let query = Query::parse(q, &o).unwrap();
+            let root = query.root.as_ref().unwrap();
+            let mut b = Bufs::new();
+            let brute: Vec<u32> = (0..ix.len()).filter(|&i| eval(root, &ix, i, &mut b, &[])).map(|i| i as u32).collect();
+            assert_eq!(search(&ix, &query, SortKey::Name, true), brute, "{q}");
+        }
+        let lit = |q: &str| match Query::parse(q, &o).unwrap().root {
+            Some(Node::Term(Term::Glob { lit, .. })) => lit.map(|f| String::from_utf8_lossy(f.needle()).into_owned()),
+            _ => None,
+        };
+        assert_eq!(lit("Door*_0012?.WAV").as_deref(), Some("_0012"));
+        assert_eq!(lit("???*"), None);
+        assert_eq!(lit("case:Door*"), None, "the packed names are lower-case");
+        assert!(prefilter(Query::parse("a *_0012.wav", &o).unwrap().root.as_ref().unwrap()).is_some_and(|f| f.needle() == b"_0012.wav"));
+    }
+
+    /// Every file in another order comes from the rank table, not a sort:
+    /// the same list either way.
+    #[test]
+    fn every_file_in_rank_order_matches_a_sort() {
+        let mut ix = ix();
+        let n = ix.len() as u32;
+        let o = Options::default();
+        for outside in [false, true] {
+            if outside {
+                ix.outside = (0..ix.dirs.len()).map(|d| d == 0).collect();
+            }
+            for (sort, rank) in [(SortKey::Path, &ix.rank_path), (SortKey::Size, &ix.rank_size), (SortKey::Modified, &ix.rank_mtime), (SortKey::Name, &(0..n).collect())] {
+                for asc in [true, false] {
+                    let mut want: Vec<u32> = (0..n).filter(|&i| !ix.is_outside(i as usize)).collect();
+                    want.sort_by_key(|&i| rank[i as usize]);
+                    if !asc {
+                        want.reverse();
+                    }
+                    // No query, and queries every file matches.
+                    for q in ["", "*", "size:>=0", "!zzzz"] {
+                        assert_eq!(search(&ix, &Query::parse(q, &o).unwrap(), sort, asc), want, "{q:?} {sort:?} asc={asc} outside={outside}");
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1116,15 +1383,15 @@ mod bench {
         println!("build 1M: {:?}", t.elapsed());
         let cp = std::env::temp_dir().join("totems-bench-ix.bin");
         let t = std::time::Instant::now();
-        ix.save(&cp, &[]).unwrap();
+        ix.save(&cp, &[], &[]).unwrap();
         println!("cache save: {:?} ({} MB)", t.elapsed(), std::fs::metadata(&cp).unwrap().len() >> 20);
         let t = std::time::Instant::now();
-        let back = Index::load(&cp, &[]).unwrap();
+        let back = Index::load(&cp, &[], &[]).unwrap();
         println!("cache load: {:?}", t.elapsed());
         assert_eq!(back.len(), ix.len());
         let _ = std::fs::remove_file(cp);
         for (q, sort) in [
-            ("", SortKey::Name), ("", SortKey::Size), ("door", SortKey::Name), ("door slam", SortKey::Name),
+            ("", SortKey::Name), ("", SortKey::Size), ("", SortKey::Path), ("door", SortKey::Name), ("door slam", SortKey::Name),
             ("whoosh !metal ext:wav", SortKey::Modified), ("imp|swi", SortKey::Name), ("*_123.wav", SortKey::Name),
             ("vendor7\\ rain", SortKey::Path), ("size:>40mb", SortKey::Size), ("zzzz", SortKey::Name),
             ("regex:^door_s.*7\\.flac$", SortKey::Name),
@@ -1137,6 +1404,19 @@ mod bench {
             for _ in 0..reps { cnt = search(&ix, &qq, sort, true).len(); }
             println!("{:<28} {:>8} hits  {:>8.2?}", format!("{q:?} {sort:?}"), cnt, t.elapsed() / reps);
         }
+        // Several quoted paths (Ctrl+C on several rows), and with a folder.
+        let quoted: String = (0..80).map(|k| format!("\"F:{}\" ", ix.full_path(k * 9973 % n).display())).collect();
+        let ix_f = Index::build(ix.dirs.iter().map(|d| format!("F:{d}")).collect(), (0..n).map(|i| RawEntry {
+            dir: ix.dir[i], name: ix.name(i).into(), size: ix.size[i], mtime: ix.mtime[i],
+        }).collect());
+        for (what, q) in [("80 paths", &quoted), ("80 paths + a folder", &format!(r#"{quoted} "F:\Libraries\Vendor7""#))] {
+            let qq = Query::parse(q, &Options::default()).unwrap();
+            search(&ix_f, &qq, SortKey::Name, true);
+            let t = std::time::Instant::now();
+            let cnt = search(&ix_f, &qq, SortKey::Name, true).len();
+            println!("{what:<28} {cnt:>8} hits  {:>8.2?} ({} bytes)", t.elapsed(), q.len());
+        }
+        drop(ix_f);
         // Playlists: 10k files picked across the index, 100 of them missing.
         let mut paths: Vec<std::path::PathBuf> = (0..10_000).map(|k| ix.full_path(k * 97 % n)).collect();
         paths.extend((0..100).map(|k| std::path::PathBuf::from(format!("/gone/{k}.wav"))));
@@ -1164,4 +1444,74 @@ mod bench {
         }
     }
 
+    /// Searches of a 2.3M-file index while real folders are being scanned
+    /// (the start-up rescan): the walk has its own thread pool, so a search
+    /// must not wait for it. Roots separated by `;`:
+    /// `TOTEMS_SCAN='C:\;F:\' cargo test --release bench_search_during_scan -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_search_during_scan() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use std::time::{Duration, Instant};
+        let roots: Vec<std::path::PathBuf> =
+            std::env::var("TOTEMS_SCAN").expect("set TOTEMS_SCAN to the folders to scan").split(';').map(Into::into).collect();
+        let words = ["door", "slam", "whoosh", "impact", "metal", "wood", "rain", "wind", "forest", "city"];
+        let dirs: Vec<String> = (0..20000).map(|i| format!("F:\\Libraries\\Vendor{}\\{}\\{}", i % 50, words[i % 10], i)).collect();
+        let entries = (0..2_300_000usize)
+            .map(|i| RawEntry {
+                dir: (i * 7919 % 20000) as u32,
+                name: format!("{}_{}_{i:07}.wav", words[i % 10], words[i / 10 % 10]),
+                size: (i * 7919 % 50_000_000) as u64,
+                mtime: i as i64,
+            })
+            .collect();
+        let ix = Index::build(dirs, entries);
+        let quoted = format!("\"{}\" \"{}\"", ix.full_path(5).display(), ix.full_path(900_000).display());
+        let queries = [("door slam", SortKey::Name), ("door", SortKey::Size), ("*_0000123.wav", SortKey::Name), ("", SortKey::Size), (&*quoted, SortKey::Name)];
+        let run = |q: &str, sort| {
+            let q = Query::parse(q, &Options::default()).unwrap();
+            let t = Instant::now();
+            let n = search(&ix, &q, sort, true).len();
+            (t.elapsed(), n)
+        };
+        for (q, s) in queries {
+            run(q, s);
+            let (t, n) = run(q, s);
+            println!("idle        {:<14.14} {s:<5?} {n:>8} hits {t:>9.2?}", q);
+        }
+        let scan = || {
+            let t = Instant::now();
+            let mut sink = crate::index::ScanSink::default();
+            for r in &roots {
+                sink.scan(r, &mut |_| true);
+            }
+            (t.elapsed(), sink.entries.len())
+        };
+        println!("scan alone: {:?}", scan());
+        for (q, s) in queries {
+            let done = AtomicBool::new(false);
+            std::thread::scope(|sc| {
+                let h = sc.spawn(|| {
+                    let r = scan();
+                    done.store(true, SeqCst);
+                    r
+                });
+                std::thread::sleep(Duration::from_millis(100));
+                let mut l = Vec::new();
+                while !done.load(SeqCst) {
+                    l.push(run(q, s).0);
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                l.sort();
+                println!(
+                    "during scan {:<14.14} {s:<5?} median {:>9.2?} worst {:>9.2?} of {} (scan {:?})",
+                    q,
+                    l[l.len() / 2],
+                    l[l.len() - 1],
+                    l.len(),
+                    h.join().unwrap()
+                );
+            });
+        }
+    }
 }

@@ -44,7 +44,7 @@ fn exercise(ix: &Index) {
 }
 
 fn try_load(roots: &[PathBuf], bytes: &[u8]) -> Result<bool, String> {
-    catch_unwind(AssertUnwindSafe(|| match Index::parse(bytes, bytes.len() as u64, roots) {
+    catch_unwind(AssertUnwindSafe(|| match Index::parse(bytes, bytes.len() as u64, roots, &[]) {
         Some(ix) => {
             exercise(&ix);
             true
@@ -62,7 +62,7 @@ fn corrupt_caches_are_rejected_never_panic() {
     let d = tmp("cache");
     let p = d.join("ix.bin");
     let roots = vec![PathBuf::from("/a")];
-    sample().save(&p, &roots).unwrap();
+    sample().save(&p, &roots, &[]).unwrap();
     let good = std::fs::read(&p).unwrap();
     let mut fails = Vec::new();
     let mut accepted = 0usize;

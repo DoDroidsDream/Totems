@@ -7,6 +7,7 @@ use crate::indexer::Indexer;
 use crate::player::{MAX_DB, MIN_DB, Player, State};
 use crate::playlist::{Playlist, Playlists};
 use crate::query::{Options, Query, SortKey, mentions_playlist, search_in};
+use crate::selection::{MAX_COPY, Multi, clipboard_text};
 use crate::workers::{InfoCache, Waves};
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Event, FontFamily, FontId, Key, Layout, Modifiers, RichText, Sense,
@@ -27,6 +28,10 @@ const SUB_FONT: f32 = 12.0;
 #[serde(default)]
 pub struct Config {
     pub roots: Vec<PathBuf>,
+    /// Folders of `roots` switched off in File › Folders: kept in the list,
+    /// not indexed, so not searched. One inside a folder that's on is left
+    /// out of it.
+    pub roots_off: Vec<PathBuf>,
     pub opts: Options,
     pub sort: SortKey,
     pub ascending: bool,
@@ -60,9 +65,15 @@ pub struct Bookmark {
 }
 
 impl Config {
+    /// The folders to index: the list without the ones switched off.
+    pub fn active_roots(&self) -> Vec<PathBuf> {
+        self.roots.iter().filter(|r| !self.roots_off.contains(r)).cloned().collect()
+    }
+
     fn without_roots() -> Self {
         Self {
             roots: Vec::new(),
+            roots_off: Vec::new(),
             opts: Options::default(),
             sort: SortKey::Name,
             ascending: true,
@@ -94,6 +105,7 @@ fn load_config(text: &str) -> Config {
         let base = Config::without_roots();
         Config {
             roots: field(&fields, "roots").unwrap_or_else(default_roots),
+            roots_off: field(&fields, "roots_off").unwrap_or_default(),
             opts: field(&fields, "opts").unwrap_or(base.opts),
             sort: field(&fields, "sort").unwrap_or(base.sort),
             ascending: field(&fields, "ascending").unwrap_or(base.ascending),
@@ -116,12 +128,15 @@ fn load_config(text: &str) -> Config {
 }
 
 /// Add a folder to the list, cleaned (no trailing separator), unless it's
-/// already there under any spelling. Returns whether it was added.
-fn add_root(roots: &mut Vec<PathBuf>, dir: &std::path::Path) -> bool {
+/// already there under any spelling: then, if it's switched off (in `off`),
+/// adding it again switches it on. Returns whether anything changed.
+fn add_root(roots: &mut Vec<PathBuf>, off: &mut Vec<PathBuf>, dir: &std::path::Path) -> bool {
     let dir = crate::indexer::clean_root(dir);
     let key = |p: &std::path::Path| p.to_str().map(crate::index::norm_lower).unwrap_or_default();
-    if roots.iter().any(|r| key(&crate::indexer::clean_root(r)) == key(&dir)) {
-        return false;
+    if let Some(listed) = roots.iter().find(|r| key(&crate::indexer::clean_root(r)) == key(&dir)) {
+        let n = off.len();
+        off.retain(|o| o != listed);
+        return off.len() != n;
     }
     roots.push(dir);
     true
@@ -181,6 +196,37 @@ fn bookmark_query(dir: &std::path::Path) -> String {
     let d = dir.to_string_lossy();
     let sep = if d.ends_with(['\\', '/']) { "" } else { std::path::MAIN_SEPARATOR_STR };
     format!("\"{d}{sep}\" ")
+}
+
+/// Extra width of the gap between two pasted paths in the search box, for
+/// the divider bar.
+const PATH_GAP: f32 = 8.0;
+
+/// The search box's text laid out: as egui would, except that each pasted
+/// path after the first (`query::path_gaps`) starts `PATH_GAP` further
+/// right. egui puts a character's extra spacing in front of it, so the
+/// room goes on the opening quote: the caret still sits tight against
+/// either quote. Returns the job and each gap as (end of one path, start
+/// of the next), in characters, as egui's cursors count.
+fn search_job(text: &str, font: FontId) -> (egui::text::LayoutJob, Vec<(usize, usize)>) {
+    let fmt = egui::TextFormat { font_id: font, color: Color32::PLACEHOLDER, ..Default::default() };
+    let wide = egui::TextFormat { extra_letter_spacing: PATH_GAP, ..fmt.clone() };
+    let mut job = egui::text::LayoutJob { break_on_newline: false, ..Default::default() };
+    job.wrap.max_width = f32::INFINITY;
+    let (mut at, mut chars, mut idx) = (0, 0, Vec::new());
+    for g in crate::query::path_gaps(text) {
+        // The white space, then the next path's opening quote.
+        let quote = g + text[g..].find('"').unwrap_or(0);
+        let from = chars + text[at..g].chars().count();
+        chars = from + text[g..quote].chars().count();
+        idx.push((from, chars));
+        chars += 1;
+        job.append(&text[at..quote], 0.0, fmt.clone());
+        job.append(&text[quote..quote + 1], 0.0, wide.clone());
+        at = quote + 1;
+    }
+    job.append(&text[at..], 0.0, fmt);
+    (job, idx)
 }
 
 /// Put the search box's caret at the end of `text`, with focus.
@@ -685,6 +731,8 @@ pub struct App {
     /// Selected entry: its row, and its path (stable across index rebuilds).
     sel_row: Option<usize>,
     sel_path: Option<PathBuf>,
+    /// Several rows selected; empty while the one above is all there is.
+    multi: Multi,
     scroll_to: Option<usize>,
     list_focus: bool,
     page_rows: usize,
@@ -791,7 +839,7 @@ impl App {
         let has_bold = crate::fonts::install(&cc.egui_ctx);
         // Clear selection exports left by the last run (or a crash).
         std::thread::spawn(|| crate::region::cleanup(crate::region::GRACE));
-        let indexer = Indexer::start(cfg.roots.clone(), repaint.clone());
+        let indexer = Indexer::start(cfg.active_roots(), cfg.roots_off.clone(), repaint.clone());
         let (search_tx, search_rx) = spawn_searcher(repaint.clone());
         let player = Player::new(repaint.clone(), cfg.output_device.as_ref().map(|d| d.id.clone()));
         player.set_volume_db(cfg.volume_db);
@@ -817,6 +865,7 @@ impl App {
             highlights: Vec::new(),
             sel_row: None,
             sel_path: None,
+            multi: Multi::default(),
             scroll_to: None,
             list_focus: false,
             page_rows: 20,
@@ -925,6 +974,11 @@ impl App {
             && r.generation > self.got_gen
         {
             self.got_gen = r.generation;
+            if !self.multi.is_empty()
+                && let Some(old) = &self.res_index
+            {
+                self.multi = self.multi.remap(old, &self.results, &r.index, &r.ids);
+            }
             self.results = r.ids;
             // Freeing a replaced index (100+ MB of columns) took ~8 ms; if
             // this was its last holder, let another thread do it.
@@ -944,10 +998,23 @@ impl App {
 
     /// Keep the selected file selected across new results, scrolling to it
     /// only when `scroll` (the user changed the query, options or sort).
+    /// `multi` has been remapped to these results.
     fn reselect(&mut self, scroll: bool) {
         let old = self.sel_row.take();
         let (Some(path), Some(ix)) = (&self.sel_path, &self.res_index) else { return };
-        match reselect_row(ix, &self.results, path, old) {
+        let found = reselect_row(ix, &self.results, path, old);
+        // Of several selected files the current one is hidden or gone: the
+        // nearest that's still here takes over, so it's always a row you
+        // can see selected. What plays doesn't change.
+        if !matches!(found, Reselect::Same(Some(_)))
+            && let Some(row) = self.multi.nearest(old.unwrap_or(0))
+        {
+            self.set_current(row, scroll, false);
+            self.multi.normalize();
+            return;
+        }
+        self.multi.normalize();
+        match found {
             Reselect::Same(row) => {
                 self.sel_row = row;
                 if scroll {
@@ -972,9 +1039,47 @@ impl App {
         Some(ix.full_path(id))
     }
 
-    /// Select `row`. With `play` (and Autoplay on), play it if it isn't
-    /// already the current sound. Returns whether playback started.
+    /// Select `row` alone. With `play` (and Autoplay on), play it if it
+    /// isn't already the current sound. Returns whether playback started.
     fn select(&mut self, row: usize, scroll: bool, play: bool) -> bool {
+        self.multi.clear();
+        self.set_current(row, scroll, play)
+    }
+
+    /// Ctrl+click: `row` in or out of the selection.
+    fn toggle_row(&mut self, row: usize) -> bool {
+        let (cur, added) = self.multi.toggle(self.sel_row, row);
+        (added || self.sel_row != Some(cur)) && self.set_current(cur, false, added)
+    }
+
+    /// Shift+click, Shift+↑ ↓: select from the anchor to `row`.
+    fn extend_to(&mut self, row: usize, scroll: bool) -> bool {
+        self.multi.extend(self.sel_row, row);
+        self.set_current(row, scroll, true)
+    }
+
+    /// Copy the selected files' paths (Ctrl+C, right-click on a name).
+    fn copy_selection(&mut self, ctx: &egui::Context) {
+        let n = self.multi.len();
+        if n > MAX_COPY {
+            self.notice = Some(Notice::error(format!("Too many files to copy (most is {})", fmt_int(MAX_COPY as u64))));
+        } else if n > 1 {
+            let paths: Vec<PathBuf> = self.multi.rows().filter_map(|r| self.entry_path(r)).collect();
+            ctx.copy_text(clipboard_text(paths.into_iter()));
+            self.notice = Some(Notice::info(&format!("{} paths copied", fmt_int(n as u64))));
+        } else if let Some(p) = self.sel_path.clone() {
+            self.copy_path(ctx, p);
+        }
+    }
+
+    fn copy_path(&mut self, ctx: &egui::Context, path: PathBuf) {
+        ctx.copy_text(clipboard_text([path].into_iter()));
+        self.notice = Some(Notice::info("Path copied"));
+    }
+
+    /// Make `row` the current one (it plays, the waveform shows it) and
+    /// leave the rest of the selection alone; see `select`.
+    fn set_current(&mut self, row: usize, scroll: bool, play: bool) -> bool {
         if self.results.is_empty() {
             return false;
         }
@@ -1032,7 +1137,8 @@ impl App {
         // Each ending is seen once, setting on or off: switching it on
         // later doesn't jump on from a file that ended long ago.
         self.advanced_gen = cur.load_gen;
-        if !self.cfg.autoplay_next || self.cfg.looping {
+        // Moving on would drop a selection of several rows.
+        if !self.cfg.autoplay_next || self.cfg.looping || !self.multi.is_empty() {
             return;
         }
         self.next_fails = if self.player.error().is_some() { self.next_fails + 1 } else { 0 };
@@ -1092,7 +1198,8 @@ impl App {
         r
     }
 
-    /// Ctrl+P: add the selected file (or, `all`, every result) to `name`.
+    /// Ctrl+P: add the selected files, in list order (or, `all`, every
+    /// result) to `name`.
     fn add_to_playlist(&mut self, name: &str, all: bool) {
         let paths: Vec<PathBuf> = if all {
             if self.results.len() > MAX_PLAYLIST_ADD {
@@ -1100,6 +1207,13 @@ impl App {
                 return;
             }
             (0..self.results.len()).filter_map(|r| self.entry_path(r)).collect()
+        } else if self.multi.len() > MAX_PLAYLIST_ADD {
+            self.notice = Some(Notice::error(format!("Too many files to add (most is {})", fmt_int(MAX_PLAYLIST_ADD as u64))));
+            return;
+        } else if self.multi.len() > 1 {
+            // [Liam] Several rows selected: all of them, not only the
+            // current one.
+            self.multi.rows().filter_map(|r| self.entry_path(r)).collect()
         } else {
             self.sel_path.iter().cloned().collect()
         };
@@ -1141,6 +1255,7 @@ impl App {
             self.pl_undo.remove(0);
         }
         // Its neighbour takes the selection, as it moves into its row.
+        self.multi.clear();
         let next = if row + 1 < self.results.len() { Some(row + 1) } else { row.checked_sub(1) };
         self.sel_path = next.and_then(|r| self.entry_path(r));
         self.sel_row = self.sel_path.as_ref().map(|_| row.min(self.results.len().saturating_sub(2)));
@@ -1158,6 +1273,7 @@ impl App {
                 }
             });
         }
+        self.multi.clear();
         self.sel_path = path;
         self.notice = Some(Notice::info("Put back"));
     }
@@ -1186,6 +1302,7 @@ impl App {
                         l.paths.swap(i, j);
                     }
                 });
+                self.multi.clear();
                 self.sel_row = Some(other);
                 self.scroll_to = Some(other);
             }
@@ -1403,6 +1520,26 @@ impl App {
                     _ => 0,
                 });
             }
+            // Shift+↑ ↓ extends the selection. First: egui's plain-key match
+            // also accepts Shift held down.
+            let extend = if consume_m(Modifiers::SHIFT, Key::ArrowDown) {
+                Some(cur.map_or(0, |r| (r + 1).min(n - 1)))
+            } else if consume_m(Modifiers::SHIFT, Key::ArrowUp) {
+                Some(cur.map_or(0, |r| r.saturating_sub(1)))
+            } else {
+                None
+            };
+            if let Some(r) = extend {
+                self.list_focus = true;
+                self.extend_to(r, true);
+            }
+            // Ctrl+A: every result; in the search box it selects the text.
+            if list_focus && consume_m(Modifiers::COMMAND, Key::A) {
+                if self.sel_row.is_none() {
+                    self.select(0, false, false);
+                }
+                self.multi.all(n);
+            }
             if consume(Key::ArrowDown) {
                 nav = Some(cur.map_or(0, |r| (r + 1).min(n - 1)));
             }
@@ -1473,15 +1610,14 @@ impl App {
                     self.play_selected(d.max(0.0));
                 }
             }
-            // Ctrl+C copies the selected file's full path.
+            // Ctrl+C copies the selected files' full paths.
             let copy = ctx.input_mut(|i| {
                 let had = i.events.iter().any(|e| matches!(e, Event::Copy));
                 i.events.retain(|e| !matches!(e, Event::Copy));
                 had
             });
-            if copy && let Some(p) = &self.sel_path {
-                ctx.copy_text(p.to_string_lossy().into_owned());
-                self.notice = Some(Notice::info("Path copied"));
+            if copy {
+                self.copy_selection(ctx);
             }
             // Typing goes back to the search box.
             let typing = ctx.input(|i| {
@@ -1604,7 +1740,8 @@ impl App {
                 }
                 if ui.button("Reset Folders to Defaults").clicked() {
                     self.cfg.roots = default_roots();
-                    self.indexer.set_roots(self.cfg.roots.clone());
+                    self.cfg.roots_off.clear();
+                    self.indexer.set_roots(self.cfg.active_roots(), self.cfg.roots_off.clone());
                     ui.close();
                 }
             });
@@ -1758,7 +1895,8 @@ impl App {
         let mut dragged: Option<usize> = None;
         let mut reveal: Option<PathBuf> = None;
         let mut copy_dir: Option<String> = None;
-        let ctrl = ui.input(|i| i.modifiers.command);
+        let mut copy_row: Option<usize> = None;
+        let (ctrl, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
         // Whole-row scrolling: the top row is always a full row lined up
         // under the headings. Wheel, keyboard and our own scroll bar move by
         // rows; anything else (resizing the window) is floored to a row next
@@ -1834,6 +1972,8 @@ impl App {
             tb = tb.vertical_scroll_offset(top as f32 * ROW_H);
         }
         let sel_row = self.sel_row;
+        // Out of `self` while the rows are drawn (the headings borrow it).
+        let multi = std::mem::take(&mut self.multi);
         let sel_fill = if self.list_focus { p.sel } else { p.sel_inactive };
         let playing_path = self
             .player
@@ -1859,16 +1999,18 @@ impl App {
                     return; // the blank spacer row
                 }
                 let id = results[r] as usize;
-                let selected = sel_row == Some(r);
+                let selected = sel_row == Some(r) || multi.contains(r);
                 row.set_selected(selected);
                 let name = ix.name(id);
                 let path = ix.full_path(id);
                 let is_playing = playing_path.as_ref() == Some(&path);
                 let color = p.text;
                 let job = self.name_job(name, color, &font);
-                row.col(|ui| {
+                let (_, name_cell) = row.col(|ui| {
                     if selected {
                         ui.painter().rect_filled(ui.max_rect().expand2(Vec2::new(4.0, 0.0)), 0.0, sel_fill);
+                    }
+                    if sel_row == Some(r) {
                         sel_rect = Some(ui.max_rect());
                     }
                     // The ▶ marker is painted into the left padding, so it
@@ -1919,21 +2061,30 @@ impl App {
                 });
                 let resp = row.response();
                 // Ctrl+click on the Path cell opens the folder; anywhere
-                // else in the row it's an ordinary click.
+                // else in the row it adds the row to the selection or takes
+                // it out.
                 let on_path = |pos: Option<egui::Pos2>| ctrl && pos.is_some_and(|p| path_cell.contains(p));
                 if on_path(resp.hover_pos()) {
                     resp.ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
-                // Right-click on the Path cell copies the folder path shown.
-                if resp.secondary_clicked() && resp.interact_pointer_pos().is_some_and(|p| path_cell.contains(p)) {
-                    copy_dir = Some(ix.dir_str(id).to_string());
+                // Right-click on the Path cell copies the folder path shown,
+                // on the Name cell the file's path.
+                if resp.secondary_clicked()
+                    && let Some(pos) = resp.interact_pointer_pos()
+                {
+                    if path_cell.contains(pos) {
+                        copy_dir = Some(ix.dir_str(id).to_string());
+                    } else if name_cell.rect.contains(pos) {
+                        copy_row = Some(r);
+                    }
                 }
                 if resp.clicked() && on_path(resp.interact_pointer_pos()) {
                     reveal = Some(path.clone());
                 } else if resp.clicked() {
                     clicked = Some((r, false));
                 }
-                if resp.double_clicked() {
+                // With Ctrl or Shift held each click counts by itself.
+                if resp.double_clicked() && (!(ctrl || shift) || on_path(resp.interact_pointer_pos())) {
                     clicked = Some((r, true));
                 }
                 if resp.drag_started() {
@@ -1941,6 +2092,7 @@ impl App {
                 }
             });
         });
+        self.multi = multi;
         self.list_offset = out.state.clamped_offset().y;
         self.list_rect = Some(out.inner_rect);
         self.sel_rect = sel_rect;
@@ -2019,6 +2171,13 @@ impl App {
             ui.ctx().copy_text(dir);
             self.notice = Some(Notice::info("Folder path copied"));
         }
+        if let Some(r) = copy_row {
+            if self.multi.contains(r) {
+                self.copy_selection(ui.ctx());
+            } else if let Some(path) = self.entry_path(r) {
+                self.copy_path(ui.ctx(), path);
+            }
+        }
         if let Some(path) = reveal
             && let Err(e) = reveal_in_explorer(&path)
         {
@@ -2033,7 +2192,13 @@ impl App {
                     self.play_selected_or_range();
                 }
             } else {
-                let started = self.select(r, false, true);
+                let started = if shift {
+                    self.extend_to(r, false)
+                } else if ctrl {
+                    self.toggle_row(r)
+                } else {
+                    self.select(r, false, true)
+                };
                 self.click_play.single(r, started);
             }
         }
@@ -2069,6 +2234,12 @@ impl App {
         // As tall as the (resizable) panel; the top border is drawn by the
         // caller, over the panel's resize handle.
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        // [Liam] A press on the waveform takes the keyboard from the search
+        // box, like a click on a row: Space then plays and pauses instead of
+        // typing a space.
+        if resp.is_pointer_button_down_on() {
+            self.list_focus = true;
+        }
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, p.bg);
         // The wave is inset by the same pad on both sides, framed by black
@@ -2569,28 +2740,62 @@ impl App {
             .show(ctx, |ui| {
                 ui.label(RichText::new("Indexed").font(small.clone()).color(p.dim));
                 ui.add_space(4.0);
-                let mut remove = None;
+                let (mut remove, mut toggle) = (None, None);
+                // The ticks stand in one column: past the longest folder,
+                // and no further left than the + square of the last row
+                // (its width as laid out last frame).
+                let entry_w_id = ui.scope_id().with("entry-row-w");
+                let entry_w: f32 = ui.data(|d| d.get_temp(entry_w_id)).unwrap_or(0.0);
+                let gap = ui.spacing().item_spacing.x;
+                let names: Vec<(Arc<egui::Galley>, bool)> = self
+                    .cfg
+                    .roots
+                    .iter()
+                    .map(|r| {
+                        let on = !self.cfg.roots_off.contains(r);
+                        let color = if on { p.text } else { p.dim };
+                        (ui.painter().layout_no_wrap(r.to_string_lossy().into_owned(), small.clone(), color), on)
+                    })
+                    .collect();
+                let name_w = names.iter().map(|(g, _)| g.size().x).fold(entry_w - 2.0 * (13.0 + gap), f32::max);
                 egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
-                    for (i, r) in self.cfg.roots.iter().enumerate() {
+                    for (i, (name, on)) in names.into_iter().enumerate() {
                         ui.horizontal(|ui| {
                             if icon_square(ui, p, false).on_hover_text("Remove").clicked() {
                                 remove = Some(i);
                             }
-                            ui.label(RichText::new(r.to_string_lossy()).font(small.clone()));
+                            let pad = name_w - name.size().x;
+                            ui.label(name);
+                            ui.add_space(pad.max(0.0));
+                            let hint = if on { "On. Click: keep it listed, don't index it" } else { "Off: not indexed, not searched. Click to turn on" };
+                            if tick_square(ui, p, on).on_hover_text(hint).clicked() {
+                                toggle = Some(i);
+                            }
                         });
                     }
                     if self.cfg.roots.is_empty() {
                         ui.label(RichText::new("No folders").font(small.clone()).color(p.dim));
                     }
                 });
+                if let Some(i) = toggle {
+                    let r = self.cfg.roots[i].clone();
+                    match self.cfg.roots_off.iter().position(|o| *o == r) {
+                        Some(at) => drop(self.cfg.roots_off.remove(at)),
+                        None => self.cfg.roots_off.push(r),
+                    }
+                    changed = true;
+                }
                 if let Some(i) = remove {
-                    self.cfg.roots.remove(i);
+                    let r = self.cfg.roots.remove(i);
+                    self.cfg.roots_off.retain(|o| *o != r);
                     changed = true;
                 }
                 ui.add_space(6.0);
-                if let Some(dir) = folder_entry_row(ui, p, &mut self.folder_input, "folder-input")
-                    && add_root(&mut self.cfg.roots, &dir)
+                let row = ui.scope(|ui| folder_entry_row(ui, p, &mut self.folder_input, "folder-input"));
+                ui.data_mut(|d| d.insert_temp(entry_w_id, row.response.rect.width()));
+                if let Some(dir) = row.inner
+                    && add_root(&mut self.cfg.roots, &mut self.cfg.roots_off, &dir)
                 {
                     self.folder_input.clear();
                     changed = true;
@@ -2598,7 +2803,7 @@ impl App {
             });
         self.show_folders = open;
         if changed {
-            self.indexer.set_roots(self.cfg.roots.clone());
+            self.indexer.set_roots(self.cfg.active_roots(), self.cfg.roots_off.clone());
         }
     }
 
@@ -2741,6 +2946,7 @@ impl App {
             ("*.wav  kick_??", "wildcards"),
             (r"foley\door", "match the path"),
             (r"F:\…\x.wav", "a pasted path"),
+            (r#""F:\…" "F:\…""#, "several pasted paths"),
             ("ext:wav;flac", "file types"),
             ("size:>2mb  1mb..5mb", "size"),
             ("size:small", "tiny small large huge"),
@@ -2757,12 +2963,15 @@ impl App {
             ("Ctrl+←", "back to start"),
             ("Esc", "stop, clear selection"),
             ("Tab", "search ↔ list"),
-            ("Ctrl+F  /  Ctrl+C", "search  /  copy path"),
+            ("Ctrl+F  /  Ctrl+C", "search  /  copy paths"),
+            ("Ctrl / Shift+click", "select several"),
+            ("Shift+↑ ↓  /  Ctrl+A", "extend  /  select all"),
             ("Ctrl+1 … 0", "bookmarked folder"),
-            ("Ctrl+P  (Shift)", "add file (all) to playlist"),
+            ("Ctrl+P  (Shift)", "add selected files (all) to playlist"),
             ("Del  /  Ctrl+Z", "out of playlist / undo"),
             ("Alt+↑ / ↓", "move in playlist"),
             ("Ctrl+click path", "open in Explorer"),
+            ("Right-click name", "copy path"),
             ("Right-click path", "copy folder"),
             ("Click ▶ status", "go to playing file"),
             ("Click / drag wave", "seek / select"),
@@ -3020,6 +3229,25 @@ fn key_square(ui: &mut egui::Ui, p: Palette, key: Option<u8>) -> egui::Response 
     resp.on_hover_text(hover).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+/// A 13 px square like the × and + squares, with a tick in it while `on`:
+/// the Folders window's on/off switch for a folder.
+fn tick_square(ui: &mut egui::Ui, p: Palette, on: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::click());
+    let ppp = ui.ctx().pixels_per_point();
+    let snap = |v: f32| ((v * ppp).round() + 0.5) / ppp;
+    let r = egui::Rect::from_min_max(egui::pos2(snap(rect.left()), snap(rect.top())), egui::pos2(snap(rect.right()), snap(rect.bottom())));
+    let hot = resp.hovered();
+    let (fill, edge) = if hot { (p.hover, p.dim) } else { (Color32::TRANSPARENT, p.dim.gamma_multiply(0.6)) };
+    let painter = ui.painter();
+    painter.rect(r, 1.0, fill, Stroke::new(1.0 / ppp, edge), egui::StrokeKind::Middle);
+    if on {
+        let c = r.center();
+        let pts = vec![c + Vec2::new(-3.0, 0.0), c + Vec2::new(-1.0, 2.5), c + Vec2::new(3.0, -2.5)];
+        painter.add(egui::Shape::line(pts, Stroke::new(1.0, p.text)));
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn icon_square(ui: &mut egui::Ui, p: Palette, plus: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(13.0), Sense::click());
     let ppp = ui.ctx().pixels_per_point();
@@ -3139,7 +3367,7 @@ fn complete_playlists(q: &str, pls: &Playlists) -> Option<Result<String, String>
     let fill: Vec<String> = pls.names_starting(&partial).into_iter().filter(|n| !have(n)).map(String::from).collect();
     if fill.is_empty() {
         return Some(Err(if pls.lists.is_empty() {
-            "No playlists yet: Ctrl+P adds the selected file".to_string()
+            "No playlists yet: Ctrl+P adds the selected files".to_string()
         } else if partial.is_empty() {
             "Every playlist is in already".to_string()
         } else {
@@ -3226,6 +3454,9 @@ impl eframe::App for App {
             self.handle_keys(&ctx, search_id);
         }
         self.pump_search();
+        if let Some(e) = self.indexer.take_save_error() {
+            self.notice = Some(Notice::error(format!("Couldn't save the index ({e}). Trying again later.")));
+        }
 
         egui::Panel::top("menu")
             .frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(2, 1)))
@@ -3251,8 +3482,18 @@ impl eframe::App for App {
                 // egui's own fill has fractional edges, which at 100 % left
                 // a dark row above the top line (it read as a smudge).
                 let fill_slot = ui.painter().add(egui::Shape::Noop);
+                // Several pasted paths: a wider gap after each, for the blue
+                // bar painted below. The text itself is untouched, so a copy
+                // from the box never carries a divider.
+                let mut gaps = Vec::new();
+                let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _wrap: f32| {
+                    let (job, at) = search_job(text.as_str(), FontId::proportional(13.5));
+                    gaps = at;
+                    ui.fonts_mut(|f| f.layout_job(job))
+                };
                 let out = egui::TextEdit::singleline(&mut self.query)
                         .id(search_id)
+                        .layouter(&mut layouter)
                         .desired_width(f32::INFINITY)
                         .font(FontId::proportional(13.5))
                         // Padding goes on the frame: with a custom frame egui
@@ -3279,6 +3520,23 @@ impl eframe::App for App {
                     let outline = egui::Rect::from_min_max(egui::pos2(end(r.left()), start(r.top())), egui::pos2(start(r.right()), end(r.bottom())));
                     ui.painter().set(fill_slot, egui::Shape::rect_filled(outline.expand(0.5 / ppp), 0.0, p.search_bg));
                     ui.painter().rect_stroke(outline, 0.0, Stroke::new(1.0 / ppp, border), egui::StrokeKind::Middle);
+                }
+                // [Liam] A blue bar between pasted paths, pencil thin, as tall
+                // as the caret, in the middle of the widened gap.
+                {
+                    let ppp = ui.ctx().pixels_per_point();
+                    let painter = ui.painter().with_clip_rect(out.text_clip_rect);
+                    for &(from, to) in &gaps {
+                        // From the closing quote to the next opening one.
+                        let edge = |n: usize| out.galley.pos_from_cursor(egui::text::CCursor::new(n)).center();
+                        let (a, b) = (edge(from), edge(to));
+                        let x = (((a.x + b.x) * 0.5 + out.galley_pos.x) * ppp).floor() / ppp + 0.5 / ppp;
+                        let y = a.y + out.galley_pos.y;
+                        painter.line_segment(
+                            [egui::pos2(x, y - CARET_H * 0.5), egui::pos2(x, y + CARET_H * 0.5)],
+                            Stroke::new(1.0 / ppp, p.accent),
+                        );
+                    }
                 }
                 self.paint_caret(ui, &out, p.text);
                 // A static blue ">" prompt at the start of the box.
@@ -3884,6 +4142,46 @@ mod tests {
             let got = load(saved.replace("volume_db:-6.0", &format!("volume_db:{v}")));
             assert_eq!(got.volume_db, want, "{v}");
         }
+    }
+
+    #[test]
+    fn path_dividers_are_never_text() {
+        let q = "\"F:\\ä b\\x.wav\" \"F:\\c.wav\"  \"F:\\d.wav\"";
+        let (job, idx) = search_job(q, FontId::proportional(13.5));
+        assert_eq!(job.text, q, "the box holds the query and nothing else");
+        assert_eq!(idx.len(), 2);
+        for (from, to) in idx {
+            assert_eq!(q.chars().nth(from - 1), Some('"'));
+            assert_eq!(q.chars().nth(to), Some('"'));
+            assert!(q.chars().skip(from).take(to - from).all(char::is_whitespace) && to > from);
+        }
+        let (job, idx) = search_job("kick snare", FontId::proportional(13.5));
+        assert_eq!((job.text.as_str(), job.sections.len(), idx.len()), ("kick snare", 1, 0));
+    }
+
+    #[test]
+    fn switched_off_folders_are_kept_but_not_indexed() {
+        let (a, b) = (PathBuf::from("F:/Samples"), PathBuf::from("G:/Foley"));
+        let c = Config { roots: vec![a.clone(), b.clone()], roots_off: vec![b.clone()], ..Config::without_roots() };
+        assert_eq!(c.active_roots(), vec![a.clone()]);
+        let back = load_config(&ron::to_string(&c).unwrap());
+        assert_eq!((back.roots, back.roots_off), (vec![a.clone(), b.clone()], vec![b]));
+        // A config from before the switch: every folder on.
+        let old = load_config("(roots:[\"F:/Samples\"])");
+        assert_eq!(old.active_roots(), vec![a]);
+    }
+
+    /// Adding a folder that's listed but switched off switches it on
+    /// (it used to do nothing, and the box kept the text).
+    #[test]
+    fn adding_a_switched_off_folder_switches_it_on() {
+        let (a, b) = (PathBuf::from("F:/Samples"), PathBuf::from("G:/Foley"));
+        let (mut roots, mut off) = (vec![a.clone(), b.clone()], vec![b.clone()]);
+        assert!(!add_root(&mut roots, &mut off, &a), "listed and on: nothing changes");
+        assert!(add_root(&mut roots, &mut off, std::path::Path::new("g:/foley/")), "any spelling");
+        assert_eq!((roots.len(), off.len()), (2, 0));
+        assert!(add_root(&mut roots, &mut off, std::path::Path::new("H:/New")));
+        assert_eq!(roots.len(), 3);
     }
 
     #[test]
