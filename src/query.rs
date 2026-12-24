@@ -49,7 +49,11 @@ enum Node {
 }
 
 enum Term {
-    Text { finder: Box<memmem::Finder<'static>>, case: bool, path: bool },
+    /// `*`: every file. Folded away while parsing, never evaluated per file
+    /// unless nothing else is left to do.
+    All,
+    /// `dirs`: a path term's slot in `Tables::dirs`, set by `Query::parse`.
+    Text { finder: Box<memmem::Finder<'static>>, case: bool, path: bool, dirs: usize },
     /// `lit`: the pattern's longest run without a wildcard, when matching
     /// lower-cased text. A match has to contain it, so the prefilter can
     /// look for it.
@@ -158,6 +162,17 @@ struct Parser<'a> {
     pls: Vec<Vec<String>>,
 }
 
+/// `items` ANDed. A term every file matches adds nothing.
+fn all_of(mut items: Vec<Node>) -> Option<Node> {
+    let any = !items.is_empty();
+    items.retain(|n| !matches!(n, Node::Term(Term::All)));
+    match items.len() {
+        0 => any.then_some(Node::Term(Term::All)),
+        1 => items.pop(),
+        _ => Some(Node::And(items)),
+    }
+}
+
 impl Parser<'_> {
     fn peek(&self) -> Option<&Tok> {
         self.toks.get(self.pos)
@@ -178,11 +193,7 @@ impl Parser<'_> {
                 }
             }
         }
-        match items.len() {
-            0 => None,
-            1 => items.pop(),
-            _ => Some(Node::And(items)),
-        }
+        all_of(items)
     }
 
     fn or(&mut self) -> Option<Node> {
@@ -196,6 +207,8 @@ impl Parser<'_> {
         match items.len() {
             0 => None,
             1 => items.pop(),
+            // `door|*`: every file (`door|`, still typing, is just `door`).
+            _ if items.iter().any(|n| matches!(n, Node::Term(Term::All))) => Some(Node::Term(Term::All)),
             _ => Some(Node::Or(items)),
         }
     }
@@ -214,9 +227,10 @@ impl Parser<'_> {
                 let n = self.unary();
                 match (neg, n) {
                     (false, n) => n,
+                    // `!*`, `!<*>`: nothing.
+                    (true, Some(Node::Term(Term::All))) => Some(Node::Or(Vec::new())),
                     (true, Some(n)) => Some(Node::Not(Box::new(n))),
-                    // `!*`, `!""`: NOT of a term that matches everything
-                    // matches nothing. A lone `!` (still typing) is ignored.
+                    // `!""` too matches nothing. A lone `!` (still typing) is ignored.
                     (true, None) if word && self.err.is_none() => Some(Node::Or(Vec::new())),
                     (true, None) => None,
                 }
@@ -242,7 +256,10 @@ impl Parser<'_> {
                 match term(&w, self.opts, &mut self.pls) {
                     Ok(t) => t.map(Node::Term),
                     Err(e) => {
+                        // Nothing after it counts: 7 KB of regexes too big
+                        // to compile took 22 s to be refused one by one.
                         self.err.get_or_insert(e);
+                        self.pos = self.toks.len();
                         None
                     }
                 }
@@ -329,14 +346,14 @@ fn text_term(text: &str, case: bool, path: bool, regex: bool) -> Result<Option<T
     }
     if t.contains('*') || t.contains('?') {
         if t.bytes().all(|b| b == b'*') {
-            return Ok(None); // matches everything
+            return Ok(Some(Term::All));
         }
         let lit = t.split(['*', '?']).max_by_key(|l| l.len()).filter(|l| !case && !l.is_empty() && !l.contains('\0'));
         let lit = lit.map(|l| Box::new(memmem::Finder::new(l.as_bytes()).into_owned()));
         return Ok(Some(Term::Glob { pat: t.into_bytes(), lit, case, path }));
     }
     let finder = Box::new(memmem::Finder::new(t.as_bytes()).into_owned());
-    Ok(Some(Term::Text { finder, case, path }))
+    Ok(Some(Term::Text { finder, case, path, dirs: 0 }))
 }
 
 fn term(word: &str, opts: &Options, pls: &mut Vec<Vec<String>>) -> Result<Option<Term>, String> {
@@ -389,12 +406,17 @@ pub fn mentions_playlist(q: &str) -> bool {
         .any(|w| w.get(..3).is_some_and(|h| h.eq_ignore_ascii_case("pl:")))
 }
 
-/// A `pl:` word at the start of the query and the rest after it.
-fn leading_pl(q: &str) -> Option<(&str, &str)> {
+/// A `pl:` word at the start of the query, without its quotes
+/// (`pl:"Ivory Keys"`), and the rest after it.
+fn leading_pl(q: &str) -> Option<(String, &str)> {
     let q = q.trim_start();
-    let end = q.find(char::is_whitespace).unwrap_or(q.len());
-    let w = &q[..end];
-    w.get(..3).is_some_and(|h| h.eq_ignore_ascii_case("pl:")).then(|| (w, q[end..].trim_start()))
+    let mut quoted = false;
+    let end = q.find(|c: char| {
+        quoted ^= c == '"';
+        !quoted && c.is_whitespace()
+    });
+    let (w, rest) = q.split_at(end.unwrap_or(q.len()));
+    w.get(..3).is_some_and(|h| h.eq_ignore_ascii_case("pl:")).then(|| (w.replace('"', ""), rest.trim_start()))
 }
 
 /// The query as one literal Windows path (`F:\x y\z.wav`, `\\server\x`,
@@ -498,6 +520,14 @@ fn find_paths(ix: &Index, paths: &[String], case: bool) -> Vec<u32> {
 
 impl Query {
     pub fn parse(q: &str, opts: &Options) -> Result<Query, String> {
+        let mut q = Self::parse_terms(q, opts)?;
+        if let Some(root) = &mut q.root {
+            number_path_terms(root, &mut 0);
+        }
+        Ok(q)
+    }
+
+    fn parse_terms(q: &str, opts: &Options) -> Result<Query, String> {
         if !opts.regex
             && let Some(p) = pasted_path(q)
         {
@@ -518,7 +548,7 @@ impl Query {
             let mut pls = Vec::new();
             let (folder, rest) = match (leading_path(q), leading_pl(q)) {
                 (Some((p, rest)), _) => (text_term(p, opts.match_case, true, false)?, rest),
-                (None, Some((w, rest))) => (term(w, opts, &mut pls)?, rest),
+                (None, Some((w, rest))) => (term(&w, opts, &mut pls)?, rest),
                 (None, None) => (None, q),
             };
             let re = text_term(rest, opts.match_case, opts.match_path, !rest.is_empty())?;
@@ -541,11 +571,8 @@ impl Query {
         if let Some(e) = p.err {
             return Err(e);
         }
-        let root = match items.len() {
-            0 => None,
-            1 => items.pop(),
-            _ => Some(Node::And(items)),
-        };
+        // None: every file, which `search_in` has quicker ways for.
+        let root = all_of(items).filter(|n| !matches!(n, Node::Term(Term::All)));
         let mut highlights = Vec::new();
         if let Some(r) = &root {
             collect_highlights(r, &mut highlights);
@@ -584,6 +611,83 @@ fn collect_highlights(n: &Node, out: &mut Vec<String>) {
 
 // ----------------------------------------------------------- evaluation
 
+fn number_path_terms(n: &mut Node, next: &mut usize) {
+    match n {
+        Node::And(v) | Node::Or(v) => v.iter_mut().for_each(|n| number_path_terms(n, next)),
+        Node::Not(n) => number_path_terms(n, next),
+        Node::Term(Term::Text { path: true, dirs, .. }) => {
+            *dirs = *next;
+            *next += 1;
+        }
+        Node::Term(_) => {}
+    }
+}
+
+/// What a file's folder says about whether its path contains a text. Asked
+/// once a folder, not once a file: there are some fifty files to a folder.
+#[derive(Clone, Copy, PartialEq)]
+enum FolderHit {
+    /// The folder's own path contains it: so do all its files'.
+    Yes,
+    /// It starts in the folder's path: the name has to go on with what
+    /// follows the text's last '/'.
+    Start,
+    /// It could only be in the name, and can't be if it has a '/' in it.
+    No,
+}
+
+/// Path terms that get a table of folders (a byte a folder each). A pasted
+/// page of text with Match Path on has over a thousand terms: those past this
+/// many are looked for in each file's whole path.
+const MAX_FOLDER_TABLES: usize = 32;
+
+/// For each path term (by its slot), each folder's `FolderHit`. None for the
+/// slots from `MAX_FOLDER_TABLES` up.
+fn folder_hits(n: &Node, ix: &Index, out: &mut Vec<Vec<FolderHit>>) {
+    match n {
+        Node::And(v) | Node::Or(v) => v.iter().for_each(|n| folder_hits(n, ix, out)),
+        Node::Not(n) => folder_hits(n, ix, out),
+        Node::Term(Term::Text { finder, case, path: true, dirs }) if *dirs < MAX_FOLDER_TABLES => {
+            // Up to and with the last '/'. No name has one, so a match that
+            // runs on into the name has its last one where the folder ends.
+            let text = finder.needle();
+            let head = memchr::memrchr(b'/', text).map(|i| &text[..=i]);
+            let hit = |buf: &mut Vec<u8>, d: usize| {
+                buf.clear();
+                push_dir(buf, ix, d, *case);
+                match head {
+                    _ if finder.find(buf).is_some() => FolderHit::Yes,
+                    Some(h) if buf.ends_with(h) => FolderHit::Start,
+                    _ => FolderHit::No,
+                }
+            };
+            out.push((0..ix.dirs.len()).into_par_iter().with_min_len(1024).map_init(Vec::new, hit).collect());
+        }
+        Node::Term(_) => {}
+    }
+}
+
+/// A folder's path as path terms see it: '/' between its parts and at its end.
+fn push_dir(buf: &mut Vec<u8>, ix: &Index, d: usize, case: bool) {
+    if case {
+        buf.extend(ix.dirs[d].bytes().map(|b| if b == b'\\' { b'/' } else { b }));
+    } else {
+        buf.extend_from_slice(ix.dirs_lower[d].as_bytes());
+    }
+    if buf.last() != Some(&b'/') {
+        buf.push(b'/');
+    }
+}
+
+/// What a query's terms need looked up before files are checked.
+#[derive(Clone, Copy)]
+struct Tables<'a> {
+    /// Each `pl:` term's files, as a bit set.
+    sets: &'a [Vec<u64>],
+    /// `folder_hits`.
+    dirs: &'a [Vec<FolderHit>],
+}
+
 #[derive(Default)]
 struct Bufs {
     lower_for: usize,
@@ -603,15 +707,7 @@ impl Bufs {
         if *slot != i {
             *slot = i;
             buf.clear();
-            let d = ix.dir[i] as usize;
-            if case {
-                buf.extend(ix.dirs[d].bytes().map(|b| if b == b'\\' { b'/' } else { b }));
-            } else {
-                buf.extend_from_slice(ix.dirs_lower[d].as_bytes());
-            }
-            if buf.last() != Some(&b'/') {
-                buf.push(b'/');
-            }
+            push_dir(buf, ix, ix.dir[i] as usize, case);
             if case {
                 buf.extend_from_slice(ix.name(i).as_bytes());
             } else {
@@ -661,21 +757,27 @@ fn glob(p: &[u8], s: &[u8]) -> bool {
     pi == p.len()
 }
 
-fn eval(n: &Node, ix: &Index, i: usize, b: &mut Bufs, sets: &[Vec<u64>]) -> bool {
+fn eval(n: &Node, ix: &Index, i: usize, b: &mut Bufs, t: Tables) -> bool {
     match n {
-        Node::And(v) => v.iter().all(|n| eval(n, ix, i, b, sets)),
-        Node::Or(v) => v.iter().any(|n| eval(n, ix, i, b, sets)),
-        Node::Not(n) => !eval(n, ix, i, b, sets),
-        Node::Term(t) => match t {
-            Term::Text { finder, case, path } => {
-                let hay = if *path {
-                    b.path(ix, i, *case)
-                } else if *case {
-                    ix.name(i).as_bytes()
-                } else {
-                    ix.name_lower(i)
+        Node::And(v) => v.iter().all(|n| eval(n, ix, i, b, t)),
+        Node::Or(v) => v.iter().any(|n| eval(n, ix, i, b, t)),
+        Node::Not(n) => !eval(n, ix, i, b, t),
+        Node::Term(term) => match term {
+            Term::All => true,
+            Term::Text { finder, case, path, dirs } => {
+                let name = || if *case { ix.name(i).as_bytes() } else { ix.name_lower(i) };
+                if !*path {
+                    return finder.find(name()).is_some();
+                }
+                let Some(folders) = t.dirs.get(*dirs) else {
+                    return finder.find(b.path(ix, i, *case)).is_some();
                 };
-                finder.find(hay).is_some()
+                let slash = || memchr::memrchr(b'/', finder.needle());
+                match folders[ix.dir[i] as usize] {
+                    FolderHit::Yes => true,
+                    FolderHit::Start => slash().is_some_and(|s| name().starts_with(&finder.needle()[s + 1..])),
+                    FolderHit::No => slash().is_none() && finder.find(name()).is_some(),
+                }
             }
             Term::Glob { pat, case, path, .. } => {
                 let hay = if *path {
@@ -700,7 +802,7 @@ fn eval(n: &Node, ix: &Index, i: usize, b: &mut Bufs, sets: &[Vec<u64>]) -> bool
                 set[e / 64] >> (e % 64) & 1 == 1
             }
             Term::Size(a, z) => (*a..=*z).contains(&ix.size[i]),
-            Term::Pl(s) => sets[*s][i / 64] >> (i % 64) & 1 == 1,
+            Term::Pl(s) => t.sets[*s][i / 64] >> (i % 64) & 1 == 1,
         },
     }
 }
@@ -712,7 +814,7 @@ fn eval(n: &Node, ix: &Index, i: usize, b: &mut Bufs, sets: &[Vec<u64>]) -> bool
 fn prefilter(root: &Node) -> Option<&memmem::Finder<'static>> {
     fn pick(n: &Node) -> Option<&memmem::Finder<'static>> {
         match n {
-            Node::Term(Term::Text { finder, case: false, path: false }) => Some(finder),
+            Node::Term(Term::Text { finder, case: false, path: false, .. }) => Some(finder),
             Node::Term(Term::Glob { lit: Some(lit), case: false, path: false, .. }) => Some(lit),
             _ => None,
         }
@@ -724,6 +826,11 @@ fn prefilter(root: &Node) -> Option<&memmem::Finder<'static>> {
 }
 
 const CHUNK: usize = 1 << 14;
+
+/// From this share of the index up (in percent), results are put in place by
+/// rank (`scatter`); fewer are sorted. They break even at 50 to 60 %
+/// (`bench_scatter`).
+const SCATTER_FROM: usize = 60;
 
 #[cfg(test)]
 pub fn search(ix: &Index, q: &Query, sort: SortKey, ascending: bool) -> Vec<u32> {
@@ -791,7 +898,11 @@ pub fn search_in(ix: &Index, q: &Query, sort: SortKey, ascending: bool, pls: &Pl
     let mut resolved: Vec<Resolved> =
         q.pls.iter().map(|names| resolve(ix, pls, names, &mut found.missing, &mut counted)).collect();
     let sets: Vec<Vec<u64>> = resolved.iter_mut().map(|r| std::mem::take(&mut r.set)).collect();
-    let sets = &sets[..];
+    let mut dirs = Vec::new();
+    if let Some(root) = &q.root {
+        folder_hits(root, ix, &mut dirs);
+    }
+    let tables = Tables { sets: &sets, dirs: &dirs };
     let top = q.top_pl();
     let rank = match sort {
         SortKey::Name | SortKey::Playlist => None,
@@ -807,7 +918,7 @@ pub fn search_in(ix: &Index, q: &Query, sort: SortKey, ascending: bool, pls: &Pl
             // playlist order.
             found.lists = std::mem::take(&mut resolved[t].lists);
             let mut b = Bufs::new();
-            Some(resolved[t].order.iter().copied().filter(|&i| eval(root, ix, i as usize, &mut b, sets)).collect())
+            Some(resolved[t].order.iter().copied().filter(|&i| eval(root, ix, i as usize, &mut b, tables)).collect())
         }
         (None, _) => match &q.paths {
             // Kept apart from "every file" below: it can't be all of them
@@ -838,7 +949,7 @@ pub fn search_in(ix: &Index, q: &Query, sort: SortKey, ascending: bool, pls: &Pl
                                 continue;
                             }
                             last = cur;
-                            if eval(root, ix, cur, &mut b, sets) {
+                            if eval(root, ix, cur, &mut b, tables) {
                                 out.push(cur as u32);
                             }
                         }
@@ -853,7 +964,7 @@ pub fn search_in(ix: &Index, q: &Query, sort: SortKey, ascending: bool, pls: &Pl
                     .map(|c| {
                         let mut b = Bufs::new();
                         (c * CHUNK..((c + 1) * CHUNK).min(n))
-                            .filter(|&i| eval(root, ix, i, &mut b, sets))
+                            .filter(|&i| eval(root, ix, i, &mut b, tables))
                             .map(|i| i as u32)
                             .collect()
                     })
@@ -897,6 +1008,15 @@ pub fn search_in(ix: &Index, q: &Query, sort: SortKey, ascending: bool, pls: &Pl
     ordered(ix, q, ids, rank, ascending, found)
 }
 
+/// `ids` in the order of their `rank`: each put at its rank and the gaps
+/// closed, one pass over the index instead of a sort.
+fn scatter(ids: &[u32], rank: &[u32]) -> Vec<u32> {
+    let mut at = vec![u32::MAX; rank.len()];
+    ids.iter().for_each(|&i| at[rank[i as usize] as usize] = i);
+    at.retain(|&i| i != u32::MAX);
+    at
+}
+
 /// `ids` (in id order, which is Name order) without the files outside the
 /// indexed folders, in the order asked for.
 fn ordered(ix: &Index, q: &Query, mut ids: Vec<u32>, rank: Option<&Vec<u32>>, ascending: bool, mut found: Found) -> Found {
@@ -904,7 +1024,11 @@ fn ordered(ix: &Index, q: &Query, mut ids: Vec<u32>, rank: Option<&Vec<u32>>, as
         ids.retain(|&i| !ix.is_outside(i as usize));
     }
     if let Some(r) = rank {
-        ids.par_sort_unstable_by_key(|&i| r[i as usize]);
+        if ids.len() * 100 >= ix.len() * SCATTER_FROM {
+            ids = scatter(&ids, r);
+        } else {
+            ids.par_sort_unstable_by_key(|&i| r[i as usize]);
+        }
     }
     if !ascending {
         ids.reverse();
@@ -1301,6 +1425,67 @@ mod tests {
 
     /// A wildcard term is looked for by its longest literal first: the
     /// results are those of matching every name.
+    /// More path terms than get a table of folders: the rest are looked for
+    /// in whole paths, with the same result.
+    #[test]
+    fn path_terms_past_the_cap_find_the_same() {
+        let dirs = ["F:\\sfx", "F:\\sfx\\Kick", "G:\\x"];
+        let entries = (0..600).map(|i| RawEntry { dir: i % 3, name: format!("Kick {i:03}.wav"), size: 1, mtime: 0 }).collect();
+        let ix = Index::build(dirs.iter().map(|d| d.to_string()).collect(), entries);
+        let whole = |i: usize, case: bool| {
+            let p = format!("{}/{}", ix.dir_str(i).replace('\\', "/"), ix.name(i));
+            if case { p } else { crate::index::lower(&p) }
+        };
+        // Terms that find names, folders, and both ends of the join.
+        let texts: Vec<String> = (0..3 * MAX_FOLDER_TABLES)
+            .map(|k| match k % 3 {
+                0 => format!("Kick\\Kick {k:03}"),
+                1 => format!("k {k:03}.wav"),
+                _ => format!("x\\kick {k:03}"),
+            })
+            .collect();
+        for case in [false, true] {
+            let o = Options { match_case: case, ..Default::default() };
+            let hit = |i: usize, t: &str| whole(i, case).contains(&if case { t.into() } else { crate::index::lower(t) }.replace('\\', "/"));
+            let find = |q: &str| search(&ix, &Query::parse(q, &o).unwrap(), SortKey::Name, true);
+            let ids = |f: &dyn Fn(usize) -> bool| (0..ix.len()).filter(|&i| f(i)).map(|i| i as u32).collect::<Vec<_>>();
+            let any = texts.iter().map(|t| format!("path:\"{t}\"")).collect::<Vec<_>>().join("|");
+            let want = ids(&|i| texts.iter().any(|t| hit(i, t)));
+            assert!(want.len() > 20, "{} found", want.len());
+            assert_eq!(find(&any), want, "any, case {case}");
+            let none = texts.iter().map(|t| format!("!path:\"{t}\"")).collect::<Vec<_>>().join(" ");
+            assert_eq!(find(&none), ids(&|i| !texts.iter().any(|t| hit(i, t))), "none, case {case}");
+        }
+    }
+
+    /// A path term is settled folder by folder: the same files as looking
+    /// for the text in every whole path.
+    #[test]
+    fn path_terms_find_the_same_as_whole_paths() {
+        let dirs = ["F:\\", "F:\\sfx", "F:\\sfx\\Kick", "F:\\sfx\\Kick\\kick", "G:\\Ünï\\Kick x", "\\\\nas\\sfx"];
+        let names = ["kick.wav", "Kick 2.wav", "sfx.wav", "a kick.wav", "x.wav", "ÜNÏ.wav"];
+        let entries = (0..dirs.len() * names.len())
+            .map(|i| RawEntry { dir: (i / names.len()) as u32, name: names[i % names.len()].into(), size: 1, mtime: 0 })
+            .collect();
+        let ix = Index::build(dirs.iter().map(|d| d.to_string()).collect(), entries);
+        for text in ["kick", "Kick", "\\kick", "kick\\", "kick\\kick", "sfx\\k", "x\\kick\\kick\\k", "F:\\", "f:\\sfx", "F:\\sfx\\Kick\\Kick 2.wav",
+            "\\", "x\\x", "k\\a k", "\\\\nas\\sfx\\", "ünï\\", "ünï", "\\ünï.wav", "wav\\", "zzz"] {
+            for case in [false, true] {
+                for not in [false, true] {
+                    let q = format!("{}path:\"{text}\"", if not { "!" } else { "" });
+                    let got = search(&ix, &Query::parse(&q, &Options { match_case: case, ..Default::default() }).unwrap(), SortKey::Name, true);
+                    let fold = |s: &str| if case { s.replace('\\', "/") } else { crate::index::lower(s).replace('\\', "/") };
+                    let whole = |i: u32| {
+                        let d = fold(ix.dir_str(i as usize));
+                        format!("{}/{}", d.trim_end_matches('/'), fold(ix.name(i as usize)))
+                    };
+                    let want: Vec<u32> = (0..ix.len() as u32).filter(|&i| whole(i).contains(&fold(text)) != not).collect();
+                    assert_eq!(got, want, "{q} case {case}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn wildcards_through_the_prefilter_find_the_same() {
         let names: Vec<String> = (0..3000)
@@ -1316,7 +1501,7 @@ mod tests {
             let query = Query::parse(q, &o).unwrap();
             let root = query.root.as_ref().unwrap();
             let mut b = Bufs::new();
-            let brute: Vec<u32> = (0..ix.len()).filter(|&i| eval(root, &ix, i, &mut b, &[])).map(|i| i as u32).collect();
+            let brute: Vec<u32> = (0..ix.len()).filter(|&i| eval(root, &ix, i, &mut b, Tables { sets: &[], dirs: &[] })).map(|i| i as u32).collect();
             assert_eq!(search(&ix, &query, SortKey::Name, true), brute, "{q}");
         }
         let lit = |q: &str| match Query::parse(q, &o).unwrap().root {
@@ -1362,6 +1547,36 @@ mod bench {
     use super::*;
     use crate::index::RawEntry;
 
+    /// `ordered`'s two ways, for `SCATTER_FROM`: cargo test --release
+    /// bench_scatter -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_scatter() {
+        let n = 1_000_000u32;
+        let mut x = 0x2545F4914F6CDD1Du64;
+        let mut rnd = || { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x };
+        let mut rank: Vec<u32> = (0..n).collect();
+        (1..n as usize).rev().for_each(|i| rank.swap(i, (rnd() % (i as u64 + 1)) as usize));
+        for percent in [10, 16, 20, 23, 25, 30, 35, 40, 50, 60, 75, 98] {
+            let ids: Vec<u32> = (0..n).filter(|_| rnd() % 100 < percent).collect();
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            for _ in 0..41 {
+                let mut v = ids.clone();
+                let t = std::time::Instant::now();
+                v.par_sort_unstable_by_key(|&i| rank[i as usize]);
+                a.push(t.elapsed());
+                let v2 = ids.clone();
+                let t = std::time::Instant::now();
+                let v2 = scatter(&v2, &rank);
+                b.push(t.elapsed());
+                assert!(v == v2);
+            }
+            a.sort();
+            b.sort();
+            println!("{percent:>3} % ({:>6} files): sort {:.2?} (best tenth {:.2?}), scatter {:.2?} ({:.2?})", ids.len(), a[20], a[4], b[20], b[4]);
+        }
+    }
+
     /// cargo test --release bench_1m -- --ignored --nocapture
     #[test]
     #[ignore]
@@ -1395,6 +1610,9 @@ mod bench {
             ("whoosh !metal ext:wav", SortKey::Modified), ("imp|swi", SortKey::Name), ("*_123.wav", SortKey::Name),
             ("vendor7\\ rain", SortKey::Path), ("size:>40mb", SortKey::Size), ("zzzz", SortKey::Name),
             ("regex:^door_s.*7\\.flac$", SortKey::Name),
+            ("\\Libraries\\Vendor7\\", SortKey::Name), ("path:vendor7 rain", SortKey::Name), ("!vendor7\\ door", SortKey::Name),
+            ("path:door", SortKey::Name), ("slam\\1", SortKey::Name), ("ext:wav", SortKey::Name), ("!door", SortKey::Name), ("size:>1mb", SortKey::Modified),
+            ("size:>37600kb", SortKey::Modified), ("size:>24mb", SortKey::Modified), ("size:>43mb", SortKey::Modified),
         ] {
             let qq = Query::parse(q, &Options::default()).unwrap();
             search(&ix, &qq, sort, true); // warm

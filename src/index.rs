@@ -692,9 +692,11 @@ impl<R: Read> Reader<R> {
 
 // -------------------------------------------------------------------- scan
 
-/// Directory names never descended into.
+/// Directory names never descended into. Windows can't open one that ends in
+/// a dot or a space (made by WSL, a Mac or a NAS): it drops the ending, so
+/// `foo.` listed the files of `foo` a second time.
 pub fn skip_dir(name: &str, parent: &Path) -> bool {
-    matches!(
+    (cfg!(windows) && name.ends_with(['.', ' '])) || matches!(
         name,
         ".git" | ".svn" | ".hg" | "node_modules" | "$RECYCLE.BIN" | "$Recycle.Bin"
             | "System Volume Information" | ".Trash" | ".Trashes" | ".cache" | ".npm"
@@ -844,12 +846,14 @@ fn walk_dir<'s>(
         let Ok(t) = e.file_type() else { continue };
         let name = e.file_name();
         if t.is_dir() {
-            let n = name.to_string_lossy();
+            // Not valid Unicode: the path couldn't be stored, and what was
+            // stored instead didn't exist.
+            let Some(n) = name.to_str() else { continue };
             // Totems' own folders (cheap name check first, B40).
-            let own = crate::indexer::own_dirs().iter().any(|o| o.rsplit('/').next().is_some_and(|l| l.eq_ignore_ascii_case(&n)))
+            let own = crate::indexer::own_dirs().iter().any(|o| o.rsplit('/').next().is_some_and(|l| l.eq_ignore_ascii_case(n)))
                 && crate::indexer::is_own(&dir.join(&name));
             let sub = dir.join(&name);
-            if !skip_dir(&n, &dir) && !own && !crate::indexer::is_nested_root(&sub, &n, skip) {
+            if !skip_dir(n, &dir) && !own && !crate::indexer::is_nested_root(&sub, n, skip) {
                 let tx = tx.clone();
                 sc.spawn(move |sc| walk_dir(sc, sub, tx, stop, skip, folders));
             }

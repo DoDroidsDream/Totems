@@ -127,8 +127,8 @@ impl Multi {
     }
 
     /// The same files in new results (a new search, a re-sort, a rescan).
-    /// Files that aren't in them drop out. May leave a single row, for the
-    /// caller to make current before `normalize`.
+    /// Files that aren't in them drop out; the anchor stays on its file. May
+    /// leave a single row, for the caller to make current before `normalize`.
     pub fn remap(&self, old_ix: &Index, old: &[u32], new_ix: &Index, new: &[u32]) -> Multi {
         let same = std::ptr::eq(old_ix, new_ix);
         // Entry ids as a bit set: cheap to fill and to test in any order.
@@ -150,7 +150,12 @@ impl Multi {
             let moved = if ids.len() > 4096 { ids.par_chunks(4096).flat_map_iter(find).collect() } else { find(&ids) };
             moved.into_iter().for_each(|id| put(&mut set, id));
         }
-        let mut m = Multi::default();
+        // Its file, so a Shift+range goes on after a file changed on disk.
+        let anchor = self.anchor.and_then(|r| old.get(r)).and_then(|&id| {
+            let id = if same { id } else { *moved_ids(old_ix, new_ix, &[id as usize]).first()? as u32 };
+            new.iter().position(|&n| n == id)
+        });
+        let mut m = Multi { ranges: Vec::new(), anchor };
         for (row, &id) in new.iter().enumerate() {
             let id = id as usize;
             if set[id / 64] >> (id % 64) & 1 == 1 {
@@ -308,8 +313,9 @@ mod tests {
         let r = m.remap(&ix, &all, &ix, &res);
         assert_eq!(rows(&r), [0, 2, 4]);
         assert_eq!(names(&r, &ix, &res), ["d.wav", "c.wav", "b.wav"]);
-        assert_eq!(r.anchor, None, "an old row number means nothing now");
+        assert_eq!(r.anchor, Some(4), "b.wav");
         // A search that hides some of them.
+        assert_eq!(m.remap(&ix, &all, &ix, &[0, 2, 4]).anchor, None, "hidden");
         assert_eq!(rows(&m.remap(&ix, &all, &ix, &[0, 2, 4])), [1]);
         assert!(m.remap(&ix, &all, &ix, &[0, 4]).is_empty());
         // A rescan: files added in front and between, one selected deleted.
@@ -317,6 +323,7 @@ mod tests {
         let all_new: Vec<u32> = (0..new.len() as u32).collect();
         let r = m.remap(&ix, &all, &new, &all_new);
         assert_eq!(names(&r, &new, &all_new), ["b.wav", "d.wav"]);
+        assert_eq!(r.anchor, Some(3));
     }
 
     #[test]

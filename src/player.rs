@@ -156,10 +156,14 @@ pub struct Player {
     /// The chosen output device (`OutDevice::id`); None: the system default,
     /// followed when it changes.
     device: Option<String>,
+    /// The device being opened on a thread of its own at start-up.
+    opening: Option<Receiver<Opened>>,
     /// The chosen device couldn't be opened (unplugged): playing through the
     /// system default until it's back.
     pub on_fallback: bool,
 }
+
+type Opened = Result<(cpal::Stream, Output, bool), String>;
 
 /// An output device, as listed in Playback › Output and saved in the config.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -232,17 +236,31 @@ pub enum State {
 impl Player {
     /// `device`: an `OutDevice::id` to play through, or None for the system
     /// default.
-    pub fn new(repaint: Arc<dyn Fn() + Send + Sync>, device: Option<String>) -> Player {
+    ///
+    /// It opens on a thread of its own (20-50 ms), so the first frame needn't
+    /// wait for it. `poll` takes it in; a sound asked for sooner waits for it
+    /// (`ensure_output`).
+    pub fn start(repaint: Arc<dyn Fn() + Send + Sync>, device: Option<String>) -> Player {
         let (tx, rx) = crossbeam_channel::unbounded();
         let shared = Arc::new(Shared::default());
         {
-            let shared = shared.clone();
+            let (shared, repaint) = (shared.clone(), repaint.clone());
             std::thread::Builder::new()
                 .name("decoder".into())
                 .spawn(move || decoder_thread(rx, shared, repaint))
                 .expect("spawn decoder");
         }
-        let mut p = Player {
+        shared.stream_id.fetch_add(1, SeqCst);
+        let (otx, opening) = crossbeam_channel::bounded(1);
+        let (to_shared, want) = (shared.clone(), device.clone());
+        std::thread::Builder::new()
+            .name("open output".into())
+            .spawn(move || {
+                let _ = otx.send(build_output(to_shared, want.as_deref()));
+                repaint();
+            })
+            .expect("spawn output opener");
+        Player {
             stream: None,
             tx,
             shared,
@@ -252,18 +270,38 @@ impl Player {
             device_error: None,
             reopened_at: None,
             device,
+            opening: Some(opening),
             on_fallback: false,
-        };
-        p.open_output();
+        }
+    }
+
+    /// `start`, with the output open on return.
+    #[cfg(test)]
+    pub fn new(repaint: Arc<dyn Fn() + Send + Sync>, device: Option<String>) -> Player {
+        let mut p = Self::start(repaint, device);
+        p.finish_opening();
         p
     }
 
+    /// Wait for the output being opened at start-up, if it still is.
+    pub fn finish_opening(&mut self) {
+        if let Some(rx) = self.opening.take() {
+            self.opened(rx.recv().unwrap_or_else(|_| Err("No audio output device".into())));
+        }
+    }
+
     fn open_output(&mut self) {
+        self.finish_opening(); // never two at once
         self.stream = None;
         self.shared.stream_id.fetch_add(1, SeqCst);
         self.shared.dead.store(false, SeqCst);
         self.on_fallback = false;
-        match build_output(self.shared.clone(), self.device.as_deref()) {
+        let got = build_output(self.shared.clone(), self.device.as_deref());
+        self.opened(got);
+    }
+
+    fn opened(&mut self, got: Opened) {
+        match got {
             Ok((stream, out, fallback)) => {
                 self.out_rate = out.rate;
                 self.stream = Some(stream);
@@ -279,6 +317,7 @@ impl Player {
     /// (None). A sound that's playing carries on from the same spot. Also
     /// the way back to a chosen device that was missing and has returned.
     pub fn set_device(&mut self, device: Option<String>) {
+        self.finish_opening();
         if self.device == device && !self.on_fallback && self.stream.is_some() {
             return;
         }
@@ -324,6 +363,9 @@ impl Player {
     /// rather than showing ▶ with a frozen playhead forever. A chosen device
     /// that's gone falls back to the system default.
     pub fn poll(&mut self) {
+        if self.opening.as_ref().is_some_and(|rx| !rx.is_empty()) {
+            self.finish_opening();
+        }
         if self.stream.is_none() || !self.shared.dead.load(SeqCst) {
             return;
         }
@@ -336,6 +378,7 @@ impl Player {
     }
 
     fn ensure_output(&mut self) {
+        self.finish_opening();
         // Opening a device blocks for tens of ms: one that keeps failing (or
         // none at all) is retried at most once a second, not per key press.
         if (self.stream.is_none() || self.shared.dead.load(SeqCst))
@@ -935,8 +978,8 @@ struct Playing {
     /// Source frames left before the range end, when playing a range.
     remaining: Option<u64>,
     /// Looping: where each pass starts (the range start, or 0), the range's
-    /// length in source frames, the source frame this pass started at and
-    /// the frames decoded in it.
+    /// length in source frames, the source frame this pass started at (a
+    /// seek: past `loop_start`) and the frames decoded in it.
     loop_start: f64,
     range_frames: Option<u64>,
     pass_start: u64,
@@ -953,6 +996,12 @@ struct Playing {
 }
 
 impl Playing {
+    /// Nothing to play from where it was asked to (past the end): the pass
+    /// is over at once, and looping, the next one follows.
+    fn at_end(&mut self) {
+        self.remaining = Some(0);
+    }
+
     /// A new pass from source frame `at`: nothing held or fading.
     fn new_pass(&mut self, at: u64) {
         self.pass_start = at;
@@ -1130,11 +1179,11 @@ fn decoder_thread(rx: Receiver<Cmd>, shared: Arc<Shared>, repaint: Arc<dyn Fn() 
                                 .filter(|e| *e > start && src.info.rate > 0)
                                 .map(|e| ((e - start) * src.info.rate as f64).round() as u64);
                             let rate = src.info.rate as f64;
-                            playing = Some(Playing {
+                            let mut p = Playing {
                                 generation,
                                 src,
                                 resampler: None,
-                                done: past_end,
+                                done: false,
                                 end_posted: false,
                                 remaining,
                                 loop_start: if remaining.is_some() { start } else { 0.0 },
@@ -1145,7 +1194,11 @@ fn decoder_thread(rx: Receiver<Cmd>, shared: Arc<Shared>, repaint: Arc<dyn Fn() 
                                 xf_tail: Vec::new(),
                                 xf_done: 0,
                                 ch: 1,
-                            });
+                            };
+                            if past_end {
+                                p.at_end();
+                            }
+                            playing = Some(p);
                             gathering = true;
                         }
                         Err(e) => {
@@ -1195,7 +1248,7 @@ fn decoder_thread(rx: Receiver<Cmd>, shared: Arc<Shared>, repaint: Arc<dyn Fn() 
                             r.reset();
                         }
                         if p.src.seek(secs).is_err() {
-                            p.done = true;
+                            p.at_end();
                         }
                         let mut g = shared.info.lock();
                         if let Some((_, info)) = g.clone() {
@@ -1288,9 +1341,16 @@ fn decoder_thread(rx: Receiver<Cmd>, shared: Arc<Shared>, repaint: Arc<dyn Fn() 
             None => {
                 let rate = p.src.info.rate as u64;
                 let ch = p.ch.max(1);
-                // A pass shorter than 1 ms plays once: looping it would seek
-                // thousands of times a second.
-                let loops = looping && rate > 0 && p.pass_frames >= (rate / 1000).max(1) && p.src.seek(p.loop_start).is_ok();
+                // From the loop's start to where the audio ran out: less
+                // than the range asked for if the file ends inside it.
+                let loop_from = (p.loop_start * rate as f64).round() as u64;
+                let region = (p.pass_start + p.pass_frames).saturating_sub(loop_from);
+                // A loop shorter than 1 ms plays once: it would seek
+                // thousands of times a second. What counts is the loop, not
+                // the part played: a seek may have begun this pass at its
+                // very end. (If that was past the end, the next pass starts
+                // at `loop_from` and tells the truth.)
+                let loops = looping && rate > 0 && region >= (rate / 1000).max(1) && p.src.seek(p.loop_start).is_ok();
                 let held = std::mem::take(&mut p.hold);
                 if loops {
                     // The held tail's last `n` frames fade out under the new
@@ -1299,11 +1359,10 @@ fn decoder_thread(rx: Receiver<Cmd>, shared: Arc<Shared>, repaint: Arc<dyn Fn() 
                     let n = if shared.loop_xfade.load(Relaxed) { held_frames.min((p.pass_frames / 2) as usize) } else { 0 };
                     convert(p, o, &held[..(held_frames - n) * ch], ch, &mut mapped, &mut pending);
                     let at = pushed + pending.len() as u64;
-                    let region = p.range_frames.unwrap_or(p.pass_start + p.pass_frames);
                     let period = region.saturating_sub(n as u64) as f64 / rate as f64;
                     let _ = o.markers.push(Marker::Wrap { generation: p.generation, at, base: p.loop_start, period });
                     p.remaining = p.range_frames;
-                    p.new_pass((p.loop_start * rate as f64).round() as u64);
+                    p.new_pass(loop_from);
                     p.xf_tail.extend_from_slice(&held[(held_frames - n) * ch..]);
                 } else {
                     convert(p, o, &held, ch, &mut mapped, &mut pending);
@@ -1654,6 +1713,82 @@ mod tests {
         }
         let period = f64::from_bits(h.shared.period_bits.load(SeqCst));
         assert!((period - (n - x) as f64 / 48000.0).abs() < 1e-9, "period {period}");
+    }
+
+    /// With Loop on, a click in the last millisecond of the sound or the
+    /// range (one pixel, in a short file) stopped it: what was left to play
+    /// was judged, not the loop. The next pass follows, sample exact.
+    #[test]
+    fn a_seek_to_the_very_end_goes_on_looping() {
+        let src = ramp(48000);
+        let p = tmp("loop-end.wav");
+        write_wav(&p, 48000, &src);
+        let long = src.len() as f64 / 48000.0;
+        for (name, start, end, at) in [
+            ("the last sample", 0.0, None, 47_999.0 / 48000.0),
+            ("the end", 0.0, None, long),
+            ("past the end", 0.0, None, long + 3.0),
+            ("just before a range's end", 0.25, Some(0.5), 0.4995),
+            ("a range's end", 0.25, Some(0.5), 0.5),
+        ] {
+            let mut h = harness(48000);
+            h.shared.looping.store(true, SeqCst);
+            h.tx.send(Cmd::Load { path: p.clone(), generation: 2, start, end }).unwrap();
+            wait_queued(&h, 2, 4800);
+            render(&mut h, 480);
+            h.tx.send(Cmd::Seek { generation: 3, secs: at, keep_range: end.is_some() }).unwrap();
+            wait_queued(&h, 3, 9600);
+            let got = render_for(&mut h, 9600);
+            assert_ne!(h.shared.finished_gen.load(SeqCst), 3, "{name}: stopped");
+            // The next pass from its first sample on, wherever the seek's
+            // fade-in left off.
+            let first = (start * 48000.0) as usize;
+            let next: Vec<f32> = src[first + 600..first + 700].iter().map(|v| s16(*v)).collect();
+            assert!(got.windows(next.len()).any(|w| w == next), "{name}: the loop didn't follow");
+            // Whatever the first wrap said, the loop's own length counts
+            // from the first whole pass on.
+            render_for(&mut h, 60_000);
+            let period = f64::from_bits(h.shared.period_bits.load(SeqCst));
+            assert!((period - (end.unwrap_or(long) - start)).abs() < 1e-9, "{name}: period {period}");
+        }
+    }
+
+    /// Looping still ends on a file with nothing to repeat: no audio at all,
+    /// or less than 1 ms, also when sought in.
+    #[test]
+    fn a_loop_of_nothing_ends() {
+        let (none, blip) = (tmp("loop-none.wav"), tmp("loop-blip.wav"));
+        write_wav(&none, 48000, &[]);
+        write_wav(&blip, 48000, &ramp(40));
+        for p in [none, blip] {
+            for start in [0.0, 0.0005, 5.0] {
+                let mut h = harness(48000);
+                h.shared.looping.store(true, SeqCst);
+                h.tx.send(Cmd::Load { path: p.clone(), generation: 2, start, end: None }).unwrap();
+                let t = std::time::Instant::now();
+                while h.shared.finished_gen.load(SeqCst) != 2 {
+                    assert!(t.elapsed() < Duration::from_secs(5), "{p:?} from {start} never ends");
+                    render(&mut h, 480);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+    }
+
+    /// A looped range reaching past the audio (selected before the waveform
+    /// had shown where a file cut short really ends): the playhead wrapped
+    /// by the range asked for, not by what there was to play.
+    #[test]
+    fn a_range_loop_past_the_audio_wraps_where_it_ends() {
+        let p = tmp("loop-cut.wav");
+        write_wav(&p, 48000, &ramp(24000)); // 0.5 s
+        let mut h = harness(48000);
+        h.shared.looping.store(true, SeqCst);
+        h.tx.send(Cmd::Load { path: p, generation: 2, start: 0.2, end: Some(0.9) }).unwrap();
+        wait_queued(&h, 2, 4800);
+        render_for(&mut h, 48000);
+        let period = f64::from_bits(h.shared.period_bits.load(SeqCst));
+        assert!((period - 0.3).abs() < 1e-9, "0.3 s of audio, the playhead wraps every {period} s");
     }
 
     /// Looping a selection repeats just the range, with no fade at its end.
@@ -2420,6 +2555,7 @@ mod tests {
         // A player whose commands go to the harness's decoder, with no
         // device (and none opened: `reopened_at` is a moment ago).
         let mut p = Player {
+            opening: None,
             stream: None,
             tx: h.tx.clone(),
             shared: h.shared.clone(),

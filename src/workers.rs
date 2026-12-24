@@ -3,8 +3,9 @@
 //! responsive while scrolling.
 
 use crate::decode::{Info, Source};
+use crossbeam_channel::RecvTimeoutError;
 use parking_lot::{Condvar, Mutex, RwLock};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,6 +18,26 @@ type Repaint = Arc<dyn Fn() + Send + Sync>;
 /// (a re-rendered take) gets probed and drawn again.
 pub type Stamp = (u64, i64);
 
+/// A file that couldn't be read (locked, unplugged, gone): how many tries
+/// that makes, and when to have the next. One that isn't audio gets none.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Retry {
+    tries: u32,
+    next: Instant,
+}
+
+impl Retry {
+    /// After another failure: 1 s, 2, 4... up to 32 s apart.
+    fn after(last: Option<Retry>) -> Retry {
+        let tries = last.map_or(0, |r| r.tries) + 1;
+        Retry { tries, next: Instant::now() + Duration::from_secs(1 << (tries - 1).min(5)) }
+    }
+
+    fn due(&self) -> bool {
+        Instant::now() >= self.next
+    }
+}
+
 // ------------------------------------------------------------------ info
 
 /// Probed files kept (~200 B each); the oldest are dropped first. Far more
@@ -26,19 +47,41 @@ const INFO_CAP: usize = 20_000;
 #[derive(Default)]
 struct InfoState {
     done: HashMap<PathBuf, (Stamp, Option<Info>)>,
+    /// The files of `done` that couldn't be read.
+    failed: HashMap<PathBuf, Retry>,
+    /// When the next tries are due: the UI is repainted then, and asks for
+    /// the ones it still shows.
+    wakes: BTreeSet<Instant>,
     /// Keys of `done` in insertion order, for eviction.
     order: VecDeque<PathBuf>,
     queue: VecDeque<(PathBuf, Stamp)>,
+    /// Asked for and not answered yet: in `queue`, or with a worker.
     queued: HashSet<PathBuf>,
 }
 
 impl InfoState {
+    /// A worker's answer. Only now may the file be queued again: a drive
+    /// that takes seconds to fail was asked for anew each frame meanwhile,
+    /// until every worker hung on the same file.
+    fn finish(&mut self, path: PathBuf, stamp: Stamp, info: Option<Info>, unreadable: bool) {
+        self.queued.remove(&path);
+        if unreadable {
+            let retry = Retry::after(self.failed.get(&path).copied());
+            self.failed.insert(path.clone(), retry);
+            self.wakes.insert(retry.next);
+        } else {
+            self.failed.remove(&path);
+        }
+        self.insert(path, stamp, info);
+    }
+
     fn insert(&mut self, path: PathBuf, stamp: Stamp, info: Option<Info>) {
         if self.done.insert(path.clone(), (stamp, info)).is_none() {
             self.order.push_back(path);
             while self.order.len() > INFO_CAP {
                 if let Some(old) = self.order.pop_front() {
                     self.done.remove(&old);
+                    self.failed.remove(&old);
                 }
             }
         }
@@ -60,18 +103,30 @@ impl InfoCache {
                 .name(format!("info{i}"))
                 .spawn(move || {
                     loop {
-                        let (path, stamp) = {
+                        let job = {
                             let mut s = me.state.lock();
                             loop {
-                                if let Some((p, stamp)) = s.queue.pop_back() {
-                                    s.queued.remove(&p);
-                                    break (p, stamp);
+                                if let Some(job) = s.queue.pop_back() {
+                                    break Some(job);
                                 }
-                                me.cv.wait(&mut s);
+                                let Some(&wake) = s.wakes.first() else {
+                                    me.cv.wait(&mut s);
+                                    continue;
+                                };
+                                let now = Instant::now();
+                                if wake <= now {
+                                    s.wakes.retain(|w| *w > now);
+                                    break None;
+                                }
+                                me.cv.wait_until(&mut s, wake);
                             }
                         };
-                        let info = Source::open(&path).ok().map(|s| s.info);
-                        me.state.lock().insert(path, stamp, info);
+                        if let Some((path, stamp)) = job {
+                            let got = Source::try_open(&path);
+                            let unreadable = got.as_ref().is_err_and(|e| e.unreadable);
+                            let info = got.ok().map(|s| s.info);
+                            me.state.lock().finish(path, stamp, info, unreadable);
+                        }
                         repaint();
                     }
                 })
@@ -80,13 +135,13 @@ impl InfoCache {
         me
     }
 
-    /// `None` while unknown (and queues a probe); `Some(None)` if unreadable.
+    /// `None` while unknown (and queues a probe); `Some(None)` if there is
+    /// none to be had (yet: a file that couldn't be read is tried again).
     pub fn get(&self, path: &Path, stamp: Stamp) -> Option<Option<Info>> {
         let mut s = self.state.lock();
-        if let Some((st, i)) = s.done.get(path)
-            && *st == stamp
-        {
-            return Some(i.clone());
+        let known = s.done.get(path).filter(|(st, _)| *st == stamp).map(|(_, i)| i.clone());
+        if known.is_some() && !(matches!(known, Some(None)) && s.failed.get(path).is_some_and(Retry::due)) {
+            return known;
         }
         if !s.queued.contains(path) {
             s.queued.insert(path.to_path_buf());
@@ -98,13 +153,14 @@ impl InfoCache {
             }
             self.cv.notify_one();
         }
-        None
+        known
     }
 
     /// Record info the player already has, unless this file is known.
     pub fn put(&self, path: &Path, stamp: Stamp, info: &Info) {
         let mut s = self.state.lock();
         if !matches!(s.done.get(path), Some((st, Some(_))) if *st == stamp) {
+            s.failed.remove(path);
             s.insert(path.to_path_buf(), stamp, Some(info.clone()));
         }
     }
@@ -125,6 +181,8 @@ pub struct Wave {
     pub frames: AtomicU64,
     pub done: AtomicBool,
     pub failed: AtomicBool,
+    /// Set along with `failed` if the file couldn't be read.
+    retry: Mutex<Option<Retry>>,
 }
 
 impl Wave {
@@ -137,6 +195,7 @@ impl Wave {
             frames: AtomicU64::new(0),
             done: AtomicBool::new(false),
             failed: AtomicBool::new(false),
+            retry: Mutex::new(None),
         }
     }
 
@@ -167,7 +226,20 @@ impl Waves {
                         me.cache.lock().retain(|(_, _, w)| !Arc::ptr_eq(w, wave));
                     }
                 };
-                while let Ok(mut job) = rx.recv() {
+                // When the last file that couldn't be read is due for
+                // another try: the UI is repainted then, and asks for it if
+                // it still shows it.
+                let mut wake: Option<Instant> = None;
+                loop {
+                    let mut job = match wake.map_or_else(|| rx.recv().map_err(Into::into), |t| rx.recv_deadline(t)) {
+                        Ok(job) => job,
+                        Err(RecvTimeoutError::Timeout) => {
+                            wake = None;
+                            repaint();
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    };
                     // Latest request wins; the skipped ones are forgotten
                     // (B33: they stayed cached, empty, never computed).
                     while let Ok(j) = rx.try_recv() {
@@ -178,6 +250,7 @@ impl Waves {
                     if !compute(&path, &wave, &rx, &repaint) {
                         forget(&wave); // cancelled midway
                     }
+                    wake = wave.retry.lock().map(|r| r.next).or(wake);
                     repaint();
                 }
             })
@@ -192,6 +265,12 @@ impl Waves {
             if item.1 == stamp {
                 let w = item.2.clone();
                 c.push_back(item);
+                let mut retry = w.retry.lock();
+                if let Some(r) = retry.as_mut().filter(|r| r.due()) {
+                    r.next += Duration::from_secs(3600); // asked for: not again until it fails
+                    let _ = self.tx.send((path.to_path_buf(), w.clone()));
+                }
+                drop(retry);
                 return w;
             }
         }
@@ -245,11 +324,20 @@ fn compute(
     rx: &crossbeam_channel::Receiver<(PathBuf, Arc<Wave>)>,
     repaint: &Repaint,
 ) -> bool {
-    let Ok(mut src) = Source::open(path) else {
-        wave.failed.store(true, Ordering::Release);
-        wave.done.store(true, Ordering::Release);
-        return true;
+    let mut src = match Source::try_open(path) {
+        Ok(s) => s,
+        Err(e) => {
+            let mut retry = wave.retry.lock();
+            *retry = e.unreadable.then(|| Retry::after(*retry));
+            wave.failed.store(true, Ordering::Release);
+            wave.done.store(true, Ordering::Release);
+            return true;
+        }
     };
+    // It may have failed before: only now is it any different.
+    *wave.retry.lock() = None;
+    wave.done.store(false, Ordering::Release);
+    wave.failed.store(false, Ordering::Release);
     let mut block = match src.info.frames {
         Some(f) if f > 0 => ((f / 4096) as usize).max(16),
         _ => 256,
@@ -392,9 +480,8 @@ type Peaks = Arc<Vec<(f32, f32)>>;
 pub struct Details {
     ready: Mutex<Option<(DetailKey, Peaks)>>,
     asked: Mutex<Option<DetailKey>>,
-    /// The last one couldn't be read (the file is locked, or gone): how many
-    /// tries that makes, and when to have the next.
-    failed: Mutex<Option<(DetailKey, u32, Instant)>>,
+    /// The last one couldn't be read (the file is locked, or gone).
+    failed: Mutex<Option<(DetailKey, Retry)>>,
     tx: crossbeam_channel::Sender<DetailKey>,
 }
 
@@ -419,10 +506,8 @@ impl Details {
                         }
                         Err(NoDetail::Unreadable) => {
                             let mut f = me.failed.lock();
-                            let tries = f.take().filter(|(k, ..)| *k == key).map_or(0, |(_, n, _)| n) + 1;
-                            // 1 s, 2, 4... up to 32 s apart.
-                            let wait = Duration::from_secs(1 << (tries - 1).min(5));
-                            *f = Some((key, tries, Instant::now() + wait));
+                            let retry = Retry::after(f.take().filter(|(k, _)| *k == key).map(|(_, r)| r));
+                            *f = Some((key, retry));
                         }
                         Err(NoDetail::Superseded) => continue, // the newer one is next
                     }
@@ -443,10 +528,10 @@ impl Details {
         }
         let mut asked = self.asked.lock();
         if asked.as_ref() != Some(key) || self.retry_in(key).is_some_and(|d| d.is_zero()) {
-            if let Some((k, _, next)) = &mut *self.failed.lock()
+            if let Some((k, retry)) = &mut *self.failed.lock()
                 && k == key
             {
-                *next = Instant::now() + Duration::from_secs(3600); // asked for: not again until it fails
+                retry.next = Instant::now() + Duration::from_secs(3600); // asked for: not again until it fails
             }
             *asked = Some(key.clone());
             let _ = self.tx.send(key.clone());
@@ -458,7 +543,7 @@ impl Details {
     /// again then.
     pub fn retry_in(&self, key: &DetailKey) -> Option<Duration> {
         let failed = self.failed.lock();
-        failed.as_ref().filter(|(k, ..)| k == key).map(|(_, _, next)| next.saturating_duration_since(Instant::now()))
+        failed.as_ref().filter(|(k, _)| k == key).map(|(_, r)| r.next.saturating_duration_since(Instant::now()))
     }
 }
 
@@ -591,6 +676,63 @@ mod tests {
         let _ = std::fs::remove_file(p);
     }
 
+    /// A file locked or unplugged when it was first looked at had "No
+    /// preview" and no Length from then on. Both get another try, asked for
+    /// by the repaint when it's due; a file that isn't audio doesn't.
+    #[test]
+    fn waveform_and_length_of_an_unreadable_file_are_tried_again() {
+        crate::indexer::sweep_test_temp();
+        let p = std::env::temp_dir().join(format!("totems-retry-{}.wav", std::process::id()));
+        let away = p.with_extension("away");
+        saw_wav(&away, 1.0);
+        let stamp = (1, 1);
+        let counter = || {
+            let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let m = n.clone();
+            (n, Arc::new(move || _ = m.fetch_add(1, Ordering::SeqCst)) as Repaint)
+        };
+        let ((wave_paints, a), (info_paints, b)) = (counter(), counter());
+        let (waves, infos) = (Waves::new(a), InfoCache::new(4, b));
+        let until = |what: &str, ok: &dyn Fn() -> bool| {
+            let t = Instant::now();
+            while !ok() {
+                assert!(t.elapsed().as_secs() < 5, "never: {what}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        let paints = |n: &Arc<std::sync::atomic::AtomicUsize>| n.load(Ordering::SeqCst);
+        let wave = waves.get(&p, stamp);
+        until("a waveform failed", &|| wave.done.load(Ordering::Acquire));
+        until("a length failed", &|| infos.get(&p, stamp).is_some());
+        assert!(wave.failed.load(Ordering::Relaxed) && infos.get(&p, stamp).unwrap().is_none());
+        until("both repainted", &|| paints(&wave_paints) == 1 && paints(&info_paints) == 1);
+        std::fs::rename(&away, &p).unwrap();
+        // Nothing until it's due, however often it's asked for.
+        for _ in 0..100 {
+            waves.get(&p, stamp);
+            infos.get(&p, stamp);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(wave.failed.load(Ordering::Relaxed) && infos.get(&p, stamp).unwrap().is_none());
+        assert_eq!((paints(&wave_paints), paints(&info_paints)), (1, 1));
+        // Then the UI is woken, and asks.
+        until("woken for the next try", &|| paints(&wave_paints) == 2 && paints(&info_paints) == 2);
+        waves.get(&p, stamp);
+        until("the waveform", &|| waves.get(&p, stamp).read_frames() == Some(48_000));
+        until("the length", &|| infos.get(&p, stamp).flatten().is_some_and(|i| i.duration == Some(1.0)));
+        assert!(Arc::ptr_eq(&wave, &waves.get(&p, stamp)), "the same waveform, filled in");
+        // Not audio: final, and nobody is woken for it.
+        std::fs::write(&p, b"RIFF....WAVEnot really a wav file").unwrap();
+        let (n, m) = (paints(&wave_paints), paints(&info_paints));
+        let wave = waves.get(&p, (2, 2));
+        until("a waveform failed", &|| wave.done.load(Ordering::Acquire));
+        until("a length failed", &|| infos.get(&p, (2, 2)).is_some());
+        std::thread::sleep(Duration::from_millis(1300));
+        assert!(wave.failed.load(Ordering::Relaxed) && wave.retry.lock().is_none() && infos.state.lock().failed.is_empty());
+        assert!(paints(&wave_paints) <= n + 2 && paints(&info_paints) == m + 1, "woken for a file that can't be read as audio");
+        let _ = std::fs::remove_file(p);
+    }
+
     /// The finer level of a long file holds what's in the file, adds up to
     /// the overview, and survives a header that undercounts; a short file
     /// has none, and its overview is as it was.
@@ -670,6 +812,37 @@ mod tests {
         assert!(!s.done.contains_key(&p(9)));
         assert!(s.done.contains_key(&p(10)));
         assert!(s.done.contains_key(&p(INFO_CAP + 9)));
+    }
+
+    /// While a worker waits on a slow drive, the UI asking every frame must
+    /// not queue the same file again: all the workers hung on it, and each
+    /// one's failure doubled the time to the next try. (No worker threads
+    /// here: the test takes the job and answers it.)
+    #[test]
+    fn a_file_being_probed_is_not_queued_again() {
+        let c = InfoCache::new(0, Arc::new(|| {}));
+        let p = Path::new("/slow/a.wav");
+        for tries in 1..=3 {
+            c.get(p, (1, 1));
+            let (path, stamp) = c.state.lock().queue.pop_back().expect("asked for");
+            for _ in 0..100 {
+                c.get(p, (1, 1));
+            }
+            assert!(c.state.lock().queue.is_empty(), "queued again while a worker has it");
+            c.state.lock().finish(path, stamp, None, true);
+            assert_eq!(c.state.lock().failed[p].tries, tries);
+            assert!(matches!(c.get(p, (1, 1)), Some(None)));
+            assert!(c.state.lock().queue.is_empty(), "not before the next try is due");
+            c.state.lock().failed.get_mut(p).unwrap().next = Instant::now();
+        }
+        // Rewritten meanwhile: the new stamp is asked for once it's free.
+        c.get(p, (1, 1));
+        let (path, stamp) = c.state.lock().queue.pop_back().unwrap();
+        c.get(p, (2, 2));
+        assert!(c.state.lock().queue.is_empty());
+        c.state.lock().finish(path, stamp, Some(Info::default()), false);
+        assert!(c.get(p, (2, 2)).is_none());
+        assert_eq!(c.state.lock().queue.len(), 1);
     }
 
     /// B20: the peak count came from the header's frame count, so a FLAC

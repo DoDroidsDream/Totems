@@ -26,8 +26,9 @@ symphonia = { version = "0.6.1", features = ["all"] }
 # Native drag-and-drop of files out of the window (Windows only).
 [target.'cfg(windows)'.dependencies]
 drag = "2.1.1"
-# Lets Explorer come to the front when Ctrl+click opens a folder.
-windows-sys = { version = "0.61.2", features = ["Win32_UI_WindowsAndMessaging"] }
+# Lets Explorer come to the front when Ctrl+click opens a folder, and reads
+# old playlists in the Windows ANSI code page.
+windows-sys = { version = "0.61.2", features = ["Win32_Globalization", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 opt-level = 3
@@ -39,3 +40,11 @@ strip = true
 # Decoding in debug builds is painfully slow; optimise dependencies even in dev.
 [profile.dev.package."*"]
 opt-level = 3
+
+# Two fixes for Vorbis with more than two channels: see vendor/README.md.
+[patch.crates-io]
+symphonia-codec-vorbis = { path = "vendor/symphonia-codec-vorbis" }
+
+[[test]]
+name = "surround_vorbis"
+path = "vendor/surround_vorbis.rs"

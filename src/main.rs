@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions), not(test)), windows_subsystem = "windows")]
 
 mod app;
+mod config_backup;
 mod decode;
 mod dsp;
 mod fonts;

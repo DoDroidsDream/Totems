@@ -146,16 +146,28 @@ pub(crate) fn export_to(base: &Path, src: &Path, start: f64, end: f64) -> Result
         return Ok(out);
     }
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let tmp = out.with_extension("part");
+    let done = write_region(&tmp, &mut source, fmt, start, end)
+        .and_then(|()| std::fs::rename(&tmp, &out).map_err(|e| e.to_string()));
+    if let Err(e) = done {
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_dir(&dir); // only if empty
+        return Err(e);
+    }
+    Ok(out)
+}
 
+/// Decode `[start, end)` seconds of `source` into a WAV at `to`.
+fn write_region(to: &Path, source: &mut Source, fmt: Fmt, start: f64, end: f64) -> Result<(), String> {
+    let info = source.info.clone();
     let ch = info.channels;
     let mut remaining = ((end - start) * info.rate as f64).round() as u64;
     if start > 0.0 {
         source.seek(start)?;
     }
-    let tmp = out.with_extension("part");
-    let file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+    let file = std::fs::File::create(to).map_err(|e| e.to_string())?;
     let mut w = BufWriter::with_capacity(1 << 20, file);
-    write_header(&mut w, fmt, ch as u16, info.rate, 0).map_err(|e| e.to_string())?;
+    write_header(&mut w, fmt, ch as u16, info.speakers, info.rate, 0).map_err(|e| e.to_string())?;
     let mut buf = Vec::new();
     let mut frames = 0u64;
     let mut bytes = Vec::with_capacity(1 << 16);
@@ -179,18 +191,16 @@ pub(crate) fn export_to(base: &Path, src: &Path, start: f64, end: f64) -> Result
         frames += n as u64;
     }
     if frames == 0 {
-        drop(w);
-        let _ = std::fs::remove_file(&tmp);
-        let _ = std::fs::remove_dir(&dir); // only if empty
         return Err("The selection is past the end of the audio".into());
+    }
+    // Chunks start on even bytes.
+    if (frames * ch as u64 * fmt.bytes() as u64) % 2 == 1 {
+        w.write_all(&[0]).map_err(|e| e.to_string())?;
     }
     // Patch the sizes now that the length is known.
     let mut file = w.into_inner().map_err(|e| e.to_string())?;
     file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
-    write_header(&mut file, fmt, ch as u16, info.rate, frames).map_err(|e| e.to_string())?;
-    drop(file);
-    std::fs::rename(&tmp, &out).map_err(|e| e.to_string())?;
-    Ok(out)
+    write_header(&mut file, fmt, ch as u16, info.speakers, info.rate, frames).map_err(|e| e.to_string())
 }
 
 /// The longest prefix of `name` (whole characters) that is at most `max`
@@ -218,13 +228,16 @@ fn quant(s: f32, bits: u32) -> i32 {
 /// 16-bit mono/stereo, as the spec requires, up to the 18 channels its
 /// speaker mask can name; more channels get a plain header, which readers
 /// (symphonia included) accept where they reject mask bits past 18.
-fn write_header(w: &mut impl Write, fmt: Fmt, ch: u16, rate: u32, frames: u64) -> std::io::Result<()> {
+/// `speakers`: the source's channel mask, kept for more than two channels.
+/// Not if it's just the first `ch` speakers: symphonia says that of a file
+/// that names none, and the usual layout is a better guess.
+fn write_header(w: &mut impl Write, fmt: Fmt, ch: u16, speakers: Option<u32>, rate: u32, frames: u64) -> std::io::Result<()> {
     let bps = fmt.bytes();
     let block = ch * bps;
     let data = frames * block as u64;
     let extensible = (ch > 2 || fmt != Fmt::I16) && ch <= 18;
     let fmt_len: u32 = if extensible { 40 } else { 16 };
-    let riff = (4 + 8 + fmt_len as u64 + 8 + data).min(u32::MAX as u64) as u32;
+    let riff = (4 + 8 + fmt_len as u64 + 8 + data + data % 2).min(u32::MAX as u64) as u32;
     w.write_all(b"RIFF")?;
     w.write_all(&riff.to_le_bytes())?;
     w.write_all(b"WAVEfmt ")?;
@@ -248,6 +261,7 @@ fn write_header(w: &mut impl Write, fmt: Fmt, ch: u16, rate: u32, frames: u64) -
         let mask: u32 = match ch {
             1 => 0x4,
             2 => 0x3,
+            _ if let Some(m) = speakers.filter(|m| m.count_ones() == ch as u32 && *m != (1 << ch) - 1) => m,
             4 => 0x33,
             6 => 0x3F,
             8 => 0x63F,
@@ -280,7 +294,7 @@ mod tests {
     fn write_pcm(path: &Path, rate: u32, ch: u16, fmt: Fmt, samples: &[f32]) {
         let mut f = std::fs::File::create(path).unwrap();
         let frames = samples.len() as u64 / ch as u64;
-        write_header(&mut f, fmt, ch, rate, frames).unwrap();
+        write_header(&mut f, fmt, ch, None, rate, frames).unwrap();
         for &s in samples {
             match fmt {
                 Fmt::I16 => f.write_all(&quant(s, 16).to_le_bytes()[..2]).unwrap(),
@@ -325,6 +339,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// More than two channels keep the source's speakers: 5.0's fourth
+    /// channel (left surround) was labelled LFE.
+    #[test]
+    fn export_keeps_the_speakers() {
+        let dir = std::env::temp_dir().join(format!("totems-region-mask-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 5.0, 5.1 with side surrounds, quad, none stated.
+        for (ch, mask, want) in [(5u16, 0x37u32, 0x37), (6, 0x60F, 0x60F), (4, 0x33, 0x33), (4, 0, 0x33)] {
+            let p = dir.join(format!("src-{ch}-{mask:x}.wav"));
+            write_pcm(&p, 48000, ch, Fmt::I24, &vec![0.25; 4800 * ch as usize]);
+            let mut b = std::fs::read(&p).unwrap();
+            b[40..44].copy_from_slice(&mask.to_le_bytes());
+            std::fs::write(&p, b).unwrap();
+            let out = export_to(&dir.join("out"), &p, 0.0, 0.05).unwrap();
+            let got = u32::from_le_bytes(std::fs::read(&out).unwrap()[40..44].try_into().unwrap());
+            assert_eq!(got, want, "{ch} channels, mask {mask:#x}: exported {got:#x}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// RIFF chunks are padded to an even length, which the RIFF size counts
+    /// and the chunk's own doesn't: 24-bit mono with an odd frame count.
+    #[test]
+    fn odd_length_export_is_padded() {
+        let dir = std::env::temp_dir().join(format!("totems-region-pad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("mono.wav");
+        write_pcm(&p, 48000, 1, Fmt::I24, &(0..4800).map(|i| i as f32 / 8192.0).collect::<Vec<_>>());
+        for frames in [101usize, 102] {
+            let out = export_to(&dir.join("out"), &p, 0.0, frames as f64 / 48000.0).unwrap();
+            let b = std::fs::read(&out).unwrap();
+            let size = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+            let data = b.windows(4).position(|w| w == b"data").unwrap();
+            assert_eq!(size(data + 4), frames * 3);
+            assert_eq!((b.len() % 2, size(4) + 8), (0, b.len()), "{frames} frames");
+            assert_eq!(decode_all(&out).1.len(), frames);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// B21: exports of 19-26 channels set channel-mask bits symphonia (and
     /// other readers) reject, so Totems couldn't reopen its own file.
     #[test]
@@ -357,6 +411,8 @@ mod tests {
         assert!(export_to(&dir.join("out"), &cut, 0.1, 0.6).is_err(), "range past the real data wrote an empty WAV");
         let leftovers: Vec<_> = walk(&dir.join("out"));
         assert!(leftovers.is_empty(), "files left behind: {leftovers:?}");
+        let folders = std::fs::read_dir(dir.join("out")).map_or(0, |d| d.count());
+        assert_eq!(folders, 0, "empty folders left behind");
         let _ = std::fs::remove_dir_all(dir);
     }
 

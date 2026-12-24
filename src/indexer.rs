@@ -48,6 +48,11 @@ pub struct Scope {
     pub off: Vec<PathBuf>,
     /// Every listed folder: (key as `lower_key` makes it, on).
     keys: Vec<(String, bool)>,
+    /// Folders inside a root that its walk never enters: links, and the
+    /// names `skip_dir` leaves out. Only the ones that matter are known,
+    /// those with a listed folder or a playlist's file at or below them
+    /// (`cut_off`).
+    cuts: Vec<(String, PathBuf)>,
 }
 
 impl Scope {
@@ -70,7 +75,7 @@ impl Scope {
     /// The lists as given.
     fn raw(on: Vec<PathBuf>, off: Vec<PathBuf>) -> Scope {
         let keys = on.iter().map(|r| (lower_key(r), true)).chain(off.iter().map(|r| (lower_key(r), false))).collect();
-        Scope { on, off, keys }
+        Scope { on, off, keys, cuts: Vec::new() }
     }
 
     /// Every listed folder, on or off: a walk stops at each one inside it.
@@ -83,9 +88,32 @@ impl Scope {
         self.keys.iter().filter(|(k, _)| under(key, k)).map(|(k, on)| (k.len(), *on)).max()
     }
 
-    /// Is the folder `key` (lower-cased, `/`, no trailing one) indexed?
+    /// Is the folder `key` (lower-cased, `/`, no trailing one) indexed: does
+    /// it go with a folder that's on, whose walk isn't known to stop short
+    /// of it?
     fn covers(&self, key: &str) -> bool {
-        self.owner(key).is_some_and(|(_, on)| on)
+        self.owner(key).is_some_and(|(len, on)| on && !self.cuts.iter().any(|(c, _)| c.len() > len && under(key, c)))
+    }
+
+    /// Find where the walks stop on the way to each of `folders` (a link, or
+    /// a name `skip_dir` leaves out), and check again the places known. By
+    /// its path alone, a junction to another drive counted as in its root:
+    /// added to the folders it was never scanned, taken off again its files
+    /// stayed.
+    fn cut_off(&mut self, folders: &[PathBuf]) {
+        let known = std::mem::take(&mut self.cuts);
+        let mut seen: HashMap<&Path, bool> = HashMap::new();
+        for p in known.iter().map(|(_, p)| p).chain(folders) {
+            let Some((len, true)) = self.owner(&lower_key(p)) else { continue };
+            let below: Vec<&Path> = p.ancestors().take_while(|a| lower_key(a).len() > len).collect();
+            let stop = below.into_iter().rev().find(|a| *seen.entry(a).or_insert_with(|| never_walked(a)));
+            if let Some(a) = stop {
+                let k = lower_key(a);
+                if !self.cuts.iter().any(|(c, _)| *c == k) {
+                    self.cuts.push((k, a.to_path_buf()));
+                }
+            }
+        }
     }
 
     fn same(&self, other: &Scope) -> bool {
@@ -103,11 +131,16 @@ impl Scope {
     /// for until they are in: `want` with those folders off. Everything
     /// else `want` covers, `self` covered too.
     fn toward(&self, want: &Scope) -> (Scope, Vec<PathBuf>) {
+        let (mut old, mut want) = (self.clone(), want.clone());
+        let listed: Vec<PathBuf> = self.listed().into_iter().chain(want.listed()).collect();
+        want.cuts = self.cuts.clone();
+        old.cut_off(&listed);
+        want.cut_off(&listed);
         // On now and not covered before; or off before and covered now
         // (ticked again, or taken off the list inside a folder that's on).
         let mut trees: Vec<(String, PathBuf)> = Vec::new();
-        let new = want.on.iter().filter(|n| !self.covers(&lower_key(n)));
-        let back = self.off.iter().filter(|o| want.covers(&lower_key(o)));
+        let new = want.on.iter().filter(|n| !old.covers(&lower_key(n)));
+        let back = old.off.iter().filter(|o| want.covers(&lower_key(o)));
         for t in new.chain(back) {
             let k = lower_key(t);
             if !trees.iter().any(|(have, _)| *have == k) {
@@ -123,7 +156,8 @@ impl Scope {
         let pending = |p: &PathBuf| trees.iter().any(|(k, _)| *k == lower_key(p));
         let on = want.on.iter().filter(|r| !pending(r)).cloned().collect();
         let off = want.off.iter().cloned().chain(trees.iter().map(|(_, t)| t.clone())).collect();
-        (Scope::raw(on, off), trees.into_iter().map(|(_, t)| t).collect())
+        let mid = Scope { cuts: want.cuts.clone(), ..Scope::raw(on, off) };
+        (mid, trees.into_iter().map(|(_, t)| t).collect())
     }
 }
 
@@ -317,6 +351,14 @@ pub fn is_nested_root(p: &Path, name: &str, nested: &[(String, String)]) -> bool
     nested.iter().any(|(last, key)| *last == n && lower_key(p) == *key)
 }
 
+/// Does the walk of the folder above leave `p` out (see `walk_dir`)?
+fn never_walked(p: &Path) -> bool {
+    let (Some(parent), Some(name)) = (p.parent(), p.file_name()) else { return false };
+    name.to_str().is_none_or(|n| crate::index::skip_dir(n, parent))
+        || is_own(p)
+        || std::fs::symlink_metadata(p).is_ok_and(|md| md.is_symlink())
+}
+
 /// Totems' own folders (index cache, region exports): never indexed, by
 /// full scans or live updates alike (B40).
 pub fn own_dirs() -> &'static [String] {
@@ -436,7 +478,8 @@ impl Indexer {
             first_change: None,
         };
         let mut watcher: Option<notify::RecommendedWatcher> = None;
-        let mut watched: Vec<PathBuf> = Vec::new();
+        let mut watched: Vec<(PathBuf, notify::RecursiveMode)> = Vec::new();
+        let watch_keys = RootKeys::default();
         // Roots that don't exist (deleted, drive unplugged): polled, and
         // rescanned and watched again when they come back.
         let mut missing: Vec<PathBuf> = Vec::new();
@@ -454,29 +497,29 @@ impl Indexer {
             // scan. What is no longer wanted goes now; what is newly wanted
             // (`trees`) is scanned below and merged in.
             let mut trees: Vec<PathBuf> = Vec::new();
-            if let Some((mid, t)) = have.as_ref().filter(|h| !h.same(&inbox.want)).map(|h| h.toward(&inbox.want)) {
+            if let Some((mut mid, t)) = have.as_ref().filter(|h| !h.same(&inbox.want)).map(|h| h.toward(&inbox.want)) {
                 // Watch before scanning, and keep the watches that stay.
-                rewatch(&mut watcher, &mut watched, &inbox.want.on, &tx);
+                rewatch(&mut watcher, &mut watched, watches(&inbox.want.on), &watch_keys, &tx);
                 missing = inbox.want.on.iter().filter(|r| !r.exists()).cloned().collect();
                 if let Some(cur) = self.index()
-                    && let Some(ix) = with_extras(&cur, &mid, &inbox.extras)
+                    && let Some(ix) = keep_extras(&cur, &mut mid, &inbox.extras)
                 {
                     self.publish(ix, &mid, &repaint);
                 }
                 inbox.extras_new = false;
-                have = Some(if t.is_empty() { inbox.want.clone() } else { mid });
+                have = Some(if t.is_empty() { Scope { cuts: mid.cuts, ..inbox.want.clone() } } else { mid });
                 trees = t;
                 save.soon(Instant::now());
             }
 
             if inbox.need_scan {
                 inbox.need_scan = false;
-                let scope = inbox.want.clone();
+                let mut scope = inbox.want.clone();
                 self.scan_started(&repaint);
                 // Watch before scanning: changes made during a long first
                 // scan queue up and are applied once it's done.
-                watcher = start_watcher(&scope.on, tx.clone());
-                watched = scope.on.clone();
+                watcher = start_watcher(&watches(&scope.on), &watch_keys, tx.clone());
+                watched = watches(&scope.on);
                 missing = scope.on.iter().filter(|r| !r.exists()).cloned().collect();
                 let listed = scope.listed();
                 let mut sink = ScanSink::default();
@@ -516,7 +559,7 @@ impl Indexer {
                 let ix = Index::build(sink.dirs, sink.entries);
                 save.changed(Instant::now());
                 self.write_cache(&ix, &scope, &mut save, &repaint);
-                let ix = with_extras(&ix, &scope, &inbox.extras).unwrap_or(ix);
+                let ix = keep_extras(&ix, &mut scope, &inbox.extras).unwrap_or(ix);
                 self.publish(ix, &scope, &repaint);
                 inbox.extras_new = false;
                 have = Some(scope);
@@ -524,7 +567,8 @@ impl Indexer {
                 repaint();
             } else if let Some(mid) = have.clone().filter(|_| !trees.is_empty()) {
                 self.scan_started(&repaint);
-                let listed = inbox.want.listed();
+                let mut scope = Scope { cuts: mid.cuts.clone(), ..inbox.want.clone() };
+                let listed = scope.listed();
                 let mut sink = ScanSink::default();
                 let mut cancelled = false;
                 for t in &trees {
@@ -556,17 +600,17 @@ impl Indexer {
                         .iter()
                         .map(|d| {
                             let d = d.trim_end_matches('/');
-                            !mid.covers(d) && inbox.want.covers(d)
+                            !mid.covers(d) && scope.covers(d)
                         })
                         .collect();
                     let ScanSink { dirs, entries, .. } = sink;
                     let add = entries.into_iter().map(|e| (dirs[e.dir as usize].clone(), e)).collect();
                     let ix = cur.with_changes(|i| stale[cur.dir[i] as usize], add);
-                    let ix = with_extras(&ix, &inbox.want, &inbox.extras).unwrap_or(ix);
-                    self.publish(ix, &inbox.want, &repaint);
+                    let ix = keep_extras(&ix, &mut scope, &inbox.extras).unwrap_or(ix);
+                    self.publish(ix, &scope, &repaint);
                 }
                 inbox.extras_new = false;
-                have = Some(inbox.want.clone());
+                have = Some(scope);
                 save.soon(Instant::now());
                 repaint();
             }
@@ -595,11 +639,11 @@ impl Indexer {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
-            let Some(scope) = have.as_ref().filter(|h| !inbox.need_scan && h.same(&inbox.want)) else { continue };
+            let Some(scope) = have.as_mut().filter(|h| !inbox.need_scan && h.same(&inbox.want)) else { continue };
             if inbox.extras_new {
                 inbox.extras_new = false;
                 if let Some(cur) = self.index()
-                    && let Some(ix) = with_extras(&cur, scope, &inbox.extras)
+                    && let Some(ix) = keep_extras(&cur, scope, &inbox.extras)
                 {
                     self.publish(ix, scope, &repaint);
                 }
@@ -607,8 +651,8 @@ impl Indexer {
             let back: Vec<PathBuf> = missing.iter().filter(|r| r.exists()).cloned().collect();
             if !back.is_empty() {
                 missing.retain(|r| !back.contains(r));
-                watcher = start_watcher(&scope.on, tx.clone());
-                watched = scope.on.clone();
+                watcher = start_watcher(&watches(&scope.on), &watch_keys, tx.clone());
+                watched = watches(&scope.on);
                 inbox.first_change = Some(Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now)); // apply now
                 inbox.changes.extend(back.into_iter().map(|r| (r, true)));
             }
@@ -617,7 +661,8 @@ impl Indexer {
             if !inbox.changes.is_empty() && (quiet || overdue) {
                 inbox.first_change = None;
                 let batch: Vec<(PathBuf, bool)> = inbox.changes.drain().collect();
-                if batch.iter().any(|(_, structural)| *structural) {
+                let structural = batch.iter().any(|(_, structural)| *structural);
+                if structural {
                     // A root deleted (or its drive unplugged) is polled until
                     // it comes back; its watch is dead.
                     for r in &scope.on {
@@ -625,10 +670,27 @@ impl Indexer {
                             missing.push(r.clone());
                         }
                     }
+                    // A root renamed away took its watch along: what is
+                    // there now needs one of its own, before it's scanned.
+                    if let Some(w) = &mut watcher {
+                        let moved: HashSet<String> = batch.iter().filter(|(_, s)| *s).map(|(p, _)| lower_key(p)).collect();
+                        for r in scope.on.iter().filter(|r| moved.contains(&lower_key(r))) {
+                            let _ = w.unwatch(r);
+                            let _ = w.watch(r, notify::RecursiveMode::Recursive);
+                        }
+                    }
+                    // A link may be a plain folder by now: as long as it
+                    // counts as a link, its files are hidden from searches.
+                    if !scope.cuts.is_empty() {
+                        scope.cut_off(&[]);
+                    }
                 }
                 if let Some(cur) = self.index()
-                    && let Some(ix) = apply_changes_in(&cur, &batch, scope)
+                    && let Some(mut ix) = apply_changes_in(&cur, &batch, scope)
                 {
+                    if structural {
+                        ix = restore_extras(&cur, ix, scope, &inbox.extras);
+                    }
                     self.publish(ix, scope, &repaint);
                     save.changed(Instant::now());
                 }
@@ -645,25 +707,71 @@ impl Indexer {
     }
 }
 
-/// Watch `roots`, keeping the watches that stay: a new watcher misses what
-/// happens between the old one going and it starting, and after a change to
-/// the folders no full scan follows to pick that up.
-fn rewatch(w: &mut Option<notify::RecommendedWatcher>, watched: &mut Vec<PathBuf>, roots: &[PathBuf], tx: &Sender<Cmd>) {
-    match w {
-        Some(w) => {
-            for r in watched.iter().filter(|r| !roots.contains(r)) {
-                let _ = w.unwatch(r);
-            }
-            for r in roots.iter().filter(|r| !watched.contains(r)) {
-                let _ = w.watch(r, notify::RecursiveMode::Recursive);
-            }
+/// What to watch for `roots`: each with everything in it, and the folder it
+/// is in by itself (unless a root covers that too): a root renamed away, or
+/// another folder put in its place, is news only there.
+fn watches(roots: &[PathBuf]) -> Vec<(PathBuf, notify::RecursiveMode)> {
+    use notify::RecursiveMode::{NonRecursive, Recursive};
+    let keys: Vec<String> = roots.iter().map(|r| lower_key(r)).collect();
+    let mut out: Vec<(PathBuf, notify::RecursiveMode)> = roots.iter().map(|r| (r.clone(), Recursive)).collect();
+    let mut above: HashSet<String> = HashSet::new();
+    for p in roots.iter().filter_map(|r| r.parent()) {
+        let k = lower_key(p);
+        if !keys.iter().any(|r| under(&k, r)) && above.insert(k) {
+            out.push((p.to_path_buf(), NonRecursive));
         }
-        None => *w = start_watcher(roots, tx.clone()),
     }
-    *watched = roots.to_vec();
+    out
 }
 
-fn start_watcher(roots: &[PathBuf], tx: Sender<Cmd>) -> Option<notify::RecommendedWatcher> {
+/// Watch `want`, keeping the watches that stay: a new watcher misses what
+/// happens between the old one going and it starting, and after a change to
+/// the folders no full scan follows to pick that up.
+fn rewatch(
+    w: &mut Option<notify::RecommendedWatcher>,
+    watched: &mut Vec<(PathBuf, notify::RecursiveMode)>,
+    want: Vec<(PathBuf, notify::RecursiveMode)>,
+    keys: &RootKeys,
+    tx: &Sender<Cmd>,
+) {
+    match w {
+        Some(w) => {
+            *keys.write() = root_keys(&want);
+            // New ones first: a folder that was in a watched one and is now
+            // watched by itself is never without. A folder has one watch,
+            // so one that changes its mode has to go before it comes.
+            let (again, new): (Vec<_>, Vec<_>) =
+                want.iter().filter(|x| !watched.contains(x)).partition(|x| watched.iter().any(|o| o.0 == x.0));
+            for x in new {
+                let _ = w.watch(&x.0, x.1);
+            }
+            for x in watched.iter().filter(|x| !want.contains(x)) {
+                let _ = w.unwatch(&x.0);
+            }
+            for x in again {
+                let _ = w.watch(&x.0, x.1);
+            }
+        }
+        None => *w = start_watcher(&want, keys, tx.clone()),
+    }
+    *watched = want;
+}
+
+/// The roots being watched, as `lower_key` makes them: shared with the
+/// watcher's callback, which outlives a change to the folders (`rewatch`).
+type RootKeys = Arc<RwLock<Vec<String>>>;
+
+fn root_keys(watches: &[(PathBuf, notify::RecursiveMode)]) -> Vec<String> {
+    watches.iter().filter(|(_, m)| *m == notify::RecursiveMode::Recursive).map(|(p, _)| lower_key(p)).collect()
+}
+
+fn start_watcher(
+    watches: &[(PathBuf, notify::RecursiveMode)],
+    keys: &RootKeys,
+    tx: Sender<Cmd>,
+) -> Option<notify::RecommendedWatcher> {
+    *keys.write() = root_keys(watches);
+    let keys = keys.clone();
     let mut w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         let Ok(ev) = res else { return };
         use notify::EventKind as K;
@@ -679,6 +787,16 @@ fn start_watcher(roots: &[PathBuf], tx: Sender<Cmd>) -> Option<notify::Recommend
         let paths: Vec<(PathBuf, bool)> = ev
             .paths
             .into_iter()
+            // A changed file that isn't audio is nothing to the index:
+            // don't wake up.
+            .filter(|p| structural || p.file_name().and_then(|n| n.to_str()).and_then(audio_ext_id).is_some())
+            // Nor is what lies beside a root, in the folder watched for the
+            // root's own sake: a busy one (Downloads) held up real changes,
+            // which wait for a quiet moment.
+            .filter(|p| {
+                let l = lower_key(p);
+                keys.read().iter().any(|r| under(&l, r))
+            })
             .filter(|p| !is_own(p))
             .map(|p| (p, structural))
             .collect();
@@ -687,8 +805,8 @@ fn start_watcher(roots: &[PathBuf], tx: Sender<Cmd>) -> Option<notify::Recommend
         }
     })
     .ok()?;
-    for r in roots {
-        let _ = w.watch(r, notify::RecursiveMode::Recursive);
+    for (p, mode) in watches {
+        let _ = w.watch(p, *mode);
     }
     Some(w)
 }
@@ -768,12 +886,39 @@ fn outside_dirs(ix: &Index, scope: &Scope) -> Vec<bool> {
     if v.iter().any(|&o| o) { v } else { Vec::new() }
 }
 
+/// `with_extras`, after a look at why a playlist's file isn't in the index:
+/// it may be inside a root but where the walk never gets (behind a junction,
+/// under `Installer`). Such a file is outside the scope like any other.
+/// Files the index has cost a lookup, not a trip to the disk.
+fn keep_extras(ix: &Index, scope: &mut Scope, extras: &[PathBuf]) -> Option<Index> {
+    let lost: HashSet<&Path> = extras.iter().filter(|p| ix.find(p).is_none()).filter_map(|p| p.parent()).collect();
+    scope.cut_off(&lost.into_iter().map(Path::to_path_buf).collect::<Vec<_>>());
+    with_extras(ix, scope, extras)
+}
+
+/// `ix`, made from `cur` by a live batch, with the playlists' files back in
+/// it that a rescanned folder took along (its walk doesn't come to them).
+/// Only those are looked for on disk, and mostly there are none: a playlist
+/// may name files on a drive that can't be reached, where each look waits
+/// for a time-out, and live updates with it.
+fn restore_extras(cur: &Index, mut ix: Index, scope: &mut Scope, extras: &[PathBuf]) -> Index {
+    let lost = cur.has_outside() && (0..cur.len()).any(|i| cur.is_outside(i) && ix.find(&cur.full_path(i)).is_none());
+    if !lost {
+        return ix;
+    }
+    // The ones still in `ix` too: `with_extras` drops what isn't named.
+    let held: Vec<PathBuf> = extras.iter().filter(|p| cur.find(p).is_some_and(|i| cur.is_outside(i))).cloned().collect();
+    ix.outside = outside_dirs(&ix, scope);
+    keep_extras(&ix, scope, &held).unwrap_or(ix)
+}
+
 /// `ix` with the playlists' files outside the scope (`extras`) in it, and
 /// no other outside files: None if it already is, marks included (so this
 /// is also how a folder that was switched off leaves the index). New ones are stat'ed (a
 /// file that isn't there is left out: the playlist shows it as missing).
-/// Only full scans, cache loads and playlist changes call this; live
-/// updates never touch outside files, so they keep them.
+/// Full scans, folder changes and playlist changes call this with every
+/// playlist's files; live updates only when a rescanned folder took outside
+/// files along, and only with the ones the index had (`restore_extras`).
 fn with_extras(ix: &Index, scope: &Scope, extras: &[PathBuf]) -> Option<Index> {
     let inside = |dir: &str| scope.covers(dir);
     // Wanted: path key → path, and the folders they are in.
@@ -907,7 +1052,9 @@ fn apply_changes_in(ix: &Index, paths: &[(PathBuf, bool)], scope: &Scope) -> Opt
         if in_skipped(p, &roots[ri]) || is_own(p) {
             continue;
         }
-        if !scope.covers(&key) {
+        // By the lists alone: a link known to cut the walk short may be a
+        // plain folder by now.
+        if !scope.owner(&key).is_some_and(|(_, on)| on) {
             // In a folder that's switched off, or that folder itself:
             // nothing of its own is indexed. If it's gone, so are the roots
             // inside it.
@@ -916,7 +1063,10 @@ fn apply_changes_in(ix: &Index, paths: &[(PathBuf, bool)], scope: &Scope) -> Opt
             }
             continue;
         }
-        match spelling.metadata(p) {
+        // A root may be a link (a junction to another drive): its walk goes
+        // in, so what counts is what it leads to.
+        let found = if is_root { std::fs::metadata(p).map(|md| (p.clone(), md)) } else { spelling.metadata(p) };
+        match found {
             Ok((p, md)) if md.is_file() => {
                 if !is_audio {
                     continue;
@@ -2230,3 +2380,7 @@ mod scope_tests {
         assert_eq!(got, Some(vec!["keep.wav".to_string()]));
     }
 }
+
+#[cfg(test)]
+#[path = "indexer_edge_tests.rs"]
+mod edge_tests;

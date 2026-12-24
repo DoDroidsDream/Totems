@@ -6,10 +6,17 @@
 //! background thread does every read and write, in order, so a reload
 //! always sees the writes queued before it and the UI never waits on a
 //! slow (synced) folder.
+//!
+//! No playlist is lost to a file or folder that can't be used for a moment:
+//! one that can't be read keeps the copy in memory (`Playlists::keep`), one
+//! that can't be written is tried again, and a file that was never read is
+//! never written over (`Io`).
 
-use crossbeam_channel::{Receiver, Sender};
-use std::path::{Path, PathBuf};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Playlist {
@@ -44,6 +51,12 @@ pub fn clean_name(s: &str) -> String {
     s.trim().trim_end_matches('.').trim().to_string()
 }
 
+/// Playlists are called the same if this is the same: case and spaces at
+/// the ends don't count (`Kicks .m3u8` is `pl:kicks`).
+fn name_key(name: &str) -> String {
+    crate::index::lower(name.trim())
+}
+
 /// The paths in an M3U / M3U8 file: comments (`#…`) and blank lines
 /// skipped, relative paths taken from the playlist's folder.
 pub fn parse_m3u(text: &str, base: &Path) -> Vec<PathBuf> {
@@ -53,9 +66,27 @@ pub fn parse_m3u(text: &str, base: &Path) -> Vec<PathBuf> {
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(|l| {
             let p = PathBuf::from(l);
-            if p.is_absolute() || l.starts_with(['\\', '/']) { p } else { base.join(p) }
+            if p.is_absolute() || l.starts_with(['\\', '/']) {
+                if p.components().any(|c| c == Component::ParentDir) { without_dots(&p) } else { p }
+            } else {
+                without_dots(&base.join(p))
+            }
         })
         .collect()
+}
+
+/// `.` and `..` worked out by name alone, as Windows does: the index has no
+/// path with either in it.
+fn without_dots(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => _ = out.pop(),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 pub fn to_m3u(paths: &[PathBuf]) -> String {
@@ -67,39 +98,201 @@ pub fn to_m3u(paths: &[PathBuf]) -> String {
     s
 }
 
+const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
+
+/// A playlist file's text, and whether all of it could be read: UTF-8,
+/// UTF-16 with its mark (Notepad's "Unicode"), or (an old `.m3u`) the
+/// Windows ANSI code page.
+fn decode(bytes: &[u8]) -> (String, bool) {
+    let units = |two: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = bytes[2..].chunks_exact(2).map(|b| two([b[0], b[1]])).collect();
+        match String::from_utf16(&units) {
+            Ok(text) => (text, bytes.len().is_multiple_of(2)),
+            Err(_) => (String::from_utf16_lossy(&units), false),
+        }
+    };
+    if bytes.starts_with(&[0xff, 0xfe]) {
+        return units(u16::from_le_bytes);
+    }
+    if bytes.starts_with(&[0xfe, 0xff]) {
+        return units(u16::from_be_bytes);
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => (text.to_string(), true),
+        Err(_) => ansi::decode(bytes),
+    }
+}
+
+/// `text` as it's written over a file holding `old`: UTF-8, with a mark if
+/// that one has any. One in the ANSI code page stays so if all of `text`
+/// reads back from it unchanged.
+fn encode(text: &str, old: &[u8]) -> Vec<u8> {
+    if [UTF8_BOM, &[0xff, 0xfe], &[0xfe, 0xff]].iter().any(|bom| old.starts_with(bom)) {
+        return [UTF8_BOM, text.as_bytes()].concat();
+    }
+    if std::str::from_utf8(old).is_err()
+        && let Some(bytes) = ansi::encode(text)
+        && decode(&bytes).0 == text
+    {
+        return bytes;
+    }
+    text.as_bytes().to_vec()
+}
+
+#[cfg(windows)]
+mod ansi {
+    use windows_sys::Win32::Globalization::{CP_ACP, MB_ERR_INVALID_CHARS, MultiByteToWideChar, WideCharToMultiByte};
+
+    pub fn decode(bytes: &[u8]) -> (String, bool) {
+        decode_from(CP_ACP, bytes)
+    }
+
+    /// The text, and whether every byte of it meant something. Windows is
+    /// asked, not the text: what it puts for the others depends on the code
+    /// page (`・` in the Japanese one).
+    pub fn decode_from(page: u32, bytes: &[u8]) -> (String, bool) {
+        let Ok(n) = i32::try_from(bytes.len()) else { return (String::from_utf8_lossy(bytes).into_owned(), false) };
+        // One UTF-16 unit a byte is the most there can be.
+        let mut wide = vec![0u16; bytes.len()];
+        for flags in [MB_ERR_INVALID_CHARS, 0] {
+            // SAFETY: both buffers are as long as we say.
+            let got = unsafe { MultiByteToWideChar(page, flags, bytes.as_ptr(), n, wide.as_mut_ptr(), n) };
+            if got > 0 {
+                return (String::from_utf16_lossy(&wide[..got as usize]), flags != 0);
+            }
+        }
+        (String::new(), bytes.is_empty())
+    }
+
+    /// None: too long. Characters the code page hasn't got become others.
+    pub fn encode(text: &str) -> Option<Vec<u8>> {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let n = i32::try_from(wide.len()).ok()?;
+        let mut bytes = vec![0u8; wide.len().checked_mul(4)?];
+        let room = i32::try_from(bytes.len()).ok()?;
+        // SAFETY: both buffers are as long as we say; the last two may be null.
+        let got = unsafe { WideCharToMultiByte(CP_ACP, 0, wide.as_ptr(), n, bytes.as_mut_ptr(), room, std::ptr::null(), std::ptr::null_mut()) };
+        bytes.truncate(got.max(0) as usize);
+        Some(bytes)
+    }
+}
+
+/// No such code page elsewhere: Latin-1, which any bytes survive.
+#[cfg(not(windows))]
+mod ansi {
+    pub fn decode(bytes: &[u8]) -> (String, bool) {
+        (bytes.iter().map(|&b| b as char).collect(), true)
+    }
+
+    pub fn encode(text: &str) -> Option<Vec<u8>> {
+        text.chars().map(|c| u8::try_from(c).ok()).collect()
+    }
+}
+
+/// What a read of the folder found.
+#[derive(Debug)]
+pub struct Loaded {
+    pub pls: Playlists,
+    /// Playlist files that are there but couldn't be read (a sync client
+    /// has them open, or they're online only and there's no network).
+    pub unread: Vec<PathBuf>,
+    /// To give back with `Io::accept` if these playlists are taken in.
+    pub seen: Seen,
+}
+
+/// The files a read of the folder saw. A save may replace them only once the
+/// UI has taken that read in: it drops some, and what it never showed isn't
+/// its to write over.
+#[derive(Debug, Default)]
+pub struct Seen {
+    dir: PathBuf,
+    read: Vec<PathBuf>,
+    /// There, but not read: as before.
+    unread: Vec<PathBuf>,
+    /// Files with something in them that couldn't be made out: shown, but
+    /// never saved, or that would be gone for good.
+    unclear: Vec<PathBuf>,
+}
+
+impl Seen {
+    /// `dir` with no playlist in it that the UI shows.
+    pub fn nothing(dir: PathBuf) -> Seen {
+        Seen { dir, ..Default::default() }
+    }
+
+    /// Files that couldn't be read and that the UI has no copy of either
+    /// (`Playlists::keep`): not shown, so not its to write over.
+    pub fn forget(&mut self, lost: &[PathBuf]) {
+        self.unread.retain(|f| !lost.contains(f));
+    }
+}
+
 impl Playlists {
-    /// Every `.m3u8` / `.m3u` in `dir`. A missing folder is no playlists.
-    pub fn load(dir: &Path) -> Playlists {
-        let mut lists = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(dir) {
-            for e in rd.flatten() {
-                let file = e.path();
-                let ext = file.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
-                if ext != "m3u8" && ext != "m3u" {
-                    continue;
+    /// Every `.m3u8` / `.m3u` in `dir`. An error: the folder can't be read.
+    pub fn load(dir: &Path) -> std::io::Result<Loaded> {
+        let (mut lists, mut unread, mut unclear) = (Vec::new(), Vec::new(), Vec::new());
+        for e in std::fs::read_dir(dir)? {
+            let file = e?.path();
+            let ext = file.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
+            if ext != "m3u8" && ext != "m3u" {
+                continue;
+            }
+            match std::fs::read(&file) {
+                Ok(bytes) => {
+                    let (text, whole) = decode(&bytes);
+                    if !whole {
+                        unclear.push(file.clone());
+                    }
+                    lists.push(Playlist::new(file, parse_m3u(&text, dir)));
                 }
-                let Some(name) = file.file_stem().map(|s| s.to_string_lossy().into_owned()) else { continue };
-                let Ok(bytes) = std::fs::read(&file) else { continue };
-                let paths = parse_m3u(&String::from_utf8_lossy(&bytes), dir);
-                lists.push(Playlist { name, file, paths });
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {} // just deleted
+                Err(_) => unread.push(file),
             }
         }
         let mut pls = Playlists { dir: dir.to_path_buf(), lists };
-        pls.sort();
-        // `a.m3u` and `a.m3u8` side by side: keep the first only, so a name
-        // means one playlist.
-        pls.lists.dedup_by(|a, b| crate::index::lower(&a.name) == crate::index::lower(&b.name));
-        pls
+        pls.tidy();
+        let read = pls.lists.iter().map(|l| l.file.clone()).collect();
+        let seen = Seen { dir: dir.to_path_buf(), read, unread: unread.clone(), unclear };
+        Ok(Loaded { pls, unread, seen })
+    }
+
+    /// Sorted, each name once: of `a.m3u` and `a.m3u8` side by side the
+    /// first only, so a name means one playlist.
+    fn tidy(&mut self) {
+        self.sort();
+        self.lists.dedup_by(|a, b| name_key(&a.name) == name_key(&b.name));
+    }
+
+    /// Put `list` in, in place of the one from the same file.
+    fn put(&mut self, list: Playlist) {
+        self.lists.retain(|l| l.file != list.file);
+        self.lists.push(list);
+        self.tidy();
+    }
+
+    /// Take the lists of files that couldn't be read from `old`, the copy in
+    /// memory. Returns the files it hasn't got either.
+    pub fn keep(&mut self, old: &Playlists, unread: Vec<PathBuf>) -> Vec<PathBuf> {
+        unread
+            .into_iter()
+            .filter(|f| match old.lists.iter().find(|l| l.file == *f) {
+                Some(l) => {
+                    self.put(l.clone());
+                    false
+                }
+                None => true,
+            })
+            .collect()
     }
 
     fn sort(&mut self) {
-        self.lists.sort_by_cached_key(|l| (crate::index::lower(&l.name), l.file.clone()));
+        self.lists.sort_by_cached_key(Playlist::sort_key);
     }
 
     /// The playlist called `name`, ignoring case.
     pub fn position(&self, name: &str) -> Option<usize> {
-        let n = crate::index::lower(name.trim());
-        self.lists.iter().position(|l| crate::index::lower(&l.name) == n)
+        let n = name_key(name);
+        self.lists.iter().position(|l| name_key(&l.name) == n)
     }
 
     pub fn get(&self, name: &str) -> Option<&Playlist> {
@@ -112,9 +305,10 @@ impl Playlists {
             Some(i) => i,
             None => {
                 let file = self.dir.join(format!("{name}.m3u8"));
-                self.lists.push(Playlist { name: name.to_string(), file, paths: Vec::new() });
-                self.sort();
-                self.position(name).expect("just added")
+                let new = Playlist { name: name.to_string(), file, paths: Vec::new() };
+                let at = self.lists.partition_point(|l| l.sort_key() < new.sort_key());
+                self.lists.insert(at, new);
+                at
             }
         };
         &mut self.lists[i]
@@ -134,6 +328,15 @@ impl Playlists {
 }
 
 impl Playlist {
+    fn new(file: PathBuf, paths: Vec<PathBuf>) -> Playlist {
+        let name = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        Playlist { name, file, paths }
+    }
+
+    fn sort_key(&self) -> (String, PathBuf) {
+        (name_key(&self.name), self.file.clone())
+    }
+
     /// Append paths not already in the list. Returns how many were added.
     pub fn add(&mut self, paths: impl IntoIterator<Item = PathBuf>) -> usize {
         let mut have: std::collections::HashSet<String> = self.paths.iter().map(|p| key(p)).collect();
@@ -166,17 +369,100 @@ enum Job {
     /// Read the folder; the tag comes back with the result.
     Load(PathBuf, u64),
     Save(PathBuf, String),
+    Accept(Seen),
 }
 
 pub enum Done {
-    Loaded(u64, Arc<Playlists>),
+    Loaded(u64, Loaded),
+    /// The folder isn't there, but the one it would be in is.
+    NoFolder(u64),
+    /// The folder couldn't be read (its drive may be unplugged).
+    NotLoaded(u64, std::io::Error),
+    /// Not saved, for now: it's tried again.
     Failed(String),
+    /// Not saved: the file there already is one we never read, or not all of
+    /// it (the words for that).
+    Exists(PathBuf, &'static str),
 }
+
+/// How long until a failed save is tried again.
+const RETRY: Duration = Duration::from_secs(2);
 
 /// The playlist reader/writer thread.
 pub struct Io {
     tx: Sender<Job>,
     pub rx: Receiver<Done>,
+}
+
+/// The thread's own state.
+#[derive(Default)]
+struct Files {
+    /// The files a save may replace: written here, or read and shown.
+    known: HashSet<PathBuf>,
+    /// Those of them written since the last load, which can't have seen them.
+    written: Vec<PathBuf>,
+    /// The ones it mayn't after all (`Seen::unclear`).
+    unclear: HashSet<PathBuf>,
+    /// Saves that failed: the newest text of each file.
+    unsaved: Vec<(PathBuf, String)>,
+}
+
+impl Files {
+    fn load(&mut self, dir: PathBuf, tag: u64) -> Done {
+        self.written.clear();
+        let Loaded { mut pls, unread, seen } = match Playlists::load(&dir) {
+            Ok(l) => l,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && could_be_made(&dir) => return Done::NoFolder(tag),
+            Err(e) => return Done::NotLoaded(tag, e),
+        };
+        // What isn't on the disk yet is newer than what is.
+        for (file, text) in self.unsaved.iter().filter(|(f, _)| f.parent() == Some(&dir)) {
+            pls.put(Playlist::new(file.clone(), parse_m3u(text, &dir)));
+        }
+        Done::Loaded(tag, Loaded { pls, unread, seen })
+    }
+
+    /// The UI shows these files now, and none in `dir` it didn't see there.
+    fn accept(&mut self, seen: Seen) {
+        self.known.retain(|f| f.parent() != Some(&seen.dir) || seen.unread.contains(f));
+        self.known.extend(seen.read);
+        self.known.extend(self.written.iter().cloned());
+        // One that couldn't be read this time is no clearer than it was.
+        self.unclear.retain(|f| seen.unread.contains(f));
+        self.unclear.extend(seen.unclear);
+    }
+
+    fn save(&mut self, file: PathBuf, text: String) -> Option<Done> {
+        self.unsaved.retain(|(f, _)| *f != file);
+        let saved = match file.try_exists() {
+            Ok(true) if self.unclear.contains(&file) => return Some(Done::Exists(file, "has characters that can't be read")),
+            Ok(true) if !self.known.contains(&file) => return Some(Done::Exists(file, "is already there")),
+            // Nobody can tell what is there: not now.
+            Err(e) if !self.known.contains(&file) => Err(e),
+            _ => write_atomic(&file, &text),
+        };
+        match saved {
+            Ok(()) => {
+                self.written.push(file.clone());
+                self.known.insert(file);
+                None
+            }
+            Err(e) => {
+                let failed = format!("Couldn't save {} ({e}). Trying again.", file.display());
+                self.unsaved.push((file, text));
+                Some(Done::Failed(failed))
+            }
+        }
+    }
+
+    /// Try the failed saves again, of files in `dir` only if it's given.
+    /// Another failure isn't news.
+    fn retry(&mut self, dir: Option<&Path>) -> Vec<Done> {
+        let (again, rest) = std::mem::take(&mut self.unsaved).into_iter().partition(|(f, _)| dir.is_none_or(|d| f.parent() == Some(d)));
+        self.unsaved = rest;
+        let again: Vec<(PathBuf, String)> = again;
+        again.into_iter().filter_map(|(f, t)| self.save(f, t)).filter(|d| matches!(d, Done::Exists(..))).collect()
+    }
 }
 
 impl Io {
@@ -186,18 +472,32 @@ impl Io {
         std::thread::Builder::new()
             .name("playlists".into())
             .spawn(move || {
-                for job in jobs {
+                let mut files = Files::default();
+                loop {
+                    let job = if files.unsaved.is_empty() { jobs.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { jobs.recv_timeout(RETRY) };
                     let out = match job {
-                        Job::Load(dir, tag) => Done::Loaded(tag, Arc::new(Playlists::load(&dir))),
-                        Job::Save(file, text) => match write_atomic(&file, &text) {
-                            Ok(()) => continue,
-                            Err(e) => Done::Failed(format!("Couldn't save {}: {e}", file.display())),
-                        },
+                        Ok(Job::Load(dir, tag)) => {
+                            // Not the others': a share that's gone would
+                            // hold this folder up.
+                            let mut out = files.retry(Some(&dir));
+                            out.push(files.load(dir, tag));
+                            out
+                        }
+                        Ok(Job::Save(file, text)) => files.save(file, text).into_iter().collect(),
+                        Ok(Job::Accept(seen)) => {
+                            files.accept(seen);
+                            Vec::new()
+                        }
+                        Err(RecvTimeoutError::Timeout) => files.retry(None),
+                        Err(RecvTimeoutError::Disconnected) => {
+                            files.retry(None);
+                            return;
+                        }
                     };
-                    if done.send(out).is_err() {
-                        return;
+                    for d in out {
+                        let _ = done.send(d);
+                        repaint();
                     }
-                    repaint();
                 }
             })
             .expect("spawn playlists");
@@ -208,9 +508,32 @@ impl Io {
         let _ = self.tx.send(Job::Load(dir, tag));
     }
 
+    /// The UI has taken a load in: its files may be written over from now on.
+    pub fn accept(&self, seen: Seen) {
+        let _ = self.tx.send(Job::Accept(seen));
+    }
+
     pub fn save(&self, list: &Playlist) {
         let _ = self.tx.send(Job::Save(list.file.clone(), to_m3u(&list.paths)));
     }
+
+    /// Totems is closing: wait for the queued saves, `most` at most (a
+    /// folder that has gone away can take a minute to say so).
+    pub fn finish(&mut self, most: Duration) {
+        self.tx = crossbeam_channel::unbounded().0; // no more jobs
+        let until = Instant::now() + most;
+        // The thread hangs up when it's done.
+        while self.rx.recv_deadline(until).is_ok() {}
+    }
+}
+
+/// Whether a folder that isn't there just hasn't been made yet: the one it
+/// would be in is there. If that is missing too, a drive may be unplugged.
+fn could_be_made(dir: &Path) -> bool {
+    let up = dir.parent();
+    // `%APPDATA%\Totems` itself is ours to make.
+    let up = if dir == default_dir() { up.and_then(Path::parent) } else { up };
+    up.is_some_and(Path::is_dir)
 }
 
 /// Write via a temp file and a rename, so a crash or a full disk never
@@ -222,7 +545,8 @@ fn write_atomic(file: &Path, text: &str) -> std::io::Result<()> {
     let mut tmp = file.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, file)).inspect_err(|_| {
+    let old = std::fs::read(file).unwrap_or_default();
+    std::fs::write(&tmp, encode(text, &old)).and_then(|()| std::fs::rename(&tmp, file)).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
 }
@@ -270,7 +594,7 @@ mod tests {
     #[test]
     fn load_reads_the_folder_and_saves_write_back() {
         let d = tmp_dir("load");
-        let mut pls = Playlists::load(&d);
+        let mut pls = Playlists::load(&d).unwrap().pls;
         assert!(pls.lists.is_empty());
         let a = d.join("a.wav");
         pls.get_or_create("Whooshes").add([a.clone()]);
@@ -281,10 +605,323 @@ mod tests {
             write_atomic(&l.file, &to_m3u(&l.paths)).unwrap();
         }
         std::fs::write(d.join("notes.txt"), "x").unwrap();
-        let back = Playlists::load(&d);
+        let back = Playlists::load(&d).unwrap().pls;
         assert_eq!(back.lists.len(), 2);
         assert_eq!(back.get("whooshes").unwrap().paths, [a]);
         assert_eq!(back.names_starting("WH"), ["Whooshes"]);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    /// Hold `file` open as another program would, sharing it for `share`
+    /// (0: nothing, 1: reading).
+    #[cfg(windows)]
+    fn hold(file: &Path, share: u32) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(share).open(file).unwrap()
+    }
+
+    fn loaded(io: &Io) -> Loaded {
+        match io.rx.recv_timeout(WAIT).unwrap() {
+            Done::Loaded(_, l) => l,
+            _ => panic!("not loaded"),
+        }
+    }
+
+    /// A load, taken in as the UI does.
+    fn taken(io: &Io) -> Playlists {
+        let l = loaded(io);
+        io.accept(l.seen);
+        l.pls
+    }
+
+    /// A playlist a sync client had locked vanished, and adding to one of
+    /// that name wrote over it.
+    #[test]
+    #[cfg(windows)]
+    fn a_locked_playlist_is_kept_and_never_written_over() {
+        let d = tmp_dir("locked");
+        let f = d.join("Impacts.m3u8");
+        std::fs::write(&f, "F:\\a.wav\r\nF:\\b.wav\r\n").unwrap();
+        let io = Io::start(Arc::new(|| ()));
+        // Locked from the start: there's nothing to keep, and a new list of
+        // that name is refused, also once the lock is gone.
+        let lock = hold(&f, 0);
+        io.load(d.clone(), 1);
+        let Loaded { mut pls, unread, seen } = loaded(&io);
+        io.accept(seen);
+        assert!(pls.lists.is_empty());
+        assert_eq!(pls.keep(&Playlists::default(), unread), std::slice::from_ref(&f));
+        pls.get_or_create("Impacts").add([PathBuf::from("F:\\new.wav")]);
+        for lock in [Some(lock), None] {
+            drop(lock);
+            io.save(&pls.lists[0]);
+            assert!(matches!(io.rx.recv_timeout(WAIT), Ok(Done::Exists(file, _)) if file == f));
+        }
+        // Read once, a later lock changes nothing.
+        io.load(d.clone(), 2);
+        let had = taken(&io);
+        assert_eq!(had.lists[0].paths.len(), 2);
+        let lock = hold(&f, 0);
+        io.load(d.clone(), 3);
+        let Loaded { mut pls, unread, seen } = loaded(&io);
+        io.accept(seen);
+        assert!(pls.keep(&had, unread).is_empty());
+        assert_eq!(pls, had);
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A save that failed was forgotten, and the next look at the folder
+    /// undid the edit.
+    #[test]
+    #[cfg(windows)]
+    fn a_failed_save_is_kept_and_tried_again() {
+        let d = tmp_dir("unsaved");
+        let f = d.join("Impacts.m3u8");
+        std::fs::write(&f, "F:\\a.wav\r\n").unwrap();
+        let on_disk = || parse_m3u(&std::fs::read_to_string(&f).unwrap(), &d).len();
+        let mut io = Io::start(Arc::new(|| ()));
+        io.load(d.clone(), 1);
+        let mut pls = taken(&io);
+        let mut edit = |io: &Io, name: &str| {
+            pls.lists[0].add([PathBuf::from(name)]);
+            io.save(&pls.lists[0]);
+            assert!(matches!(io.rx.recv_timeout(WAIT), Ok(Done::Failed(_))));
+        };
+        let lock = hold(&f, 1);
+        edit(&io, "F:\\b.wav");
+        io.load(d.clone(), 2); // the window gets the focus back
+        assert_eq!(loaded(&io).pls.lists[0].paths.len(), 2, "the edit, not the file");
+        assert_eq!(on_disk(), 1);
+        drop(lock);
+        let t = Instant::now();
+        while on_disk() < 2 {
+            assert!(t.elapsed() < WAIT, "never tried again");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Closing gives it one more try.
+        let lock = hold(&f, 1);
+        edit(&io, "F:\\c.wav");
+        drop(lock);
+        io.finish(WAIT);
+        assert_eq!(on_disk(), 3);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn closing_waits_for_queued_saves() {
+        let d = tmp_dir("finish");
+        let mut io = Io::start(Arc::new(|| ()));
+        let lists: Vec<Playlist> = (0..50).map(|i| Playlist::new(d.join(format!("{i}.m3u8")), vec![d.join("a.wav"); 2000])).collect();
+        lists.iter().for_each(|l| io.save(l));
+        io.finish(WAIT);
+        assert_eq!(Playlists::load(&d).unwrap().pls.lists.len(), 50);
+        // A thread that's stuck doesn't hold the window open for ever.
+        let (_stuck, rx) = crossbeam_channel::unbounded();
+        let t = Instant::now();
+        Io { tx: crossbeam_channel::unbounded().0, rx }.finish(Duration::from_millis(50));
+        assert!(t.elapsed() < Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// An `.m3u` in the ANSI code page lost its accents to the first edit.
+    #[test]
+    fn an_ansi_playlist_stays_one_while_it_can() {
+        let old = b"F:\\T\xfcr.wav\r\n";
+        let (text, whole) = decode(old);
+        assert!(whole);
+        let more = format!("{text}F:\\new.wav\r\n");
+        let bytes = encode(&more, old);
+        assert!(std::str::from_utf8(&bytes).is_err(), "still ANSI");
+        assert_eq!(bytes, [&old[..], b"F:\\new.wav\r\n"].concat());
+        // A character it hasn't got, or bytes that would read as UTF-8.
+        for name in ["キック.wav", "a\u{301}.wav"] {
+            let more = format!("{text}{name}");
+            assert_eq!(encode(&more, old), more.as_bytes(), "{name}");
+        }
+        for text in ["Ã¼.wav", "ü.wav"] {
+            assert_eq!(decode(&encode(text, old)).0, text);
+            assert_eq!(encode(text, "ä".as_bytes()), text.as_bytes(), "a UTF-8 file stays UTF-8");
+        }
+        let d = tmp_dir("ansi");
+        let f = d.join("Old.m3u");
+        std::fs::write(&f, old).unwrap();
+        let mut l = Playlists::load(&d).unwrap().pls.lists.remove(0);
+        l.add([PathBuf::from("F:\\new.wav")]);
+        write_atomic(&f, &to_m3u(&l.paths)).unwrap();
+        assert_eq!(Playlists::load(&d).unwrap().pls.lists, [l]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// PowerShell's `>` and Notepad's "Unicode" write these.
+    #[test]
+    fn utf16_playlists_are_read_and_saved() {
+        let text = "#EXTM3U\r\nF:\\Tür キック.wav\r\n";
+        let units = |two: fn(u16) -> [u8; 2]| "\u{feff}".chars().chain(text.chars()).collect::<String>().encode_utf16().flat_map(two).collect::<Vec<u8>>();
+        for old in [units(u16::to_le_bytes), units(u16::to_be_bytes)] {
+            assert_eq!(decode(&old), (text.to_string(), true));
+            let saved = encode(text, &old);
+            assert_eq!(parse_m3u(&decode(&saved).0, Path::new("/pl")), [PathBuf::from("F:\\Tür キック.wav")]);
+            assert_eq!(encode(text, &saved), saved, "the mark stays");
+        }
+        // Cut short, or half a character: shown, never written over.
+        let d = tmp_dir("utf16");
+        let f = d.join("Odd.m3u8");
+        let odd = [&units(u16::to_le_bytes)[..], b"\x00\xd8a\0"].concat();
+        std::fs::write(&f, &odd).unwrap();
+        let mut io = Io::start(Arc::new(|| ()));
+        io.load(d.clone(), 1);
+        let l = taken(&io).lists.remove(0);
+        assert_eq!(l.paths[0], PathBuf::from("F:\\Tür キック.wav"));
+        io.save(&l);
+        assert!(matches!(io.rx.recv_timeout(WAIT), Ok(Done::Exists(..))));
+        io.finish(WAIT);
+        assert_eq!(std::fs::read(&f).unwrap(), odd);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `Kicks .m3u8`: adding to it was a crash.
+    #[test]
+    fn a_name_with_a_space_at_the_end_is_found() {
+        let d = tmp_dir("space");
+        std::fs::write(d.join("Kicks .m3u8"), "/a.wav\n").unwrap();
+        std::fs::write(d.join(" Vox.m3u8"), "/a.wav\n").unwrap();
+        let mut pls = Playlists::load(&d).unwrap().pls;
+        let names: Vec<String> = pls.lists.iter().map(|l| l.name.clone()).collect();
+        assert_eq!(names, ["Kicks ", " Vox"]);
+        for n in names.iter().map(String::as_str).chain(["kicks", "VOX"]) {
+            assert_eq!(pls.get_or_create(n).paths.len(), 1, "{n:?}");
+        }
+        for n in ["Loops ", "Beds", "Zaps"] {
+            assert_eq!(pls.get_or_create(n).name, n);
+        }
+        let sorted: Vec<&str> = pls.lists.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(sorted, ["Beds", "Kicks ", "Loops ", " Vox", "Zaps"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// `..` was left in the path, which then matched no indexed file.
+    #[test]
+    fn dots_in_relative_lines_are_resolved() {
+        let base = Path::new(if cfg!(windows) { r"C:\music\lists" } else { "/music/lists" });
+        let up = base.parent().unwrap();
+        let text = "../sfx/kick.wav\n./a.wav\nsub/../b.wav\n../../../../c.wav\n";
+        let want = [up.join("sfx").join("kick.wav"), base.join("a.wav"), base.join("b.wav"), up.ancestors().last().unwrap().join("c.wav")];
+        // As text: comparing `Path`s skips a `.`, the index doesn't.
+        let keys = |p: &[PathBuf]| p.iter().map(|p| key(p)).collect::<Vec<_>>();
+        assert_eq!(keys(&parse_m3u(text, base)), keys(&want));
+        if cfg!(windows) {
+            let text = "..\\sfx\\kick.wav\nD:\\x\\..\\y.wav\n";
+            assert_eq!(keys(&parse_m3u(text, base)), keys(&[up.join("sfx").join("kick.wav"), PathBuf::from("D:\\y.wav")]));
+        }
+    }
+
+    /// A read the UI dropped let its files be written over all the same.
+    #[test]
+    fn only_a_read_that_was_taken_in_lets_a_file_be_replaced() {
+        let d = tmp_dir("accept");
+        let f = d.join("Kicks.m3u8");
+        std::fs::write(&f, "/a.wav\n/b.wav\n").unwrap();
+        let mut files = Files::default();
+        let seen = |files: &mut Files| match files.load(d.clone(), 1) {
+            Done::Loaded(_, l) => l.seen,
+            _ => panic!("not loaded"),
+        };
+        seen(&mut files); // dropped
+        assert!(matches!(files.save(f.clone(), "/new.wav\n".into()), Some(Done::Exists(..))));
+        assert!(std::fs::read_to_string(&f).unwrap().contains("b.wav"));
+        let s = seen(&mut files);
+        files.accept(s);
+        assert!(files.save(f.clone(), "/a.wav\n".into()).is_none());
+        // Written after the read, before it was taken in: still ours.
+        let (s, late) = (seen(&mut files), d.join("late.m3u8"));
+        assert!(files.save(late.clone(), "/a.wav\n".into()).is_none());
+        files.accept(s);
+        assert!(files.save(late, "/b.wav\n".into()).is_none());
+        // Gone, and seen to be gone; then another program makes it anew.
+        std::fs::remove_file(&f).unwrap();
+        let s = seen(&mut files);
+        files.accept(s);
+        std::fs::write(&f, "/theirs.wav\n").unwrap();
+        assert!(matches!(files.save(f.clone(), "/new.wav\n".into()), Some(Done::Exists(..))));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A known file that couldn't be read, with no copy of it in memory
+    /// either (the folder was left and come back to), could be written over;
+    /// and one that couldn't be made out lost that mark to a lock.
+    #[test]
+    #[cfg(windows)]
+    fn a_file_nobody_holds_is_not_written_over_after_a_lock() {
+        let d = tmp_dir("lost");
+        let (f, odd) = (d.join("Kicks.m3u8"), d.join("Odd.m3u8"));
+        std::fs::write(&f, "/a.wav\n/b.wav\n").unwrap();
+        std::fs::write(&odd, b"\xff\xfeF\0\x00\xd8a\0").unwrap(); // UTF-16 with half a character
+        let mut files = Files::default();
+        let load = |files: &mut Files| match files.load(d.clone(), 1) {
+            Done::Loaded(_, l) => l,
+            _ => panic!("not loaded"),
+        };
+        let l = load(&mut files);
+        files.accept(l.seen);
+        assert!(matches!(files.save(odd.clone(), "/x.wav\n".into()), Some(Done::Exists(..))));
+        // Both locked at the next read. The UI still shows Odd, not Kicks.
+        let locks = (hold(&f, 0), hold(&odd, 0));
+        let Loaded { mut pls, unread, mut seen } = load(&mut files);
+        let shown = Playlists { dir: d.clone(), lists: vec![Playlist::new(odd.clone(), vec![])] };
+        let lost = pls.keep(&shown, unread);
+        assert_eq!(lost, std::slice::from_ref(&f));
+        seen.forget(&lost);
+        files.accept(seen);
+        drop(locks);
+        assert!(matches!(files.save(f.clone(), "/new.wav\n".into()), Some(Done::Exists(..))), "Kicks");
+        assert!(matches!(files.save(odd.clone(), "/new.wav\n".into()), Some(Done::Exists(..))), "Odd");
+        assert!(std::fs::read_to_string(&f).unwrap().contains("b.wav"));
+        // A folder that went away: nothing in it is ours when it's back.
+        files.accept(Seen::nothing(d.clone()));
+        assert!(matches!(files.save(f.clone(), "/new.wav\n".into()), Some(Done::Exists(..))));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Where it can't be told whether a file is there, a new playlist was
+    /// dropped as "already there".
+    #[test]
+    #[cfg(windows)]
+    fn a_new_playlist_is_kept_if_its_drive_gives_errors() {
+        let d = tmp_dir("errors");
+        let bad = d.join("a<b.m3u8"); // no such name can be: an error, not a no
+        assert!(bad.try_exists().is_err());
+        let mut files = Files::default();
+        assert!(matches!(files.save(bad.clone(), "x".into()), Some(Done::Failed(_))));
+        assert!(files.retry(None).is_empty());
+        assert_eq!(files.unsaved, [(bad, "x".to_string())]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_load_waits_for_its_own_folders_saves_only() {
+        let (a, b) = (tmp_dir("own"), tmp_dir("others"));
+        let mut files = Files { unsaved: vec![(b.join("b.m3u8"), "b".into()), (a.join("a.m3u8"), "a".into())], ..Default::default() };
+        assert!(files.retry(Some(&a)).is_empty());
+        assert!(a.join("a.m3u8").exists() && !b.join("b.m3u8").exists());
+        assert_eq!(files.unsaved.len(), 1);
+        assert!(files.retry(None).is_empty());
+        assert!(b.join("b.m3u8").exists() && files.unsaved.is_empty());
+        for d in [a, b] {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+
+    /// The Japanese code page puts `・` for a byte that means nothing.
+    #[test]
+    #[cfg(windows)]
+    fn bytes_no_code_page_has_are_noticed() {
+        assert_eq!(ansi::decode_from(932, b"\x83L.wav"), ("キ.wav".into(), true));
+        let (text, whole) = ansi::decode_from(932, b"a\x81\xff.wav");
+        assert!(!whole, "{text}");
+        assert!(text.starts_with('a') && text.ends_with(".wav"));
+        assert_eq!(ansi::decode_from(1252, b"T\xfcr"), ("Tür".into(), true));
     }
 }

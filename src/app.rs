@@ -1,6 +1,7 @@
 //! The window: one search box, one result list, a waveform strip and a
 //! status bar.
 
+use crate::config_backup::{self, Backup};
 use crate::decode::Info;
 use crate::index::{Index, default_roots};
 use crate::indexer::Indexer;
@@ -113,7 +114,7 @@ impl Config {
 /// a value this version can't read (another version's sort key, a wrong
 /// type) falls back to its default alone, instead of losing the whole
 /// config, folders included, which the next save made permanent (B41).
-fn load_config(text: &str) -> Config {
+pub(crate) fn load_config(text: &str) -> Config {
     let mut c = ron::from_str::<Config>(text).unwrap_or_else(|_| {
         let fields = ron_fields(text);
         fn field<T: serde::de::DeserializeOwned>(fields: &[(&str, &str)], key: &str) -> Option<T> {
@@ -148,10 +149,30 @@ fn load_config(text: &str) -> Config {
     c
 }
 
+/// Whether settings as saved are worth reading: whole, or complete with a
+/// field or two that `load_config` replaces. Not when they're cut short or
+/// the folder list is gone.
+pub(crate) fn readable_config(text: &str) -> bool {
+    let t = text.trim();
+    ron::from_str::<Config>(t).is_ok()
+        // Well-formed to its end, whatever the values are.
+        || ron::from_str::<serde::de::IgnoredAny>(t).is_ok()
+            && ron_fields(t).iter().any(|(k, v)| *k == "roots" && ron::from_str::<Vec<PathBuf>>(v).is_ok())
+}
+
+/// Whether a folder can go in the settings: not one whose name isn't valid
+/// Unicode (Windows allows it), or no setting at all was saved from then on.
+fn can_be_saved(dir: &std::path::Path) -> bool {
+    dir.to_str().is_some()
+}
+
 /// Add a folder to the list, cleaned (no trailing separator), unless it's
 /// already there under any spelling: then, if it's switched off (in `off`),
 /// adding it again switches it on. Returns whether anything changed.
 fn add_root(roots: &mut Vec<PathBuf>, off: &mut Vec<PathBuf>, dir: &std::path::Path) -> bool {
+    if !can_be_saved(dir) {
+        return false;
+    }
     let dir = crate::indexer::clean_root(dir);
     let key = |p: &std::path::Path| p.to_str().map(crate::index::norm_lower).unwrap_or_default();
     if let Some(listed) = roots.iter().find(|r| key(&crate::indexer::clean_root(r)) == key(&dir)) {
@@ -166,6 +187,9 @@ fn add_root(roots: &mut Vec<PathBuf>, off: &mut Vec<PathBuf>, dir: &std::path::P
 /// Bookmark a folder (cleaned, once under any spelling), on the lowest free
 /// key 1–10; none left: no key. Returns whether it was added.
 fn add_bookmark(marks: &mut Vec<Bookmark>, dir: &std::path::Path) -> bool {
+    if !can_be_saved(dir) {
+        return false;
+    }
     let dir = crate::indexer::clean_root(dir);
     let key = |p: &std::path::Path| p.to_str().map(crate::index::norm_lower).unwrap_or_default();
     if marks.iter().any(|m| key(&crate::indexer::clean_root(&m.path)) == key(&dir)) {
@@ -433,6 +457,49 @@ fn list_geom(view_h: f32, total_rows: usize) -> (usize, usize) {
     // gets clamped off the row grid and the list would jitter at the end.
     let max_top = ((total_rows as f64 * ROW_H as f64 - view_h as f64).max(0.0) / ROW_H as f64 + 1e-6).floor() as usize;
     (view_rows, max_top)
+}
+
+/// The text of a row's cell, `pad` in from its left or right side, cut short
+/// ("…") where the cell ends, on `fill` if the row is selected. Painted
+/// straight into place: as a `Label` in its own layout each cell cost twice
+/// as much, on every frame.
+fn cell_text(ui: &mut egui::Ui, mut job: LayoutJob, pad: f32, right: bool, fill: Option<Color32>) {
+    let cell = ui.max_rect();
+    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(cell));
+    if let Some(fill) = fill {
+        painter.rect_filled(cell.expand2(Vec2::new(4.0, 0.0)), 0.0, fill);
+    }
+    if job.text.is_empty() {
+        return;
+    }
+    if ui.is_sizing_pass() {
+        return natural_width(ui, job, pad);
+    }
+    let (room, align) = if right {
+        (egui::Rect::from_min_max(cell.min, egui::pos2(cell.right() - pad, cell.bottom())), egui::Align2::RIGHT_CENTER)
+    } else {
+        (egui::Rect::from_min_max(egui::pos2(cell.left() + pad, cell.top()), cell.max), egui::Align2::LEFT_CENTER)
+    };
+    job.wrap = egui::text::TextWrapping { max_width: room.width(), max_rows: 1, break_anywhere: true, ..Default::default() };
+    job.halign = align.x();
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let rect = align.align_size_within_rect(galley.size(), room);
+    if galley.elided {
+        // All of it on hover, as a label would.
+        let full = LayoutJob { sections: galley.job.sections.clone(), text: galley.job.text.clone(), ..Default::default() };
+        ui.interact(rect, ui.unique_id().with("text"), Sense::hover()).on_hover_text(full);
+    }
+    painter.galley(if right { rect.right_top() } else { rect.left_top() }, galley, Color32::PLACEHOLDER);
+}
+
+/// egui_extras is fitting the column to this frame's cells: take the room all
+/// of the text needs. In every other frame a cell takes none. (A double-click
+/// on a divider is meant to do that, but in 0.37 it looks the divider up
+/// under the wrong id and never sees one.)
+fn natural_width(ui: &mut egui::Ui, mut job: LayoutJob, pad: f32) {
+    job.wrap = egui::text::TextWrapping::no_max_width();
+    let w = ui.fonts_mut(|f| f.layout_job(job)).size().x;
+    ui.allocate_space(Vec2::new(pad + w.ceil() + CELL_PAD, 0.0));
 }
 
 /// The spacer row after the last result. egui gives a row without a cell no
@@ -924,15 +991,19 @@ pub struct App {
     shuffle_for: Vec<String>,
     shuffle_rng: u64,
     /// The playing file was taken out of the playlist in view: its Load, the
-    /// playlists, and the row its place now is, to go on from when it ends.
-    removed_playing: Option<(u64, Vec<String>, usize)>,
+    /// playlists, and the files that followed it (`FOLLOWERS` at most), to go
+    /// on from when it ends. Files, not a row: rows move.
+    removed_playing: Option<(u64, Vec<String>, Vec<PathBuf>)>,
     /// Playlists, as edited (saved in the background by `pl_io`).
     pls: Arc<Playlists>,
+    pl_read: PlRead,
     pl_io: crate::playlist::Io,
     /// Bumped by every change to `pls` (searches re-run).
     pl_gen: u64,
     /// Bumped by every edit: a reload asked for before an edit is stale.
     pl_edits: u64,
+    /// `pl_edits` when the last reload was asked for.
+    pl_asked: u64,
     /// From the last search: playlist files not found, and the playlists
     /// its rows come from (what Delete and Alt+↑↓ edit).
     res_missing: usize,
@@ -953,8 +1024,22 @@ pub struct App {
     /// The search box's outline, for the strip under it (`Palette::search_gap`).
     search_outline: Option<egui::Rect>,
     window_focused: bool,
+    /// Something other than the search box (a dialog's text box) had the
+    /// keyboard at the end of the last frame.
+    other_text: bool,
     /// The spectrum analyser while it's switched on.
     spectrum: Option<Box<Spectrum>>,
+    /// The safety copy of `cfg`.
+    backup: Backup,
+}
+
+/// Whether the playlist folder has been read. Until it has, nothing is
+/// edited: a new playlist could have the name of one we don't know of yet.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum PlRead {
+    Waiting,
+    Failed,
+    Done,
 }
 
 /// A row taken out of a playlist: where it was, to put it back.
@@ -976,15 +1061,25 @@ struct PlMenu {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        Self::with_backup(cc, config_backup::default_path())
+    }
+
+    /// `backup`: where the safety copy of the settings is, if one is kept.
+    fn with_backup(cc: &eframe::CreationContext<'_>, backup: Option<PathBuf>) -> Self {
         let ctx = cc.egui_ctx.clone();
         let repaint: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ctx.request_repaint());
-        let cfg = cc.storage.and_then(|s| s.get_string("config")).map(|t| load_config(&t)).unwrap_or_default();
+        let stored = cc.storage.and_then(|s| s.get_string("config"));
+        // A copy that can't be read just now is left alone for this run:
+        // the first save would put the defaults over it.
+        let busy = config_backup::copy_unreadable(stored.as_deref(), backup.as_deref());
+        let backup = backup.filter(|_| !busy);
+        let (cfg, restored) = config_backup::load(stored.as_deref(), backup.as_deref());
         let has_bold = crate::fonts::install(&cc.egui_ctx);
         // Clear selection exports left by the last run (or a crash).
         std::thread::spawn(|| crate::region::cleanup(crate::region::GRACE));
         let indexer = Indexer::start(cfg.active_roots(), cfg.roots_off.clone(), repaint.clone());
         let (search_tx, search_rx) = spawn_searcher(repaint.clone());
-        let player = Player::new(repaint.clone(), cfg.output_device.as_ref().map(|d| d.id.clone()));
+        let player = Player::start(repaint.clone(), cfg.output_device.as_ref().map(|d| d.id.clone()));
         player.set_volume_db(cfg.volume_db);
         player.set_soft_clip(cfg.soft_clip);
         player.set_loop(cfg.looping);
@@ -1035,7 +1130,12 @@ impl App {
             wave_rect: None,
             wave_wheel: [0.0; 3],
             wave_last_frac: 0.0,
-            notice: None,
+            // As an error: it's shown for longer, and something did go wrong.
+            notice: if busy {
+                Some(Notice::error("Couldn't read the settings or their safety copy".into()))
+            } else {
+                restored.then(|| Notice::error("Settings restored from the safety copy".into()))
+            },
             release_pointer: false,
             scroll_intent: ScrollIntent::default(),
             click_play: ClickPlay::default(),
@@ -1057,9 +1157,11 @@ impl App {
             shuffle_rng: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1,
             removed_playing: None,
             pls: Arc::new(Playlists { dir: pl_dir, lists: Vec::new() }),
+            pl_read: PlRead::Waiting,
             pl_io,
             pl_gen: 0,
             pl_edits: 0,
+            pl_asked: 0,
             res_missing: 0,
             res_lists: Vec::new(),
             was_pl: false,
@@ -1072,7 +1174,9 @@ impl App {
             sel_rect: None,
             search_outline: None,
             window_focused: true,
+            other_text: false,
             spectrum: None,
+            backup: Backup::start(backup),
             cfg,
         }
     }
@@ -1285,7 +1389,8 @@ impl App {
     /// Playlist carry on too (Autoplay Next on or not): a random file that
     /// hasn't had its turn, and from the last file back to the first.
     fn autoplay_next(&mut self) {
-        if self.player.state() != State::Ended {
+        // A waveform being dragged on stays put until it's let go.
+        if self.player.state() != State::Ended || self.wave_drag.is_some() || self.wave_scrub {
             return;
         }
         let Some(cur) = self.player.current.clone() else { return };
@@ -1313,10 +1418,12 @@ impl App {
         }
         let row = self.res_index.as_ref().and_then(|ix| row_of(ix, &self.results, &cur.path));
         let n = self.results.len();
-        // The row that follows. The file is not in these results: the one
-        // that took its place, if it was taken out of this playlist.
+        // The row that follows. The file is not in these results: the first
+        // of those that followed it, if it was taken out of this playlist.
         let after = row.map(|r| r + 1).or_else(|| {
-            removed.filter(|(load, lists, _)| *load == cur.load_gen && *lists == self.res_lists).map(|(_, _, r)| r)
+            let (_, _, next) = removed.filter(|(load, lists, _)| *load == cur.load_gen && *lists == self.res_lists)?;
+            let ix = self.res_index.as_ref()?;
+            Some(next.iter().find_map(|p| row_of(ix, &self.results, p)).unwrap_or(n))
         });
         let next = match after.filter(|_| cur.end.is_none()) {
             Some(_) if shuffle => {
@@ -1359,25 +1466,100 @@ impl App {
     /// regaining focus, a new folder), unless edited since they were asked
     /// for: the edit is newer, and its save is queued behind the read.
     fn pump_playlists(&mut self) {
+        use crate::playlist::{Done, Loaded};
         while let Ok(done) = self.pl_io.rx.try_recv() {
             match done {
-                crate::playlist::Done::Loaded(tag, pls) if tag == self.pl_edits => {
-                    if *pls != *self.pls {
-                        self.pls = pls;
+                Done::Loaded(tag, Loaded { mut pls, unread, mut seen }) if tag == self.pl_edits => {
+                    let lost = pls.keep(&self.pls, unread);
+                    seen.forget(&lost);
+                    self.pl_io.accept(seen);
+                    if let Some(f) = lost.first() {
+                        self.notice = Some(Notice::error(format!("Couldn't read {}", f.display())));
+                    }
+                    self.pl_read = PlRead::Done;
+                    if pls != *self.pls {
+                        self.pls = Arc::new(pls);
                         self.pl_gen += 1;
                     }
                     // Always: the indexer drops outside files no playlist
                     // names any more (a cached index may hold some).
                     self.indexer.set_extras(self.pls.all_paths());
                 }
-                crate::playlist::Done::Loaded(..) => {}
-                crate::playlist::Done::Failed(e) => self.notice = Some(Notice::error(e)),
+                // No folder and nothing in memory: no playlists yet.
+                Done::NoFolder(tag) if tag == self.pl_edits && self.pls.lists.is_empty() => {
+                    self.pl_read = PlRead::Done;
+                    // Nor any file there that may be written over, should
+                    // the folder come back with some.
+                    self.pl_io.accept(crate::playlist::Seen::nothing(self.playlist_dir()));
+                    self.indexer.set_extras(Vec::new());
+                }
+                // Otherwise what's in memory stays, and goes back on the
+                // disk: one edit alone would make a folder of one playlist,
+                // and the next read would drop the others.
+                Done::NoFolder(tag) if tag == self.pl_edits => {
+                    self.notice = Some(Notice::error("The playlist folder is gone".into()));
+                    self.pls.lists.iter().for_each(|l| self.pl_io.save(l));
+                }
+                Done::NotLoaded(tag, e) if tag == self.pl_edits => {
+                    if self.pl_read != PlRead::Done {
+                        self.pl_read = PlRead::Failed;
+                    }
+                    self.notice = Some(Notice::error(format!("Couldn't read the playlist folder: {e}")));
+                }
+                // Edited since: look again, or what else changed on the disk
+                // would stay unseen until the window next gets the focus.
+                Done::Loaded(..) | Done::NotLoaded(..) | Done::NoFolder(_) => {
+                    if self.pl_asked != self.pl_edits {
+                        self.reload_playlists();
+                    }
+                }
+                Done::Failed(e) => self.notice = Some(Notice::error(e)),
+                Done::Exists(file, why) => {
+                    let name = file.file_name().unwrap_or_default().to_string_lossy();
+                    self.notice = Some(Notice::error(format!("Not saved: {name} {why}")));
+                    // Show that one instead of ours.
+                    Arc::make_mut(&mut self.pls).lists.retain(|l| l.file != file);
+                    self.pl_gen += 1;
+                    self.pl_edits += 1;
+                    self.reload_playlists();
+                }
             }
         }
     }
 
     fn reload_playlists(&mut self) {
+        self.pl_asked = self.pl_edits;
         self.pl_io.load(self.playlist_dir(), self.pl_edits);
+    }
+
+    /// Keep the playlists in `dir` from now on.
+    fn set_playlist_dir(&mut self, dir: PathBuf) {
+        self.cfg.playlist_dir = (dir != crate::playlist::default_dir()).then(|| dir.clone());
+        // A read of the old folder still under way is stale, and rows taken
+        // out of its playlists don't go back into this one's.
+        self.pl_edits += 1;
+        self.pl_undo.clear();
+        self.pls = Arc::new(Playlists { dir, lists: Vec::new() });
+        self.pl_read = PlRead::Waiting;
+        self.pl_gen += 1;
+        self.reload_playlists();
+    }
+
+    /// Whether the playlists can be edited; says so if not (`PlRead`).
+    fn playlists_ready(&mut self) -> bool {
+        let why = match self.pl_read {
+            PlRead::Done => return true,
+            PlRead::Waiting => "Playlists still loading",
+            PlRead::Failed => "Couldn't read the playlist folder",
+        };
+        self.notice = Some(Notice::error(why.into()));
+        false
+    }
+
+    /// Whether `path` is in a playlist its row came from (rows of the last
+    /// results can be out of one already).
+    fn still_listed(&self, path: &std::path::Path) -> bool {
+        self.res_lists.iter().any(|n| self.pls.get(n).is_some_and(|l| l.index_of(path).is_some()))
     }
 
     /// Change playlist `name` (made if new), save it in the background and
@@ -1396,6 +1578,9 @@ impl App {
     /// Ctrl+P: add the selected files, in list order (or, `all`, every
     /// result) to `name`.
     fn add_to_playlist(&mut self, name: &str, all: bool) {
+        if !self.playlists_ready() {
+            return;
+        }
         let paths: Vec<PathBuf> = if all {
             if self.results.len() > MAX_PLAYLIST_ADD {
                 self.notice = Some(Notice::error(format!("Too many results to add (most is {})", fmt_int(MAX_PLAYLIST_ADD as u64))));
@@ -1431,6 +1616,9 @@ impl App {
     /// playlists (never the file off the disk). Ctrl+Z puts it back.
     fn remove_from_playlist(&mut self) {
         let (Some(row), Some(path)) = (self.sel_row, self.sel_path.clone()) else { return };
+        if !self.playlists_ready() {
+            return;
+        }
         let lists: Vec<String> = self.res_lists.clone();
         let mut undo = Vec::new();
         for name in lists {
@@ -1450,22 +1638,25 @@ impl App {
             self.pl_undo.remove(0);
         }
         if let Some(cur) = self.player.current.as_ref().filter(|c| c.path == path) {
-            self.removed_playing = Some((cur.load_gen, self.res_lists.clone(), row));
-        } else if let Some((_, _, at)) = &mut self.removed_playing
-            && row < *at
-        {
-            *at -= 1;
+            let next = (row + 1..self.results.len()).take(FOLLOWERS).filter_map(|r| self.entry_path(r)).collect();
+            self.removed_playing = Some((cur.load_gen, self.res_lists.clone(), next));
         }
-        // Its neighbour takes the selection, as it moves into its row.
+        // Its neighbour takes the selection, as it moves into its row. A
+        // second Delete can be here before the new results: these still have
+        // the rows taken out since.
         self.multi.clear();
-        let next = if row + 1 < self.results.len() { Some(row + 1) } else { row.checked_sub(1) };
-        self.sel_path = next.and_then(|r| self.entry_path(r));
+        let there = |r: usize| self.entry_path(r).filter(|p| self.still_listed(p));
+        let next = (row + 1..self.results.len()).find_map(there);
+        self.sel_path = next.or_else(|| (0..row).rev().find_map(there));
         self.sel_row = self.sel_path.as_ref().map(|_| row.min(self.results.len().saturating_sub(2)));
         self.wsel = None;
     }
 
     /// Ctrl+Z: put the last removed row back where it was.
     fn undo_remove(&mut self) {
+        if !self.playlists_ready() {
+            return;
+        }
         let Some(group) = self.pl_undo.pop() else { return };
         let path = group.first().map(|u| u.path.clone());
         for u in group.into_iter().rev() {
@@ -1483,7 +1674,7 @@ impl App {
     /// Alt+↑ / Alt+↓: swap the selected row with the one above / below it
     /// in their playlist.
     fn move_in_playlist(&mut self, up: bool) {
-        if self.res_lists.is_empty() {
+        if self.res_lists.is_empty() || !self.playlists_ready() {
             return;
         }
         if self.cfg.sort != SortKey::Playlist {
@@ -1514,6 +1705,9 @@ impl App {
 
     /// Open Ctrl+P's menu under the selected row (or the list's top).
     fn open_playlist_menu(&mut self, ctx: &egui::Context, all: bool) {
+        if !self.playlists_ready() {
+            return;
+        }
         if all && self.results.is_empty() || !all && self.sel_path.is_none() {
             self.notice = Some(Notice::info(if all { "No results to add" } else { "Select a file first" }));
             return;
@@ -1546,6 +1740,16 @@ impl App {
         }
         if consume(Key::Enter) {
             self.pick_playlist_item();
+        }
+        cancel_tab(ctx);
+        // The search box still has the caret: nothing typed goes to it, not
+        // even before the name box has taken over.
+        if ctx.memory(|m| m.focused()) != Some(new_name_id()) {
+            ctx.input_mut(|i| {
+                i.events.retain(|e| {
+                    !matches!(e, Event::Text(_) | Event::Paste(_) | Event::Cut | Event::Copy | Event::Ime(_) | Event::Key { pressed: true, .. })
+                })
+            });
         }
     }
 
@@ -1623,7 +1827,7 @@ impl App {
                             }
                         }
                         Some(text) => {
-                            let id = egui::Id::unique("playlist-new-name");
+                            let id = new_name_id();
                             ui.add(
                                 egui::TextEdit::singleline(text)
                                     .id(id)
@@ -1684,7 +1888,7 @@ impl App {
                 self.undo_remove();
             }
         } else if let Some(done) = complete_playlists(&self.query, &self.pls)
-            && consume_m(Modifiers::NONE, Key::Tab)
+            && cancel_tab(ctx)
         {
             match done {
                 Ok(q) => {
@@ -1833,7 +2037,9 @@ impl App {
             }
         }
 
-        if consume(Key::Escape) {
+        // An open menu closes itself, when it sees the key; leaving a dialog's
+        // text box is all it does there.
+        if !egui::Popup::is_any_open(ctx) && consume(Key::Escape) && !self.other_text {
             if self.show_help {
                 self.show_help = false;
             } else if self.player.state() == State::Playing || self.player.state() == State::Paused {
@@ -1865,7 +2071,7 @@ impl App {
             self.list_focus = false;
             select_all(ctx, search_id, &self.query);
         }
-        if consume(Key::Tab) {
+        if cancel_tab(ctx) {
             self.list_focus = !self.list_focus;
             if self.list_focus && self.sel_row.is_none() && n > 0 {
                 self.select(0, true, true);
@@ -2017,16 +2223,20 @@ impl App {
         let p = self.pal();
         let active = key.is_some() && key == Some(self.cfg.sort);
         let layout = if right { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) };
-        let resp = ui
-            .with_layout(layout, |ui| {
+        ui.shrink_clip_rect(ui.max_rect());
+        // A child that takes no room in the cell: see the columns in `table`.
+        let mut cell = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()).layout(layout));
+        let resp = {
+            let ui = &mut cell;
+            {
                 ui.add_space(pad); // same as the column's rows, so text lines up
                 ui.add(
                     egui::Label::new(RichText::new(title).color(p.header_text))
                         .selectable(false)
                         .truncate(),
                 )
-            })
-            .inner;
+            }
+        };
         let full = ui.interact(ui.max_rect(), ui.scope_id().with(title), Sense::click());
         let gap = ui.spacing().item_spacing.x * 0.5;
         self.header_rects.push(ui.max_rect().expand2(Vec2::new(gap, 0.0)));
@@ -2051,6 +2261,10 @@ impl App {
                 self.cfg.sort = k;
                 self.cfg.ascending = matches!(k, SortKey::Name | SortKey::Path);
             }
+        }
+        if ui.is_sizing_pass() {
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            natural_width(ui, LayoutJob::simple_singleline(title.into(), font, p.header_text), pad);
         }
     }
 
@@ -2182,15 +2396,19 @@ impl App {
             .sense(Sense::click_and_drag())
             .drag_to_scroll(egui::containers::scroll_area::DragScroll::Never)
             .cell_layout(Layout::left_to_right(Align::Center))
-            .column(Column::initial(320.0).at_least(60.0).clip(true))
-            .column(Column::initial(420.0).at_least(60.0).clip(true))
-            .column(Column::initial(84.0).at_least(40.0).clip(true))
-            .column(Column::initial(90.0).at_least(40.0).clip(true))
-            .column(Column::remainder().at_least(60.0).clip(true))
+            .column(Column::initial(320.0).at_least(60.0))
+            .column(Column::initial(420.0).at_least(60.0))
+            .column(Column::initial(84.0).at_least(40.0))
+            .column(Column::initial(90.0).at_least(40.0))
+            .column(Column::remainder().at_least(60.0))
             .animate_scrolling(false)
             .min_scrolled_height(0.0)
             .max_scroll_height(above.unwrap_or(f32::INFINITY))
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+        // The columns aren't `clip(true)`: egui_extras then copies the whole
+        // egui style for every cell. `cell_text` and `header_cell` clip
+        // instead, and take up no room, so that no column is held open by
+        // its text.
         if self.list_rect.is_some() {
             tb = tb.vertical_scroll_offset(top as f32 * ROW_H);
         }
@@ -2203,6 +2421,7 @@ impl App {
             .as_ref()
             .filter(|_| matches!(self.player.state(), State::Playing | State::Paused) && !self.player.loading())
             .map(|c| c.path.clone());
+        let playing_name = playing_path.as_deref().and_then(|p| p.file_name()).and_then(|n| n.to_str());
         let infos = self.infos.clone();
         let mut marker: Option<egui::Pos2> = None;
         let mut sel_rect: Option<egui::Rect> = None;
@@ -2226,13 +2445,14 @@ impl App {
                 row.set_selected(selected);
                 let name = ix.name(id);
                 let path = ix.full_path(id);
-                let is_playing = playing_path.as_ref() == Some(&path);
+                let is_playing = playing_name.is_some_and(|n| n == name) && playing_path.as_ref() == Some(&path);
                 let color = p.text;
-                let job = self.name_job(name, color, &font);
+                let fill = selected.then_some(sel_fill);
+                let sub = |text: String| LayoutJob::single_section(
+                    text,
+                    TextFormat { font_id: FontId::proportional(SUB_FONT), color, valign: Align::Center, ..Default::default() },
+                );
                 let (_, name_cell) = row.col(|ui| {
-                    if selected {
-                        ui.painter().rect_filled(ui.max_rect().expand2(Vec2::new(4.0, 0.0)), 0.0, sel_fill);
-                    }
                     if sel_row == Some(r) {
                         sel_rect = Some(ui.max_rect());
                     }
@@ -2246,45 +2466,20 @@ impl App {
                         // Painted after the table, on the grey gutter.
                         marker = Some(egui::pos2(ui.max_rect().left() + 2.0, ui.max_rect().center().y));
                     }
-                    ui.add_space(NAME_PAD);
-                    ui.add(egui::Label::new(job).selectable(false).truncate());
+                    cell_text(ui, self.name_job(name, color, &font), NAME_PAD, false, fill);
                 });
-                let (path_cell, _) = row.col(|ui| {
-                    if selected {
-                        ui.painter().rect_filled(ui.max_rect().expand2(Vec2::new(4.0, 0.0)), 0.0, sel_fill);
-                    }
-                    ui.add_space(CELL_PAD);
-                    ui.add(egui::Label::new(RichText::new(ix.dir_str(id)).size(SUB_FONT).color(color)).selectable(false).truncate());
-                });
+                // The cell, not the room its contents took: that's none.
+                let (_, path_cell) = row.col(|ui| cell_text(ui, sub(ix.dir_str(id).into()), CELL_PAD, false, fill));
+                let path_cell = path_cell.rect;
                 row.col(|ui| {
-                    if selected {
-                        ui.painter().rect_filled(ui.max_rect().expand2(Vec2::new(4.0, 0.0)), 0.0, sel_fill);
-                    }
                     let len = match infos.get(&path, (ix.size[id], ix.mtime[id])) {
                         Some(Some(Info { duration: Some(d), .. })) => fmt_len(d),
                         _ => String::new(),
                     };
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_space(CELL_PAD);
-                        ui.add(egui::Label::new(RichText::new(len).size(SUB_FONT).color(color)).selectable(false));
-                    });
+                    cell_text(ui, sub(len), CELL_PAD, true, fill);
                 });
-                row.col(|ui| {
-                    if selected {
-                        ui.painter().rect_filled(ui.max_rect().expand2(Vec2::new(4.0, 0.0)), 0.0, sel_fill);
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_space(CELL_PAD);
-                        ui.add(egui::Label::new(RichText::new(fmt_size(ix.size[id])).size(SUB_FONT).color(color)).selectable(false));
-                    });
-                });
-                row.col(|ui| {
-                    if selected {
-                        ui.painter().rect_filled(ui.max_rect().expand2(Vec2::new(4.0, 0.0)), 0.0, sel_fill);
-                    }
-                    ui.add_space(CELL_PAD);
-                    ui.add(egui::Label::new(RichText::new(fmt_date(ix.mtime[id])).size(SUB_FONT).color(color)).selectable(false).truncate());
-                });
+                row.col(|ui| cell_text(ui, sub(fmt_size(ix.size[id])), CELL_PAD, true, fill));
+                row.col(|ui| cell_text(ui, sub(fmt_date(ix.mtime[id])), CELL_PAD, false, fill));
                 let resp = row.response();
                 // Ctrl+click on the Path cell opens the folder; anywhere
                 // else in the row it adds the row to the selection or takes
@@ -2313,7 +2508,7 @@ impl App {
                 if resp.double_clicked() && (!(ctrl || shift) || on_path(resp.interact_pointer_pos())) {
                     clicked = Some((r, true));
                 }
-                if resp.drag_started() {
+                if resp.drag_started_by(egui::PointerButton::Primary) {
                     dragged = Some(r);
                 }
             });
@@ -2531,6 +2726,9 @@ impl App {
         if resp.is_pointer_button_down_on() {
             self.list_focus = true;
         }
+        if !resp.dragged() && !resp.drag_stopped() {
+            (self.wave_drag, self.wave_scrub) = (None, false);
+        }
         self.wave_rect = Some(rect);
         let wheel = std::mem::take(&mut self.wave_wheel);
         let painter = ui.painter_at(rect);
@@ -2550,6 +2748,8 @@ impl App {
         if self.wave_view_for.as_ref() != Some(&path) {
             self.wave_view_for = Some(path.clone());
             self.wave_view = WaveView::FULL;
+            // A drag on the last file means nothing on this one.
+            (self.wave_drag, self.wave_scrub) = (None, false);
         }
         // The file's size and mtime from the index: a file rewritten in
         // place gets a fresh waveform and Length (B34).
@@ -2717,7 +2917,7 @@ impl App {
             painter.line_segment([egui::pos2(x, top), egui::pos2(x, rect.bottom())], Stroke::new(1.0, p.playhead));
             let h = PLAYHEAD_CROWN_HALF;
             // Keep the whole crown inside the strip at either end.
-            let cx = x.clamp(rect.left() + h + 1.0, rect.right() - h - 1.0);
+            let cx = x.min(rect.right() - h - 1.0).max(rect.left() + h + 1.0);
             // Flush under the strip's black top border: the crown's fill
             // starts on the pixel row below it, so its one-pixel black
             // outline's top side is the border itself. Snapped, so the
@@ -3087,6 +3287,15 @@ impl App {
             .line_segment([egui::pos2(x, y0), egui::pos2(x, y1)], Stroke::new(1.0 / ppp, color));
     }
 
+    /// A folder picked for the settings, unless they couldn't be saved with it.
+    fn settable(&mut self, dir: Option<PathBuf>) -> Option<PathBuf> {
+        if dir.as_ref().is_some_and(|d| !can_be_saved(d)) {
+            self.notice = Some(Notice::error("That folder's name isn't valid text: rename it first".into()));
+            return None;
+        }
+        dir
+    }
+
     fn folders_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_folders;
         let mut changed = false;
@@ -3168,7 +3377,7 @@ impl App {
                 ui.add_space(6.0);
                 let row = ui.scope(|ui| folder_entry_row(ui, p, &mut self.folder_input, "folder-input"));
                 ui.data_mut(|d| d.insert_temp(entry_w_id, row.response.rect.width()));
-                if let Some(dir) = row.inner
+                if let Some(dir) = self.settable(row.inner)
                     && add_root(&mut self.cfg.roots, &mut self.cfg.roots_off, &dir)
                 {
                     self.folder_input.clear();
@@ -3233,7 +3442,8 @@ impl App {
                     assign_key(&mut self.cfg.bookmarks, i, k);
                 }
                 ui.add_space(6.0);
-                if let Some(dir) = folder_entry_row(ui, p, &mut self.bookmark_input, "bookmark-input")
+                let picked = folder_entry_row(ui, p, &mut self.bookmark_input, "bookmark-input");
+                if let Some(dir) = self.settable(picked)
                     && add_bookmark(&mut self.cfg.bookmarks, &dir)
                 {
                     self.bookmark_input.clear();
@@ -3295,15 +3505,9 @@ impl App {
             self.list_focus = false;
             caret_to_end(ctx, egui::Id::unique("search"), &self.query);
         }
-        if let Some(dir) = new_dir {
+        if let Some(dir) = self.settable(new_dir) {
             self.playlist_input.clear();
-            self.cfg.playlist_dir = (dir != crate::playlist::default_dir()).then(|| dir.clone());
-            // Edits from here on go to the new folder; a read of the old
-            // one still under way is stale.
-            self.pl_edits += 1;
-            self.pls = Arc::new(Playlists { dir, lists: Vec::new() });
-            self.pl_gen += 1;
-            self.reload_playlists();
+            self.set_playlist_dir(dir);
         }
     }
 
@@ -3452,6 +3656,10 @@ fn next_look(left: Option<f64>) -> Duration {
     Duration::from_secs_f64(secs)
 }
 
+/// How many of the files after a playing one that's taken out of its playlist
+/// are remembered: the first still in the results when it ends is next.
+const FOLLOWERS: usize = 100;
+
 /// Autoplay Next gives up after this many files in a row fail to play.
 const MAX_NEXT_FAILS: u32 = 20;
 
@@ -3580,14 +3788,16 @@ fn start_os_drag(_frame: &eframe::Frame, _path: PathBuf) {}
 fn folder_entry_row(ui: &mut egui::Ui, p: Palette, input: &mut String, id: &str) -> Option<PathBuf> {
     let small = FontId::proportional(12.0);
     ui.horizontal(|ui| {
+        // Never under test: a stray click there opened a real window.
         if ui.button("Browse…").clicked()
+            && !cfg!(test)
             && let Some(dir) = rfd::FileDialog::new().pick_folder()
         {
             return Some(dir);
         }
         // An obvious entry box: its own fill and outline (blue while
         // typing), "…" until something is typed.
-        let id = ui.make_persistent_id(id);
+        let id = egui::Id::unique(id);
         let focused = ui.memory(|m| m.focused()) == Some(id);
         let te = ui.add(
             egui::TextEdit::singleline(input)
@@ -3685,6 +3895,9 @@ fn reveal_in_explorer(path: &std::path::Path) -> std::io::Result<()> {
     // The new explorer.exe hands the request to the running shell process,
     // which Windows won't let take the foreground from us unless we allow
     // it; without this the window opens behind Totems.
+    if cfg!(test) {
+        return Ok(()); // no Explorer windows from a test
+    }
     // SAFETY: plain Win32 call with no pointers.
     unsafe {
         windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
@@ -3728,6 +3941,35 @@ fn indexing_text(ix: &Indexer) -> String {
         fmt_int(ix.scanned.load(Relaxed) as u64),
         fmt_int(ix.scanned_dirs.load(Relaxed) as u64)
     )
+}
+
+/// Take Tab (or Shift+Tab) from egui, which would move the keyboard to the
+/// next widget. It has seen the key by the time we do, so its move is called
+/// off too: consuming the key alone left the volume fader with the arrow
+/// keys. Returns whether it was pressed.
+fn cancel_tab(ctx: &egui::Context) -> bool {
+    let tab = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab));
+    if tab {
+        ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+    }
+    tab
+}
+
+/// Take the keyboard back from the main window's own widgets (the volume
+/// fader, the waveform, a row): they have no use for it, and while one has it
+/// the list's keys do nothing. Text boxes, menus and dialogs keep it.
+fn free_keyboard(ctx: &egui::Context, search_id: egui::Id) {
+    if let Some(id) = ctx.memory(|m| m.focused())
+        && id != search_id
+        && egui::TextEdit::load_state(ctx, id).is_none()
+        && ctx.read_response(id).is_some_and(|r| r.layer_id.order == egui::Order::Background)
+    {
+        ctx.memory_mut(|m| m.surrender_focus(id));
+    }
+}
+
+fn new_name_id() -> egui::Id {
+    egui::Id::unique("playlist-new-name")
 }
 
 /// Width of Ctrl+P's "New…" name box.
@@ -3886,8 +4128,11 @@ impl eframe::App for App {
         self.pump_playlists();
         if self.pl_menu.is_some() {
             self.playlist_menu_keys(&ctx);
-        } else if keyboard_is_ours(&ctx, search_id) {
-            self.handle_keys(&ctx, search_id);
+        } else {
+            free_keyboard(&ctx, search_id);
+            if keyboard_is_ours(&ctx, search_id) {
+                self.handle_keys(&ctx, search_id);
+            }
         }
         self.pump_search();
         if let Some(e) = self.indexer.take_save_error() {
@@ -4067,6 +4312,8 @@ impl eframe::App for App {
             self.help_window(&ctx);
         }
 
+        self.other_text = !keyboard_is_ours(&ctx, search_id);
+
         if let Some(d) = self.drag_out.take() {
             let file = match d {
                 DragOut::File(p) => Ok(p),
@@ -4106,9 +4353,13 @@ impl eframe::App for App {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "config", &self.cfg);
+        self.backup.save(&self.cfg);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.pl_io.finish(Duration::from_secs(3));
+        // eframe has just called `save`.
+        self.backup.finish(Duration::from_secs(3));
         crate::region::cleanup(crate::region::GRACE);
     }
 }
@@ -4834,6 +5085,7 @@ mod app_tests {
             let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
             cc.storage = Some(&settings);
             let mut rig = Rig { app: App::new(&cc), ctx, frame: eframe::Frame::_new_kittest(), dir, due };
+            rig.app.player.finish_opening();
             if rig.app.player.device_error.is_some() {
                 eprintln!("no output device; skipping");
                 return None;
@@ -4917,6 +5169,7 @@ mod app_tests {
     impl Drop for Rig {
         fn drop(&mut self) {
             self.app.player.stop();
+            self.app.pl_io.finish(Duration::from_secs(5)); // a late save would make the folder again
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
@@ -4962,7 +5215,7 @@ mod app_tests {
         b[4..8].copy_from_slice(&(data + 36).to_le_bytes());
         b[40..44].copy_from_slice(&data.to_le_bytes());
         std::fs::write(&p, b).unwrap();
-        assert_eq!(crate::decode::Source::open(&p).unwrap().info.duration, Some(12.0), "what the header says");
+        assert_eq!(crate::decode::Source::open(&p).unwrap().info.duration, Some(4.0), "what the file holds");
         r.play(0);
         let length = |a: &App| a.player.info().and_then(|i| i.duration);
         r.frames_until(|a| length(a).is_some_and(|d| d != 12.0));
@@ -5014,6 +5267,139 @@ mod app_tests {
                 .collect();
             us.sort_by(f64::total_cmp);
             println!("zoom {zoom:>4}: median {:.0} us, 5 % below {:.0}, 95 % below {:.0}", us[1000], us[100], us[1900]);
+        }
+    }
+
+    /// A cell cut short shows all of its text while the pointer rests on it.
+    #[test]
+    fn a_cut_short_cell_shows_all_of_it_on_hover() {
+        let Some(mut r) = Rig::new("a-folder-with-a-name-far-too-long-for-the-path-column-of-such-a-narrow-window", &[0.1], |_| ()) else { return };
+        let dir = r.app.res_index.as_ref().unwrap().dir_str(0).to_string();
+        let list = r.app.list_rect.unwrap();
+        let at = egui::pos2(r.app.header_rects[1].left() + 40.0, list.top() + ROW_H * 0.5);
+        let mut whole = 0;
+        for n in 0..120 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 600.0))),
+                events: if n == 0 { vec![Event::PointerMoved(at)] } else { Vec::new() },
+                time: Some(1000.0 + n as f64 / 60.0),
+                ..Default::default()
+            };
+            let (app, frame) = (&mut r.app, &mut r.frame);
+            let out = r.ctx.run_ui(raw, |ui| eframe::App::ui(app, ui, frame));
+            whole = out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == dir && !t.galley.elided)).count();
+        }
+        assert_eq!(whole, 1, "no tooltip for {dir}");
+    }
+
+    /// What start-up does on the UI thread before and at the first frame.
+    #[test]
+    #[ignore]
+    fn bench_startup() {
+        for _ in 0..4 {
+            let ctx = egui::Context::default();
+            let t = Instant::now();
+            crate::fonts::install(&ctx);
+            let fonts = t.elapsed();
+            let t = Instant::now();
+            let player = Player::new(Arc::new(|| ()), None);
+            let open = t.elapsed();
+            drop(player);
+            let cfg = Config { playlist_dir: Some(std::env::temp_dir().join("totems-no-lists")), volume_db: MIN_DB, ..Config::without_roots() };
+            let settings = Settings(ron::to_string(&cfg).unwrap());
+            let mut cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+            cc.storage = Some(&settings);
+            let t = Instant::now();
+            let mut app = App::new(&cc);
+            let new = t.elapsed();
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut frames = Vec::new();
+            for _ in 0..3 {
+                let t = Instant::now();
+                let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1100.0, 680.0))), ..Default::default() };
+                let out = cc.egui_ctx.run_ui(raw, |ui| { eframe::App::logic(&mut app, ui.ctx(), &mut frame); eframe::App::ui(&mut app, ui, &mut frame) });
+                std::hint::black_box(cc.egui_ctx.tessellate(out.shapes, 1.0));
+                frames.push(t.elapsed());
+            }
+            println!("fonts::install {fonts:.1?}, Player::new {open:.1?}, App::new {new:.1?}, first frames {frames:.1?}");
+        }
+    }
+
+    /// The UI and tessellation of a whole frame, 79k results: `cargo test
+    /// --release bench_frame -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_frame() {
+        use crate::index::{Index, RawEntry};
+        for (w, h) in [(1920.0, 1080.0), (2160.0, 1900.0)] {
+            let Some(mut r) = Rig::new("frame", &[60.0], |c| c.looping = true) else { return };
+            r.app.select(0, false, false);
+            r.frames_until(|a| a.wave_rect.is_some());
+            std::thread::sleep(Duration::from_secs(1));
+            r.frames_until(|a| !a.indexer.scanning.load(Relaxed));
+            let dirs: Vec<String> = (0..3300).map(|i| format!("F:\\Samples\\Vendor {}\\Library number {i}\\Impacts & Whooshes", i % 50)).collect();
+            let entries = (0..79_000usize).map(|i| RawEntry {
+                dir: (i * 7919 % 3300) as u32,
+                name: format!("Impact_Metal_Door Slam_{i:06}_Stereo.wav"),
+                size: (i * 7919 % 50_000_000) as u64,
+                mtime: 1_600_000_000 + i as i64 * 977,
+            }).collect();
+            let ix = Arc::new(Index::build(dirs, entries));
+            let info = Info { duration: Some(3.2), rate: 48000, ..Default::default() };
+            for i in 0..12_000 {
+                r.app.infos.put(&ix.full_path(i), (ix.size[i], ix.mtime[i]), &info);
+            }
+            r.app.res_index = Some(ix.clone());
+            r.app.results = Arc::new((0..79_000).collect());
+            r.app.highlights = vec!["door".into(), "metal".into()];
+            r.app.sel_row = Some(3);
+            for case in ["idle", "scrolling", "playing", "playing + spectrum"] {
+                let playing = case.starts_with("playing");
+                r.app.cfg.spectrum = case.ends_with("spectrum");
+                if playing {
+                    r.app.player.play(r.dir.join("0.wav"), 0.0);
+                }
+                let (mut ui, mut tess) = (Vec::new(), Vec::new());
+                let mut verts = 0;
+                for n in 0..700 {
+                    let list = r.app.list_rect.unwrap().center();
+                    let events = if case == "scrolling" { vec![Event::PointerMoved(list), tests::wheel(egui::MouseWheelUnit::Line, -1.0)] } else { Vec::new() };
+                    let mut raw = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(w, h))),
+                        events,
+                        time: Some(1000.0 + n as f64 / 80.0),
+                        ..Default::default()
+                    };
+                    let (app, frame) = (&mut r.app, &mut r.frame);
+                    if app.cfg.spectrum {
+                        let noise: Vec<f32> = (0..1200).map(|k| ((k * 7919 + n * 31) % 1000) as f32 / 1000.0 - 0.5).collect();
+                        app.player.shared.tap.write(&noise, 2);
+                    }
+                    let t = Instant::now();
+                    eframe::App::raw_input_hook(app, &r.ctx, &mut raw);
+                    let out = r.ctx.run_ui(raw, |ui| {
+                        eframe::App::logic(app, ui.ctx(), frame);
+                        eframe::App::ui(app, ui, frame);
+                    });
+                    let a = t.elapsed();
+                    let t = Instant::now();
+                    let prims = r.ctx.tessellate(out.shapes, out.pixels_per_point);
+                    let b = t.elapsed();
+                    if n >= 200 {
+                        ui.push(a.as_secs_f64() * 1e6);
+                        tess.push(b.as_secs_f64() * 1e6);
+                        verts = prims.iter().map(|p| if let egui::epaint::Primitive::Mesh(m) = &p.primitive { m.vertices.len() } else { 0 }).sum();
+                    }
+                    if playing {
+                        std::thread::sleep(Duration::from_millis(3));
+                    }
+                }
+                let n = ui.len();
+                ui.sort_by(f64::total_cmp);
+                tess.sort_by(f64::total_cmp);
+                println!("{w}x{h} {:>2} rows {case:<18} ui {:>5.0} us (10 % below {:>5.0})  tessellation {:>4.0}  {verts} vertices", r.app.page_rows, ui[n / 2], ui[n / 10], tess[n / 2]);
+                assert_eq!(r.app.results.len(), 79_000);
+            }
         }
     }
 
@@ -5075,6 +5461,540 @@ mod app_tests {
             r.play(0);
             let (names, _) = r.minimised_until(|a| a.notice.is_some());
             assert_eq!(names.len(), MAX_NEXT_FAILS as usize);
+        }
+    }
+
+    fn press(key: Key, modifiers: Modifiers) -> Event {
+        Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    const CTRL: Modifiers = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+
+    fn button(pos: egui::Pos2, button: egui::PointerButton, pressed: bool) -> Event {
+        Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }
+    }
+
+    fn rows(a: &App) -> Vec<usize> {
+        a.multi.rows().collect()
+    }
+
+    /// Any file changing on disk made the next Shift+arrow start over from
+    /// the current row.
+    #[test]
+    fn a_shift_range_goes_on_after_an_index_update() {
+        let Some(mut r) = Rig::new("anchor", &[0.1; 6], |c| c.autoplay = false) else { return };
+        r.app.query = String::new();
+        r.frames_until(|a| a.res_lists.is_empty() && a.results.len() == 6);
+        r.app.select(1, false, false);
+        r.app.extend_to(3, false);
+        wav(&r.dir.join("00.wav"), 4800); // every row but the first moves down
+        r.frames_until(|a| a.results.len() == 7);
+        assert_eq!(rows(&r.app), [2, 3, 4]);
+        r.frame(vec![press(Key::ArrowDown, Modifiers::SHIFT)]);
+        assert_eq!(rows(&r.app), [2, 3, 4, 5]);
+    }
+
+    /// Adding before the folder had been read made a new, empty playlist of
+    /// that name and saved it over the real one.
+    #[test]
+    fn nothing_is_edited_before_the_playlists_are_read() {
+        let Some(mut r) = Rig::new("early", &[0.1; 3], |c| c.autoplay = false) else { return };
+        // Another folder, with a playlist of the same name.
+        let dir = r.dir.join("other");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("t.m3u8");
+        std::fs::write(&file, "F:\\a.wav\nF:\\b.wav\n").unwrap();
+        r.app.select(0, false, false);
+        r.app.remove_from_playlist();
+        assert_eq!(r.app.pl_undo.len(), 1);
+        r.app.select(1, false, false);
+        r.app.set_playlist_dir(dir);
+        assert!(r.app.pl_undo.is_empty(), "Ctrl+Z would put the old folder's file into this one");
+        r.app.add_to_playlist("t", false);
+        assert_eq!(r.app.notice.as_ref().unwrap().text, "Playlists still loading");
+        r.app.open_playlist_menu(&r.ctx, false);
+        assert!(r.app.pl_menu.is_none());
+        r.frames_until(|a| a.pl_read == PlRead::Done);
+        r.app.add_to_playlist("t", false);
+        r.app.pl_io.finish(Duration::from_secs(10));
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(text.lines().filter(|l| l.ends_with(".wav")).count(), 3, "{text}");
+    }
+
+    /// A playlist file that turned up since the last look isn't written over
+    /// by a new one of its name, and shows up instead.
+    #[test]
+    fn a_new_playlist_never_replaces_a_file() {
+        let Some(mut r) = Rig::new("exists", &[0.1; 3], |c| c.autoplay = false) else { return };
+        let file = r.dir.join("lists").join("Vox.m3u8");
+        std::fs::write(&file, "F:\\a.wav\nF:\\b.wav\n").unwrap();
+        r.app.select(0, false, false);
+        r.app.add_to_playlist("Vox", false);
+        r.frames_until(|a| a.pls.get("Vox").is_some_and(|l| l.paths.len() == 2));
+        assert_eq!(r.app.notice.as_ref().unwrap().text, "Not saved: Vox.m3u8 is already there");
+        r.app.add_to_playlist("Vox", false);
+        r.app.pl_io.finish(Duration::from_secs(10));
+        assert_eq!(std::fs::read_to_string(&file).unwrap().matches(".wav").count(), 3);
+    }
+
+    /// The folder going away (a drive unplugged) emptied every playlist.
+    #[test]
+    fn playlists_outlive_their_folder() {
+        let Some(mut r) = Rig::new("gone", &[0.1; 3], |c| c.autoplay = false) else { return };
+        std::fs::remove_dir_all(r.dir.join("lists")).unwrap();
+        r.app.reload_playlists();
+        r.frames_until(|a| a.notice.is_some());
+        assert_eq!(r.app.pls.get("t").unwrap().paths.len(), 3);
+        // Never read at all: no edits until it has been.
+        let file = r.dir.join("file");
+        std::fs::write(&file, "").unwrap();
+        r.app.set_playlist_dir(file); // a file can't be listed
+        r.frames_until(|a| a.pl_read == PlRead::Failed);
+        assert!(!r.app.playlists_ready());
+        // A folder that isn't there yet has no playlists, unless what it
+        // would be in isn't there either (a drive that's unplugged).
+        r.app.set_playlist_dir(r.dir.join("new"));
+        r.frames_until(|a| a.pl_read == PlRead::Done);
+        r.app.set_playlist_dir(r.dir.join("unplugged").join("lists"));
+        r.frames_until(|a| a.pl_read == PlRead::Failed);
+    }
+
+    fn moved_on(from: &'static str) -> impl Fn(&App) -> bool {
+        move |a| a.player.current.as_ref().is_some_and(|c| !c.path.ends_with(from))
+    }
+
+    /// The place to go on from was a row number, wrong as soon as rows moved.
+    #[test]
+    fn a_removed_playing_file_is_followed_by_the_next_however_rows_move() {
+        type Change = fn(&mut Rig);
+        let changes: [(&str, &str, Change); 5] = [
+            ("undo above", "4", |r| {
+                r.app.select(1, false, false);
+                r.app.remove_from_playlist();
+                r.frames_until(|a| a.results.len() == 4);
+                r.app.undo_remove();
+                r.frames_until(|a| a.results.len() == 5);
+            }),
+            ("new words", "4", |r| {
+                r.app.query = "pl:t <2 | 4 | 5>".into();
+                r.frames_until(|a| a.results.len() == 3);
+            }),
+            ("moved", "4", |r| {
+                r.app.select(3, false, false); // file 4
+                r.app.move_in_playlist(true);
+                r.frames_until(|a| a.entry_path(2).is_some_and(|p| p.ends_with("4.wav")));
+            }),
+            ("sorted", "4", |r| {
+                (r.app.cfg.sort, r.app.cfg.ascending) = (SortKey::Name, false);
+                r.frames_until(|a| a.entry_path(0).is_some_and(|p| p.ends_with("5.wav")));
+            }),
+            ("the next one gone too", "5", |r| {
+                r.app.select(3, false, false);
+                r.app.remove_from_playlist();
+                r.frames_until(|a| a.results.len() == 4);
+            }),
+        ];
+        for (what, want, change) in changes {
+            let Some(mut r) = Rig::new("follow", &[0.6; 6], |c| (c.autoplay, c.autoplay_next) = (false, true)) else { return };
+            r.play(3);
+            r.app.remove_from_playlist();
+            r.frames_until(|a| a.results.len() == 5);
+            change(&mut r);
+            assert_eq!(r.minimised_until(moved_on("3.wav")).0, ["3", want], "{what}");
+        }
+    }
+
+    /// Delete held down can outrun the search: the second one selected the
+    /// file it had just taken out.
+    #[test]
+    fn deletes_faster_than_the_search_keep_a_selection() {
+        let Some(mut r) = Rig::new("deletes", &[0.1; 6], |c| c.autoplay = false) else { return };
+        r.app.select(1, false, false);
+        (0..3).for_each(|_| r.app.remove_from_playlist());
+        r.frames_until(|a| a.results.len() == 3);
+        assert_eq!((r.app.sel_row, r.app.sel_path.clone()), (Some(1), Some(r.dir.join("4.wav"))));
+        // The end of the list: back up.
+        r.app.select(2, false, false);
+        (0..2).for_each(|_| r.app.remove_from_playlist());
+        r.frames_until(|a| a.results.len() == 1);
+        assert_eq!((r.app.sel_row, r.app.sel_path.clone()), (Some(0), Some(r.dir.join("0.wav"))));
+    }
+
+    /// Ctrl+P's menu is open: what's typed went into the search box.
+    #[test]
+    fn typing_does_not_reach_the_search_box_from_the_playlist_menu() {
+        let Some(mut r) = Rig::new("menu", &[0.1; 3], |c| c.autoplay = false) else { return };
+        r.app.select(0, false, false);
+        r.app.list_focus = true;
+        r.frame(vec![]);
+        r.frame(vec![press(Key::P, CTRL)]);
+        r.frame(vec![press(Key::Space, Modifiers::NONE), Event::Text(" ".into())]);
+        r.frame(vec![press(Key::Backspace, Modifiers::NONE), Event::Text("x".into()), Event::Paste("y".into())]);
+        r.frame(vec![press(Key::Tab, Modifiers::NONE)]);
+        assert_eq!((r.app.query.as_str(), r.app.pl_menu.as_ref().map(|m| m.hot)), ("pl:t", Some(0)));
+        // New…: the name box gets it all.
+        r.frame(vec![press(Key::ArrowDown, Modifiers::NONE)]);
+        r.frame(vec![press(Key::Enter, Modifiers::NONE)]);
+        r.frame(vec![]);
+        r.frame(vec![Event::Text("a b".into())]);
+        r.frame(vec![press(Key::Backspace, Modifiers::NONE)]);
+        assert_eq!(r.app.pl_menu.as_ref().and_then(|m| m.new_name.as_deref()), Some("a "));
+        r.frame(vec![press(Key::Escape, Modifiers::NONE)]);
+        r.frame(vec![]);
+        r.app.list_focus = false;
+        r.frame(vec![Event::Text("1".into())]);
+        assert_eq!(r.app.query, "pl:t1", "and the search box after it closes");
+    }
+
+    /// egui moved the keyboard on to the volume fader too: ↓ did nothing and
+    /// → turned the volume up.
+    #[test]
+    fn tab_goes_between_the_search_box_and_the_list_only() {
+        let Some(mut r) = Rig::new("tab", &[0.1; 5], |c| (c.autoplay, c.volume_db) = (false, -30.0)) else { return };
+        r.app.query = String::new();
+        r.frames_until(|a| a.res_lists.is_empty() && a.results.len() == 5);
+        let search = egui::Id::unique("search");
+        for (i, mods) in [Modifiers::NONE, Modifiers::SHIFT, Modifiers::NONE].into_iter().enumerate() {
+            r.app.list_focus = false;
+            r.app.select(0, false, false);
+            r.frame(vec![press(Key::Tab, mods)]);
+            assert!(r.app.list_focus);
+            for want in 1..3 {
+                r.frame(vec![press(Key::ArrowDown, Modifiers::NONE)]);
+                assert_eq!(r.app.sel_row, Some(want), "round {i}");
+            }
+            r.frame(vec![press(Key::ArrowRight, Modifiers::NONE)]);
+            assert_eq!(r.app.cfg.volume_db, -30.0);
+            r.frame(vec![press(Key::Tab, mods)]);
+            assert!(!r.app.list_focus);
+            assert_eq!(r.ctx.memory(|m| m.focused()), Some(search));
+        }
+    }
+
+    #[test]
+    fn typing_goes_on_after_tab_filled_in_a_playlist() {
+        let Some(mut r) = Rig::new("tab-pl", &[0.1; 5], |c| c.autoplay = false) else { return };
+        r.app.query = "pl:".into();
+        r.frame(vec![]);
+        r.frame(vec![press(Key::Tab, Modifiers::NONE)]);
+        assert_eq!(r.app.query, "pl:t ");
+        r.frame(vec![Event::Text("4".into())]);
+        assert_eq!(r.app.query, "pl:t 4");
+    }
+
+    /// Nothing in the main window keeps the keyboard, however it got it.
+    #[test]
+    fn the_fader_and_the_waveform_never_hold_the_keyboard() {
+        let Some(mut r) = Rig::new("hold", &[0.1; 5], |c| c.autoplay = false) else { return };
+        r.app.select(0, false, false);
+        r.frame(vec![]);
+        // From a dialog's text box Tab is egui's, and goes on into the window.
+        r.app.show_folders = true;
+        r.frame(vec![]);
+        r.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("folder-input")));
+        r.frame(vec![]);
+        let mut lists = 0;
+        for i in 0..12 {
+            r.frame(vec![press(Key::Tab, Modifiers::NONE)]);
+            // egui hands it over in the next frame; it's ours in the one after.
+            (0..2).for_each(|_| r.frame(vec![]));
+            let held = r.ctx.memory(|m| m.focused()).and_then(|f| r.ctx.read_response(f));
+            assert!(held.as_ref().is_none_or(|h| h.layer_id.order != egui::Order::Background), "Tab {i}: {:?}", held.map(|h| h.rect));
+            if held.is_none() {
+                lists += 1;
+                r.app.select(0, false, false);
+                r.frame(vec![press(Key::ArrowDown, Modifiers::NONE)]);
+                assert_eq!(r.app.sel_row, Some(1), "Tab {i}");
+            }
+        }
+        assert!(lists > 0, "never left the dialog");
+        r.app.show_folders = false;
+        r.frame(vec![]);
+        for x in [r.on_wave(0.5), egui::pos2(746.0, 588.0)] {
+            r.frame(vec![Event::PointerMoved(x)]);
+            r.frame(vec![button(x, egui::PointerButton::Primary, true)]);
+            r.frame(vec![button(x, egui::PointerButton::Primary, false)]);
+            r.app.select(0, false, false);
+            r.frame(vec![press(Key::ArrowDown, Modifiers::NONE)]);
+            assert_eq!(r.app.sel_row, Some(1), "after a click at {x}");
+        }
+    }
+
+    /// Esc stopped the sound and left the menu open.
+    #[test]
+    fn esc_closes_an_open_menu_and_plays_on() {
+        let Some(mut r) = Rig::new("esc", &[5.0; 2], |_| ()) else { return };
+        r.play(0);
+        r.frames_until(|a| a.player.state() == State::Playing);
+        let pos = egui::pos2(14.0, 9.0); // File
+        r.frame(vec![Event::PointerMoved(pos)]);
+        r.frame(vec![button(pos, egui::PointerButton::Primary, true)]);
+        r.frame(vec![button(pos, egui::PointerButton::Primary, false)]);
+        r.frame(vec![]);
+        assert!(egui::Popup::is_any_open(&r.ctx));
+        r.frame(vec![press(Key::Escape, Modifiers::NONE)]);
+        r.frame(vec![]);
+        assert!(!egui::Popup::is_any_open(&r.ctx));
+        assert!(r.app.player.state() == State::Playing);
+        r.frame(vec![press(Key::Escape, Modifiers::NONE)]);
+        assert!(r.app.player.state() == State::Idle, "with no menu open it stops");
+    }
+
+    /// In a dialog's text box Esc leaves the box; it stopped the sound too.
+    #[test]
+    fn esc_in_the_folders_box_plays_on() {
+        let Some(mut r) = Rig::new("esc-box", &[5.0; 2], |_| ()) else { return };
+        r.play(0);
+        r.frames_until(|a| a.player.state() == State::Playing);
+        r.app.show_folders = true;
+        (0..3).for_each(|_| r.frame(vec![]));
+        // Not by a click: beside the box is Browse…, which opens a window.
+        let folder_box = egui::Id::unique("folder-input");
+        r.ctx.memory_mut(|m| m.request_focus(folder_box));
+        r.frame(vec![]);
+        r.frame(vec![Event::Text("F:".into())]);
+        assert_eq!(r.app.folder_input, "F:");
+        r.frame(vec![press(Key::Escape, Modifiers::NONE)]);
+        assert!(r.app.player.state() == State::Playing);
+        assert_ne!(r.ctx.memory(|m| m.focused()), Some(folder_box));
+        r.frame(vec![press(Key::Escape, Modifiers::NONE)]);
+        assert!(r.app.player.state() == State::Idle, "out of the box it stops");
+    }
+
+    /// A sound ending while a selection was dragged on it: the drag went on
+    /// on the next file.
+    #[test]
+    fn a_waveform_drag_stays_on_its_file() {
+        let Some(mut r) = Rig::new("wdrag", &[0.6, 0.6], |c| c.autoplay_next = true) else { return };
+        r.play(0);
+        r.frames_until(|a| a.player.state() == State::Playing && a.player.info().is_some());
+        let start = |r: &mut Rig| {
+            let from = r.on_wave(0.2);
+            r.frame(vec![Event::PointerMoved(from)]);
+            r.frame(vec![button(from, egui::PointerButton::Primary, true)]);
+            for x in [0.4, 0.6] {
+                r.frame(vec![Event::PointerMoved(r.on_wave(x))]);
+            }
+            assert!(r.app.wave_drag.is_some());
+        };
+        let on = |r: &Rig| r.app.wsel.as_ref().map(|w| w.0.file_name().unwrap().to_owned());
+        start(&mut r);
+        r.frames_until(|a| a.player.state() == State::Ended);
+        (0..5).for_each(|_| r.frame(vec![]));
+        assert_eq!(on(&r), Some("0.wav".into()));
+        let to = r.on_wave(0.6);
+        r.frame(vec![button(to, egui::PointerButton::Primary, false)]);
+        assert_eq!(on(&r), Some("0.wav".into()));
+        assert!(r.app.player.current.as_ref().is_some_and(|c| c.path.ends_with("0.wav") && c.end.is_some()));
+        // Another file under the drag ends it.
+        r.app.wsel = None; // a drag from inside it is a file drag
+        start(&mut r);
+        r.app.select(1, false, false);
+        r.frame(vec![Event::PointerMoved(r.on_wave(0.7))]);
+        r.frame(vec![button(r.on_wave(0.7), egui::PointerButton::Primary, false)]);
+        assert_eq!((on(&r), r.app.wave_drag), (None, None));
+        // And with nothing dragged, the list moves on.
+        r.play(0);
+        r.frames_until(moved_on("0.wav"));
+    }
+
+    /// Only the list is drawn, so no OS drag can start.
+    #[test]
+    fn only_the_left_button_drags_a_file_out() {
+        let Some(mut r) = Rig::new("rdrag", &[0.1; 5], |c| c.autoplay = false) else { return };
+        let a = r.app.list_rect.unwrap().left_top() + Vec2::new(60.0, ROW_H * 2.5);
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 600.0)));
+        for (with, drags) in [(egui::PointerButton::Secondary, false), (egui::PointerButton::Middle, false), (egui::PointerButton::Primary, true)] {
+            let far = a + Vec2::new(24.0, 0.0);
+            for e in [Event::PointerMoved(a), Event::PointerMoved(a), button(a, with, true), Event::PointerMoved(far), button(far, with, false)] {
+                let _ = ctx.run_ui(egui::RawInput { screen_rect, events: vec![e], ..Default::default() }, |ui| r.app.table(ui));
+            }
+            assert_eq!(r.app.drag_out.take().is_some(), drags && DRAG_OUT_SUPPORTED, "{with:?}");
+        }
+    }
+
+    /// One such folder, and no setting was saved any more.
+    #[test]
+    #[cfg(windows)]
+    fn a_folder_that_cannot_be_saved_is_refused() {
+        use std::os::windows::ffi::OsStringExt;
+        let odd = PathBuf::from(std::ffi::OsString::from_wide(&[0x46, 0x3A, 0x5C, 0xD800, 0x61]));
+        assert!(ron::to_string(&Config { roots: vec![odd.clone()], ..Config::without_roots() }).is_err());
+        let (mut roots, mut off, mut marks) = (Vec::new(), Vec::new(), Vec::new());
+        assert!(!add_root(&mut roots, &mut off, &odd) && !add_bookmark(&mut marks, &odd));
+        assert!(roots.is_empty() && marks.is_empty());
+        let Some(mut r) = Rig::new("odd", &[0.1], |_| ()) else { return };
+        assert_eq!(r.app.settable(Some(odd)), None);
+        assert!(r.app.notice.take().is_some_and(|n| n.error));
+        assert!(r.app.settable(Some(r.dir.clone())).is_some() && r.app.settable(None).is_none());
+        assert!(r.app.notice.is_none());
+    }
+
+    /// A power cut while eframe saved: the folders come back from the
+    /// safety copy, with a word about it, and later changes go in the copy.
+    #[test]
+    fn damaged_settings_are_restored_at_start() {
+        crate::indexer::sweep_test_temp();
+        let dir = std::env::temp_dir().join(format!("totems-app-backup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let copy = dir.join("config-backup.ron");
+        let cfg = Config { roots: vec![dir.clone()], playlist_dir: Some(dir.join("lists")), volume_db: MIN_DB, ..Config::without_roots() };
+        let good = ron::to_string(&cfg).unwrap();
+        std::fs::write(&copy, &good).unwrap();
+        let start = |stored: &str| {
+            let settings = Settings(stored.into());
+            let mut cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+            cc.storage = Some(&settings);
+            App::with_backup(&cc, Some(copy.clone()))
+        };
+        let mut app = start(&good[..good.len() / 2]);
+        assert_eq!(ron::to_string(&app.cfg).unwrap(), good);
+        assert_eq!(app.notice.as_ref().unwrap().text, "Settings restored from the safety copy");
+        app.cfg.dark = true;
+        eframe::App::save(&mut app, &mut Settings(String::new()));
+        eframe::App::on_exit(&mut app, None);
+        assert!(load_config(&std::fs::read_to_string(&copy).unwrap()).dark);
+        let app = start(&good);
+        assert!(!app.cfg.dark && app.notice.is_none(), "good settings win over the copy");
+    }
+
+    /// The playhead's crown panicked in a window with no room for it.
+    #[test]
+    fn any_window_size_can_be_drawn() {
+        for h in [None, Some(0.0), Some(1e30), Some(f32::NAN), Some(-50.0)] {
+            let Some(mut r) = Rig::new("size", &[0.5; 40], |c| (c.spectrum, c.spectrum_h) = (true, h)) else { return };
+            r.play(3);
+            r.app.wsel = Some((r.dir.join("3.wav"), 0.1, 0.2));
+            for (w, h) in [(420.0, 240.0), (84.0, 48.0), (30.0, 20.0), (24.0, 24.0), (1.0, 1.0), (0.0, 0.0), (4000.0, 90.0), (900.0, 600.0)] {
+                for notches in [0.0, 5.0, 200.0, -200.0] {
+                    r.app.wave_wheel = [notches; 3];
+                    let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(w, h)));
+                    let (app, frame) = (&mut r.app, &mut r.frame);
+                    let out = r.ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| {
+                        eframe::App::logic(app, ui.ctx(), frame);
+                        eframe::App::ui(app, ui, frame);
+                    });
+                    let _ = r.ctx.tessellate(out.shapes, out.pixels_per_point);
+                }
+            }
+        }
+    }
+
+    /// A reload dropped for an edit made meanwhile was never asked for again,
+    /// and still let its files be written over, though they were never shown.
+    #[test]
+    fn a_dropped_reload_is_asked_for_again() {
+        let Some(mut r) = Rig::new("dropped", &[0.1; 3], |c| c.autoplay = false) else { return };
+        let file = r.dir.join("lists").join("Kicks.m3u8");
+        std::fs::write(&file, "F:\\a.wav\nF:\\b.wav\n").unwrap();
+        r.app.select(0, false, false);
+        r.app.reload_playlists(); // the window gets the focus
+        r.app.remove_from_playlist(); // an edit before it lands
+        // Made before anything is taken in: refused, and the file is shown.
+        r.app.select(1, false, false);
+        r.app.add_to_playlist("Kicks", false);
+        r.frames_until(|a| a.pls.get("Kicks").is_some_and(|l| l.paths.len() == 2));
+        assert_eq!(std::fs::read_to_string(&file).unwrap().matches(".wav").count(), 2);
+        assert_eq!(r.app.pls.get("t").unwrap().paths.len(), 2, "the edit stays");
+        // Dropped with nothing else to ask for it: it's asked for again.
+        std::fs::write(r.dir.join("lists").join("Vox.m3u8"), "F:\\a.wav\n").unwrap();
+        r.app.reload_playlists();
+        r.app.undo_remove();
+        r.frames_until(|a| a.pls.get("Vox").is_some());
+        assert_eq!(r.app.pls.get("t").unwrap().paths.len(), 3);
+    }
+
+    /// Draw a frame and return what it asks of the OS (nothing is done).
+    fn asks(r: &mut Rig, events: Vec<Event>, modifiers: Modifiers) -> egui::PlatformOutput {
+        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 600.0)));
+        let mut all = vec![Event::ModifiersChanged(modifiers)];
+        all.extend(events);
+        let raw = egui::RawInput { screen_rect, events: all, ..Default::default() };
+        let (app, frame) = (&mut r.app, &mut r.frame);
+        let out = r.ctx.run_ui(raw, |ui| {
+            eframe::App::logic(app, ui.ctx(), frame);
+            eframe::App::ui(app, ui, frame);
+        });
+        out.platform_output
+    }
+
+    /// The cells take no room, and the Path cell was taken to have none: a
+    /// click on it was one on the row, and a right-click did nothing.
+    #[test]
+    fn clicks_on_the_path_cell_are_its_own() {
+        let Some(mut r) = Rig::new("path-cell", &[0.1; 5], |c| c.autoplay = false) else { return };
+        r.app.select(0, false, false);
+        r.frame(vec![]);
+        let y = r.app.list_rect.unwrap().top() + ROW_H * 2.5; // row 2
+        let (name, path) = (egui::pos2(r.app.header_rects[0].center().x, y), egui::pos2(r.app.header_rects[1].center().x, y));
+        let click = |r: &mut Rig, pos, which, modifiers| {
+            let event = |pressed| Event::PointerButton { pos, button: which, pressed, modifiers };
+            asks(r, vec![Event::PointerMoved(pos)], modifiers);
+            asks(r, vec![event(true)], modifiers);
+            asks(r, vec![event(false)], modifiers)
+        };
+        let copied = |out: &egui::PlatformOutput| {
+            out.commands.iter().find_map(|c| if let egui::OutputCommand::CopyText(t) = c { Some(t.clone()) } else { None })
+        };
+        let (left, right) = (egui::PointerButton::Primary, egui::PointerButton::Secondary);
+        let folder = r.app.entry_path(2).unwrap().parent().unwrap().to_string_lossy().into_owned();
+        assert_eq!(copied(&click(&mut r, path, right, Modifiers::NONE)), Some(folder));
+        let file = r.app.entry_path(2).unwrap().to_string_lossy().into_owned();
+        assert_eq!(copied(&click(&mut r, name, right, Modifiers::NONE)), Some(file));
+        // Ctrl+click: opens the folder (not from a test) and selects nothing.
+        let out = click(&mut r, path, left, CTRL);
+        assert_eq!(out.cursor_icon, egui::CursorIcon::PointingHand);
+        assert_eq!((r.app.sel_row, rows(&r.app)), (Some(0), vec![]));
+        // On the name it's the row's.
+        std::thread::sleep(Duration::from_millis(400)); // not a double-click
+        click(&mut r, name, left, CTRL);
+        assert_eq!(rows(&r.app), [0, 2]);
+    }
+
+    /// A cell takes no room, so a column fitted to its cells shut to its
+    /// narrowest.
+    #[test]
+    fn a_column_can_be_fitted_to_its_text() {
+        let Some(mut r) = Rig::new("divider", &[0.1; 3], |c| c.autoplay = false) else { return };
+        (0..3).for_each(|_| r.frame(vec![]));
+        // A double-click on a divider: whatever egui_extras makes of it, the
+        // column stays wide enough.
+        let folder = r.app.entry_path(0).unwrap().parent().unwrap().to_string_lossy().into_owned();
+        let text = |ctx: &egui::Context, t: &str, size| ctx.fonts_mut(|f| f.layout_no_wrap(t.into(), FontId::proportional(size), Color32::WHITE).size().x);
+        let pos = egui::pos2(r.app.header_rects[1].right(), r.app.list_rect.unwrap().top() + 30.0);
+        r.frame(vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false, true, false] {
+            r.frame(vec![button(pos, egui::PointerButton::Primary, pressed)]);
+        }
+        (0..3).for_each(|_| r.frame(vec![]));
+        assert!(r.app.header_rects[1].width() > text(&r.ctx, &folder, SUB_FONT) + CELL_PAD);
+        // Fitted: as wide as the longest cell, or the heading.
+        for (cells, longest) in [(["short", "a much longer name than that.wav"], "a much longer name than that.wav"), (["", "1"], "Length")] {
+            let mut widths = Vec::new();
+            for fit in [false, true, false, false] {
+                let app = &mut r.app;
+                let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 600.0)));
+                let _ = r.ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| {
+                    let table = TableBuilder::new(ui).id_salt(longest).column(Column::initial(200.0).at_least(20.0).auto_size_this_frame(fit)).column(Column::remainder());
+                    let table = table.resizable(true).header(HEAD_H, |mut h| {
+                        h.col(|ui| {
+                            widths.push(ui.max_rect().width());
+                            app.header_cell(ui, "Length", None, false, NAME_PAD);
+                        });
+                    });
+                    table.body(|mut b| {
+                        for t in cells {
+                            let job = LayoutJob::simple_singleline(t.into(), FontId::proportional(13.0), Color32::WHITE);
+                            b.row(ROW_H, |mut row| _ = row.col(|ui| cell_text(ui, job, NAME_PAD, false, None)));
+                        }
+                    });
+                });
+            }
+            let need = text(&r.ctx, longest, 13.0) + NAME_PAD;
+            assert_eq!(widths[0], 200.0);
+            assert!(widths[3] >= need && widths[3] < need + 10.0, "{longest}: {widths:?}, needs {need}");
         }
     }
 }

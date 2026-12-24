@@ -2,6 +2,8 @@
 //! interleaved f32, seek sample-accurately.
 
 use std::path::{Path, PathBuf};
+use symphonia::core::audio::Channels;
+use symphonia::core::codecs::audio::well_known::{CODEC_ID_PCM_ALAW, CODEC_ID_PCM_F32LE, CODEC_ID_PCM_F64LE, CODEC_ID_PCM_MULAW};
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::common::Limit;
 use symphonia::core::errors::Error;
@@ -19,6 +21,38 @@ pub struct Info {
     pub channels: usize,
     pub bits: Option<u32>,
     pub codec: &'static str,
+    /// Which speakers the channels are for, as a WAV channel mask, if the
+    /// file says and a WAV can: for region exports.
+    pub speakers: Option<u32>,
+}
+
+/// Why a file didn't open.
+#[derive(Debug)]
+pub struct OpenError {
+    pub text: String,
+    /// The file couldn't be read (locked, unplugged, gone), which can pass:
+    /// worth another try. Otherwise it isn't audio Totems can play.
+    pub unreadable: bool,
+}
+
+impl From<String> for OpenError {
+    fn from(text: String) -> Self {
+        Self { text, unreadable: false }
+    }
+}
+
+impl From<&str> for OpenError {
+    fn from(text: &str) -> Self {
+        text.to_string().into()
+    }
+}
+
+impl From<std::io::Error> for OpenError {
+    fn from(e: std::io::Error) -> Self {
+        // Without an OS error code it's symphonia's own, for a file that
+        // ends too soon.
+        Self { text: e.to_string(), unreadable: e.raw_os_error().is_some() }
+    }
 }
 
 impl Info {
@@ -91,9 +125,10 @@ enum Seeking {
     Ogg,
 }
 
-/// `next` hands back an empty buffer after this much skipping towards a
-/// seek's target (a packet passed over counts 1, one decoded 8: about a
-/// millisecond), so a long way never holds up a newer command.
+/// `next` hands back an empty buffer after this much skipping, towards a
+/// seek's target or over damaged packets (a packet passed over counts 1, one
+/// decoded 8: about a millisecond), so a long way never holds up a newer
+/// command.
 const SKIP_SLICE: usize = 512;
 
 /// Sample rates Totems will play: 1 kHz up to twice 768 kHz, the highest
@@ -101,18 +136,26 @@ const SKIP_SLICE: usize = 512;
 const MIN_RATE: u32 = 1_000;
 const MAX_RATE: u32 = 1_536_000;
 
+/// The most channels, and frames in one packet, a header may claim. The
+/// decoder makes room for a packet when it's opened: a CAF of 132 bytes could
+/// ask for 137 GB, which aborts the process. Real files stay far below both
+/// (PCM comes in packets of 1,152 frames, a FLAC block has 65,535 at most).
+const MAX_CHANNELS: usize = 256;
+const MAX_PACKET_FRAMES: u64 = 1 << 20;
+
 fn rate_ok(rate: u32) -> bool {
     (MIN_RATE..=MAX_RATE).contains(&rate)
 }
 
-fn probe(src: Box<dyn MediaSource>, hint: &Hint) -> Result<Box<dyn FormatReader>, String> {
+fn probe(src: Box<dyn MediaSource>, hint: &Hint) -> Result<Box<dyn FormatReader>, OpenError> {
     let mss = MediaSourceStream::new(src, MediaSourceStreamOptions { buffer_len: 64 * 1024 });
     let mut meta = MetadataOptions::default();
     meta.limit_tag_bytes = Limit::Maximum(256 * 1024);
     meta.limit_visual_bytes = Limit::Maximum(0);
     symphonia::default::get_probe().probe(hint, mss, FormatOptions::default(), meta).map_err(|e| match e {
-        Error::Unsupported(_) => "Unsupported format".to_string(),
-        e => e.to_string(),
+        Error::Unsupported(_) => "Unsupported format".into(),
+        Error::IoError(e) => e.into(),
+        e => e.to_string().into(),
     })
 }
 
@@ -159,8 +202,8 @@ fn mpeg_in_wav(file: &std::fs::File) -> Option<(u64, u64)> {
 /// - RF64 / BW64 (recorders switch to it past 4 GB): magic becomes RIFF and
 ///   the data size comes from the ds64 chunk;
 /// - RIFF or data sizes left 0 or 0xFFFFFFFF by a crashed or streaming
-///   recorder, or claiming more than the file holds: the data runs to the
-///   end of the file.
+///   recorder, or claiming more than the file holds (a placeholder, a copy
+///   cut short): the data runs to the end of the file.
 ///
 /// Sizes stay 32-bit, so past 4 GB of data only the first 4 GB plays.
 fn wav_repair(file: &std::fs::File) -> Option<Vec<(u64, Vec<u8>)>> {
@@ -285,7 +328,13 @@ impl MediaSource for Window {
 
 impl Source {
     pub fn open(path: &Path) -> Result<Source, String> {
-        let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        Self::try_open(path).map_err(|e| e.text)
+    }
+
+    /// `open`, saying whether another try could do better.
+    pub fn try_open(path: &Path) -> Result<Source, OpenError> {
+        let file = std::fs::File::open(path)?;
+        let file_len = file.metadata()?.len();
         let mut hint = Hint::new();
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
             hint.with_extension(ext);
@@ -295,15 +344,33 @@ impl Source {
         // Windows a cloned handle shares one file cursor, so their reads
         // would move the first reader's position (a lengthless FLAC then
         // repeated audio, a piped Matroska decoded to silence).
-        let own = || std::fs::File::open(path).map_err(|e| e.to_string());
+        let own = || std::fs::File::open(path);
         // Opened, but with no length (or none) it may be a WAV with an
         // unfinished header that `wav_repair` can fix.
         let lengthless = first.as_ref().is_ok_and(|f| {
             f.default_track(TrackType::Audio).is_some_and(|t| matches!(t.num_frames, None | Some(0)))
         });
+        // So may one that claims more than the file holds (at the least:
+        // 24 bits may be stored in 32, ADPCM blocks have headers). The
+        // shortest header is 44 bytes.
+        let overlong = first.as_ref().is_ok_and(|f| {
+            let track = f.default_track(TrackType::Audio);
+            let claimed = track.and_then(|t| {
+                let p = t.codec_params.as_ref()?.audio()?;
+                let bits = match p.codec {
+                    CODEC_ID_PCM_F64LE => 64,
+                    CODEC_ID_PCM_F32LE => 32,
+                    CODEC_ID_PCM_ALAW | CODEC_ID_PCM_MULAW => 8,
+                    _ => p.bits_per_sample.unwrap_or(4), // ADPCM
+                } as u128
+                    * p.channels.as_ref()?.count() as u128;
+                Some(t.num_frames? as u128 * bits / 8)
+            });
+            f.format_info().short_name == "wave" && claimed.is_some_and(|c| c + 44 > file_len as u128)
+        });
         let mut window = None;
         let format = match first {
-            Ok(f) if !lengthless => f,
+            Ok(f) if !lengthless && !overlong => f,
             first => {
                 let file = own()?;
                 if let Some((start, len)) = mpeg_in_wav(&file) {
@@ -315,9 +382,9 @@ impl Source {
                     probe(Box::new(Window::new(file, start, len, Vec::new())), &hint)?
                 } else if let Some(patches) = wav_repair(&file) {
                     // RF64/BW64, or sizes a crashed or streaming recorder
-                    // left as 0 / 0xFFFFFFFF: read it through a fixed header.
-                    let len = file.metadata().map_err(|e| e.to_string())?.len();
-                    probe(Box::new(Window::new(file, 0, len, patches)), &hint)?
+                    // left as 0 / 0xFFFFFFFF or a placeholder: read it
+                    // through a fixed header.
+                    probe(Box::new(Window::new(file, 0, file_len, patches)), &hint)?
                 } else {
                     first?
                 }
@@ -330,16 +397,26 @@ impl Source {
             .and_then(|p| p.audio())
             .ok_or("No audio track")?
             .clone();
+        if params.channels.as_ref().is_some_and(|c| c.count() > MAX_CHANNELS)
+            || params.max_frames_per_packet.is_some_and(|n| n > MAX_PACKET_FRAMES)
+        {
+            return Err("Damaged header".into());
+        }
         let decoder = symphonia::default::get_codecs()
             .make_audio_decoder(&params, &AudioDecoderOptions::default())
             .map_err(|_| "Unsupported codec".to_string())?;
-        let rate = params.sample_rate.unwrap_or(0);
+        // The decoder's word before the container's: an MP4 has no room for a
+        // rate over 65,535 Hz, and 96 kHz AAC states 48,000 there (it played
+        // at half speed).
+        let decoded = decoder.codec_params();
+        let stated_rate = decoded.sample_rate.or(params.sample_rate);
+        let rate = stated_rate.unwrap_or(0);
         // A header can claim any rate. Past these bounds the resampler's
         // table (grows with the input rate) or output (grows as the rate
         // falls) explodes. No rate at all means the first packet tells
         // (checked in `next`); a stated rate of 0 is just broken.
-        if params.sample_rate.is_some() && !rate_ok(rate) {
-            return Err(format!("Unsupported sample rate ({rate} Hz)"));
+        if stated_rate.is_some() && !rate_ok(rate) {
+            return Err(format!("Unsupported sample rate ({rate} Hz)").into());
         }
         let frames = track.num_frames;
         let duration = match (track.time_base, track.duration) {
@@ -347,6 +424,13 @@ impl Source {
             _ => None,
         }
         .or_else(|| frames.filter(|_| rate > 0).map(|f| f as f64 / rate as f64));
+        // Frames counted at a rate that isn't so.
+        let frames = if stated_rate == params.sample_rate { frames } else { duration.map(|d| (d * rate as f64).round() as u64) };
+        let speakers = match params.channels.as_ref().or(decoded.channels.as_ref()) {
+            // symphonia's first 18 positions are the WAV mask's.
+            Some(Channels::Positioned(p)) => u32::try_from(p.bits()).ok().filter(|m| *m != 0 && *m < 1 << 18),
+            _ => None,
+        };
         let info = Info {
             duration,
             frames,
@@ -354,6 +438,7 @@ impl Source {
             channels: params.channels.as_ref().map(|c| c.count()).unwrap_or(0),
             bits: params.bits_per_sample,
             codec: decoder.codec_info().short_name,
+            speakers,
         };
         let seeking = match format.format_info().short_name {
             "mp1" | "mp2" | "mp3" => {
@@ -361,7 +446,7 @@ impl Source {
                 // header: the others needn't be asked.
                 let guessed = track.delay.is_none() && frames.is_some() && {
                     let file = own()?;
-                    let (start, len) = window.unwrap_or((0, file.metadata().map_err(|e| e.to_string())?.len()));
+                    let (start, len) = window.unwrap_or((0, file_len));
                     length_is_guessed(file, start, len)
                 };
                 Seeking::Mpeg { delay: track.delay.unwrap_or(0), guessed }
@@ -391,7 +476,8 @@ impl Source {
 
     /// Decode the next chunk into `out` (cleared first). Returns the channel
     /// count, or None at end of stream. `out` can come back empty while a
-    /// seek is still on its way to its target (`SKIP_SLICE`): carry on.
+    /// seek is still on its way to its target, or passing over a damaged
+    /// stretch (`SKIP_SLICE`): carry on.
     pub fn next(&mut self, out: &mut Vec<f32>) -> Option<usize> {
         out.clear();
         let mut errors = 0;
@@ -482,13 +568,10 @@ impl Source {
                     }
                     return Some(ch);
                 }
-                Err(Error::DecodeError(_)) | Err(Error::IoError(_)) => {
-                    errors += 1;
-                    if errors > 64 {
-                        return None;
-                    }
-                }
-                Err(_) => return None,
+                // A damaged packet: carry on with the next, however many
+                // there are (each is a packet less to go), in slices like
+                // any skipping.
+                Err(_) => skipped += 8,
             }
         }
     }
@@ -564,6 +647,10 @@ impl Source {
                 // The reader refuses the very end of the first stream and
                 // all past it: the next streams are found by reading on.
                 let t = stated.map_or(secs, |end| secs.min(end - MIN_LEAD_IN));
+                // The first packet decoded only primes the next. Near the
+                // start there may be none before the target to do that (at
+                // 8 kHz, 32 ms of it went missing).
+                let t = if t < MIN_LEAD_IN { 0.0 } else { t };
                 if self.reader_to(SeekTo::Time { time: reader_time(t)?, track_id: Some(self.track_id) }).is_err() {
                     self.reopen()?;
                 }
@@ -731,6 +818,87 @@ mod header_tests {
         });
         let _ = std::fs::remove_file(&p);
         r
+    }
+
+    /// The decoder makes room for a packet when it's opened, so a CAF of 132
+    /// bytes could ask for 137 GB (a failed allocation aborts the process),
+    /// and 65,535 channels made every packet 290 MB. Refused before there is
+    /// a decoder.
+    #[test]
+    fn headers_that_ask_for_the_earth_are_refused() {
+        let caf = |per_packet: u32| {
+            let mut v = b"caff\0\x01\0\0desc".to_vec();
+            v.extend(32i64.to_be_bytes());
+            v.extend(48000f64.to_be_bytes());
+            v.extend(b"lpcm");
+            for x in [0u32, 4, per_packet, 2, 16] {
+                v.extend(x.to_be_bytes());
+            }
+            v.extend(b"data");
+            v.extend(68i64.to_be_bytes());
+            v.extend([0u8; 68]);
+            v
+        };
+        let aiff = |ch: u16| {
+            let data = vec![0u8; ch as usize * 2 * 4];
+            let mut v = b"FORM".to_vec();
+            v.extend((4 + 26 + 16 + data.len() as u32).to_be_bytes());
+            v.extend(b"AIFFCOMM\0\0\0\x12");
+            v.extend(ch.to_be_bytes());
+            v.extend(4u32.to_be_bytes());
+            v.extend(16u16.to_be_bytes());
+            v.extend([0x40, 0x0E, 0xBB, 0x80, 0, 0, 0, 0, 0, 0]); // 48,000 as an 80-bit float
+            v.extend(b"SSND");
+            v.extend((8 + data.len() as u32).to_be_bytes());
+            v.extend([0u8; 8]);
+            v.extend(data);
+            v
+        };
+        for (name, bytes, ok) in [
+            ("caf", caf(1), true),
+            ("caf-packets", caf(0x1000_0000), false),
+            ("caf-packets-most", caf(u32::MAX), false),
+            ("aiff", aiff(2), true),
+            ("aiff-many", aiff(64), true),
+            ("aiff-channels", aiff(u16::MAX), false),
+        ] {
+            let r = decode_bytes(name, &bytes).map(|(i, _)| i.channels);
+            assert_eq!(r.is_ok(), ok, "{name}: {r:?}");
+            assert!(ok || r == Err("Damaged header".into()), "{name}: {r:?}");
+        }
+    }
+
+    /// A header claiming far more than the file holds (a recorder's
+    /// placeholder, a copy cut short) went by the claim: 6 hours in the
+    /// Length column for 5 s, and a waveform of one flat block.
+    #[test]
+    fn a_wav_claiming_more_than_it_holds_has_its_real_length() {
+        let (p, samples) = plain();
+        let want: Vec<f32> = samples.iter().map(|s| *s as f32 / 32768.0).collect();
+        let claim = |b: &[u8], data: u32| {
+            let mut b = b.to_vec();
+            b[4..8].copy_from_slice(&(data + 36).to_le_bytes());
+            b[40..44].copy_from_slice(&data.to_le_bytes());
+            b
+        };
+        // The same audio as 32-bit float: that format doesn't state its bits.
+        let mut float = p[..44].to_vec();
+        float[20] = 3;
+        float[28..32].copy_from_slice(&(48000u32 * 8).to_le_bytes());
+        (float[32], float[34]) = (8, 32);
+        float.extend(want.iter().flat_map(|s| s.to_le_bytes()));
+        for (name, bytes, frames) in [
+            ("a little", claim(&p, 192_004), 48000),
+            ("placeholder", claim(&p, 0x7FFF_FF00), 48000),
+            ("float", claim(&float, 768_000), 48000),
+            ("cut short", p[..44 + 100_000].to_vec(), 25_000),
+            ("cut inside a frame", p[..44 + 100_003].to_vec(), 25_000),
+        ] {
+            let (info, got) = decode_bytes(name, &bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(info.frames, Some(frames as u64), "{name}");
+            assert!(info.duration.is_some_and(|d| (d - frames as f64 / 48000.0).abs() < 1e-6), "{name}: {:?}", info.duration);
+            assert!(got == want[..frames * 2], "{name}: {} samples", got.len());
+        }
     }
 
     /// B30: RF64/BW64 (field recorders past 4 GB), and WAVs whose sizes a
@@ -1096,6 +1264,74 @@ mod seek_tests {
         }
         assert!(empty > 10 && !buf.is_empty(), "{empty} slices, then {} samples", buf.len());
         drop(s);
+        let _ = std::fs::remove_file(p);
+    }
+
+    /// 88.2 and 96 kHz AAC in an MP4 played at half speed: the container has
+    /// no room for the rate and states half of it.
+    #[test]
+    fn high_rate_aac_in_m4a_has_its_real_rate() {
+        for rate in [44_100u32, 88_200, 96_000] {
+            let Some(p) = make(&format!("aac{rate}.m4a"), &format!("sine=f=1000:r={rate}:d=2"), &["-c:a", "aac"]) else { return };
+            let info = Source::open(&p).unwrap().info;
+            let full = decode(&p, None);
+            assert_eq!(info.rate, rate);
+            // The header leaves out up to a packet of padding.
+            let (d, f) = (info.duration.unwrap(), info.frames.unwrap());
+            assert!((d - 2.0).abs() < 0.05, "{rate} Hz: {d} s");
+            assert_eq!(f, (d * rate as f64).round() as u64, "{rate} Hz");
+            assert!((f..=f + 2048).contains(&(full.len() as u64)), "{rate} Hz: {} decoded, {f} stated", full.len());
+            for t in [0.0, 0.5, 1.9] {
+                let s = (t * rate as f64).round() as usize;
+                let got = decode(&p, Some(t));
+                assert_eq!(got.len(), full.len() - s, "{rate} Hz, seek {t}");
+                let err = differ(&got, &full[s..], got.len()); // its noise is random
+                assert!(err <= 2e-2, "{rate} Hz, seek {t}: off by {err}");
+            }
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    /// The first packet decoded after a seek only primes the next: with none
+    /// before the target, up to 32 ms of a low-rate Vorbis file went missing.
+    #[test]
+    fn low_rate_ogg_seeks_near_the_start() {
+        for rate in [8_000u32, 11_025, 16_000, 22_050, 44_100, 48_000, 96_000] {
+            let Some(p) = make(&format!("near{rate}.ogg"), &format!("anoisesrc=r={rate}:d=2:a=0.3:s=7"), &["-c:a", "libvorbis"]) else { return };
+            let full = decode(&p, None);
+            for s in [1usize, 5, 100, 200, 300, 577, 1500, 2100, 3000, 9000] {
+                let got = decode(&p, Some(s as f64 / rate as f64));
+                assert_eq!(got.len(), full.len() - s, "{rate} Hz, seek to frame {s}");
+                assert!(differ(&got, &full[s..], got.len()) <= 1e-4, "{rate} Hz, seek to frame {s}");
+            }
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    /// 64 bad packets in a row (1.5 s of AAC) ended a file for good. It goes
+    /// on after them, in slices, and damage to the very end still ends.
+    #[test]
+    fn a_damaged_stretch_is_passed_over() {
+        let Some(p) = make("damaged.m4a", "anoisesrc=r=44100:d=60:a=0.3:s=7", &["-c:a", "aac"]) else { return };
+        let whole = std::fs::read(&p).unwrap();
+        let audio = whole.windows(4).position(|w| w == b"moov").unwrap() - 4; // the index comes after it
+        let damage = |from: usize, to: usize| {
+            let mut b = whole.clone();
+            b[from..to].fill(0);
+            std::fs::write(&p, b).unwrap();
+            let mut s = Source::open(&p).unwrap();
+            let (mut n, mut empty, mut buf) = (0, 0, Vec::new());
+            while let Some(ch) = s.next(&mut buf) {
+                n += buf.len() / ch;
+                empty += buf.is_empty() as usize;
+            }
+            (n as f64 / 44100.0, empty)
+        };
+        let (secs, empty) = damage(audio / 5, audio * 3 / 5);
+        assert!((secs - 36.0).abs() < 1.0, "60 s with 12-36 s damaged: {secs:.1} s");
+        assert!(empty > 5, "{empty} slices: a newer command had to wait");
+        let (secs, _) = damage(audio / 5, audio);
+        assert!((secs - 12.0).abs() < 1.0, "damaged from 12 s to the end: {secs:.1} s");
         let _ = std::fs::remove_file(p);
     }
 

@@ -13,8 +13,8 @@ headings. It does two things, search and playback, and is built to be as fast as
 - **Indexes every audio file** on your local drives (Windows: every drive; macOS/Linux: home
   plus mounted volumes). WAV/BWF/RF64, AIFF, FLAC, MP3, OGG, Opus, M4A/AAC/ALAC, CAF, WMA, APE,
   WavPack and more. WAVs that hold MP3 data (some sampler packs), RF64/BW64 recordings, and WAVs
-  a crashed recorder left with zero sizes in their header play too. Configure
-  folders under **File › Folders…**; clear a folder's tick there to keep it listed but not
+  whose header has zero sizes (a crashed recorder) or claims more than the file holds play too.
+  Configure folders under **File › Folders…**; clear a folder's tick there to keep it listed but not
   indexed or searched. To leave out one folder inside a drive you index, add it and clear its
   tick. Ticks apply at once, without scanning everything again. macOS metadata files
   (`._Kick.wav`, `__MACOSX` folders) are never indexed; they aren't audio.
@@ -32,7 +32,8 @@ headings. It does two things, search and playback, and is built to be as fast as
   foobar2000 open it) in `%APPDATA%\Totems\Playlists`; **File › Playlists…** moves the folder
   (to a synced drive, say) and lists them. Files that are gone are hidden and counted ("3
   missing"); files outside the indexed folders still show, in `pl:` searches only. Edited
-  elsewhere? Totems re-reads the folder when its window comes back to the front. A 10,000-file
+  elsewhere? Totems re-reads the folder when its window comes back to the front. A save that fails
+  (a synced drive that's busy) is tried again until it works. A 10,000-file
   playlist searches in under 1 ms over 1M files.
 - **Results update on every keystroke.** Names live in packed, pre-sorted buffers that are
   scanned in parallel with SIMD substring search. With 1,000,000 files on a 4-core machine, a
@@ -162,7 +163,7 @@ headings. It does two things, search and playback, and is built to be as fast as
 | Space | play / pause (after navigating, or after a click on a row or the waveform) |
 | ← → (Shift) | seek 1 s (5 s); after Esc, starts the selected file there |
 | Ctrl+← | back to the start of the selected file, from the list or the search box (stays paused if paused) |
-| Esc | stop, then clear the waveform selection |
+| Esc | close an open menu; otherwise stop, then clear the waveform selection |
 | Tab | toggle between search and list |
 | Ctrl+F | back to search, select query |
 | Ctrl+1 … Ctrl+0 | search a bookmarked folder (File › Bookmarks…) |
