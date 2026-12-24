@@ -350,7 +350,9 @@ plays what is there; it is past the end only when the seek fails.
   `Player::played_nothing` tells a file with no audio in it from one that played: twenty in a
   row that fail or play nothing stop Autoplay Next, also with Loop Playlist on. Nothing moves on
   while the waveform is being dragged. After the playing file is taken out of its playlist, the
-  files that followed it are remembered by path (`FOLLOWERS`): rows move.
+  files that followed it are remembered by path (`FOLLOWERS`): rows move. Delete with several
+  rows selected takes them all out in one pass per playlist (`Playlist::remove_all`, undone by
+  `put_back`: one save, one undo step); a drag from a selected row carries them all (`MAX_DRAG`).
 
 ## Region export invariants
 

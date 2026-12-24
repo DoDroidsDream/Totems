@@ -523,7 +523,7 @@ box ("Name, then Enter"). Esc or a click outside closes it.
 | Ctrl+1 … Ctrl+0 | Bookmarked folder into the search box, caret at the end |
 | Ctrl+P / Ctrl+Shift+P | Add the selected files (every selected row, in list order) / every result to a playlist (menu) |
 | Tab after `pl:` | Fill in playlist names (instead of switching to the list) |
-| Delete, Ctrl+Z, Alt+↑ ↓ | In a `pl:` search: out of the playlist, put back, move. Delete and Ctrl+Z only while the list has focus (in the search box they edit text) |
+| Delete, Ctrl+Z, Alt+↑ ↓ | In a `pl:` search: out of the playlist, put back, move. **[Liam]** Delete takes every selected row, and one Ctrl+Z puts them all back. Delete and Ctrl+Z only while the list has focus (in the search box they edit text) |
 | Tab | Toggle search ↔ list |
 | Ctrl+E | Spectrum analyser on / off |
 | Ctrl+F, Ctrl+L, F3 | Back to search, query selected |
@@ -535,7 +535,7 @@ box ("Name, then Enter"). Esc or a click outside closes it.
 | Right-click Name cell | Copy the file's path; all selected paths if it's one of several selected rows (status bar confirms) |
 | Right-click Path cell | Copy the folder path (status bar confirms) |
 | Click status ▶ | Select and scroll to the playing file |
-| Drag a row out | Copy the file to the drop target |
+| Drag a row out | Copy the file to the drop target. **[Liam]** From one of several selected rows: all of them (most 1,000), and they stay selected |
 | Click waveform / its pads | Seek there / to 0:00 or the end. **[Liam]** Inside the selection it plays from there and keeps the selection (still stops or loops at its end); outside, it clears it |
 | Drag on waveform | Select; plays the selection on release (under 3 px counts as a click) |
 | Drag from inside a selection | Drag it out as a WAV, named `Name [0.5-1.7].wav` (one decimal, **[Liam]**) |

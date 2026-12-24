@@ -27,7 +27,8 @@ headings. It does two things, search and playback, and is built to be as fast as
   menu of playlists, then New…), **Ctrl+Shift+P** every result. `pl:Impacts` shows a playlist
   in its own order (click a heading to sort as usual); `pl:` then **Tab** fills in every
   playlist (`pl:Impacts;Vox`), `pl:Im` + Tab the ones starting with "Im". In a `pl:` search,
-  **Delete** takes the row out of the playlist (never off the disk; **Ctrl+Z** puts it back) and
+  **Delete** takes the selected rows out of the playlist (never off the disk; **Ctrl+Z** puts
+  them back) and
   **Alt+↑ ↓** moves it. Each playlist is a `.m3u8` (one path per line, so REAPER, VLC and
   foobar2000 open it) in `%APPDATA%\Totems\Playlists`; **File › Playlists…** moves the folder
   (to a synced drive, say) and lists them. Files that are gone are hidden and counted ("3
@@ -143,7 +144,8 @@ headings. It does two things, search and playback, and is built to be as fast as
   boosting overloads: **Soft Clip** (the default: a smooth knee from −1 dBFS that never exceeds
   full scale) or **Hard Clip** (like a DAW fader).
 - **Drag out** (Windows): drag any row onto the desktop, a folder, a DAW timeline or an email to
-  drop a copy of the file there. The original is never moved. Exported selections are temporary
+  drop a copy of the file there. The original is never moved. With several rows selected, a
+  drag from one of them takes them all (up to 1,000). Exported selections are temporary
   (`%LOCALAPPDATA%\Totems\Regions`). They're deleted when Totems exits and again at the next
   launch, so copy anything you want to keep into your project. Files under two minutes old are
   kept so that a background Explorer copy can finish, and files a program still has open are
@@ -170,7 +172,7 @@ headings. It does two things, search and playback, and is built to be as fast as
 | Ctrl+P / Ctrl+Shift+P | add the selected files / every result to a playlist (↑ ↓ Enter, or click) |
 | Ctrl+E | spectrum analyser on / off |
 | Tab after `pl:` | fill in playlist names |
-| Delete, Ctrl+Z (in a `pl:` search, list focused) | take the row out of its playlist / put it back |
+| Delete, Ctrl+Z (in a `pl:` search, list focused) | take the selected rows out of their playlist / put them back |
 | Alt+↑ / Alt+↓ (in a `pl:` search) | move the row up / down in its playlist |
 | Ctrl+click a row | add it to the selection (and play it), or take it out; the last selected row stays |
 | Shift+click, Shift+↑ ↓ | select everything from the first row clicked to this one |
@@ -180,7 +182,7 @@ headings. It does two things, search and playback, and is built to be as fast as
 | right-click a Name cell | copy that file's full path, or every selected path if the row is one of several selected |
 | right-click a Path cell | copy the folder path (the status bar confirms) |
 | click ▶ in the status bar | go back to the playing file (selects it and scrolls to it) |
-| drag a row out | copy the file to wherever it's dropped (Windows) |
+| drag a row out | copy the file, or every selected file, to wherever it's dropped (Windows) |
 | click waveform | move the playhead |
 | left-drag waveform | select a range and audition it |
 | drag from inside the selection | drop the range as a WAV (Windows) |

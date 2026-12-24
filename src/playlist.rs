@@ -350,6 +350,7 @@ impl Playlist {
     }
 
     /// Remove `path` (any spelling). Returns where it was.
+    #[cfg(test)]
     pub fn remove(&mut self, path: &Path) -> Option<usize> {
         let k = key(path);
         let i = self.paths.iter().position(|p| key(p) == k)?;
@@ -360,6 +361,49 @@ impl Playlist {
     pub fn index_of(&self, path: &Path) -> Option<usize> {
         let k = key(path);
         self.paths.iter().position(|p| key(p) == k)
+    }
+
+    /// Whether any of `paths` (any spelling) is in the list.
+    pub fn holds_any(&self, paths: &[PathBuf]) -> bool {
+        let want: std::collections::HashSet<String> = paths.iter().map(|p| key(p)).collect();
+        self.paths.iter().any(|p| want.contains(&key(p)))
+    }
+
+    /// Remove every one of `paths` (any spelling) in one pass. Returns
+    /// each with where it was once those before it had gone, in list
+    /// order: what [`Playlist::put_back`] takes.
+    pub fn remove_all(&mut self, paths: &[PathBuf]) -> Vec<(usize, PathBuf)> {
+        let want: std::collections::HashSet<String> = paths.iter().map(|p| key(p)).collect();
+        let mut gone = Vec::new();
+        let mut kept = Vec::with_capacity(self.paths.len());
+        for p in std::mem::take(&mut self.paths) {
+            if want.contains(&key(&p)) {
+                gone.push((kept.len(), p));
+            } else {
+                kept.push(p);
+            }
+        }
+        self.paths = kept;
+        gone
+    }
+
+    /// Undo [`Playlist::remove_all`]: each path back where it was, in one
+    /// pass. One that is in the list again by now stays where it is.
+    pub fn put_back(&mut self, gone: Vec<(usize, PathBuf)>) {
+        let mut have: std::collections::HashSet<String> = self.paths.iter().map(|p| key(p)).collect();
+        let mut old = std::mem::take(&mut self.paths).into_iter();
+        let mut out = Vec::with_capacity(old.len() + gone.len());
+        for (k, (at, p)) in gone.into_iter().enumerate() {
+            while out.len() < at + k {
+                let Some(o) = old.next() else { break };
+                out.push(o);
+            }
+            if have.insert(key(&p)) {
+                out.push(p);
+            }
+        }
+        out.extend(old);
+        self.paths = out;
     }
 }
 
@@ -577,6 +621,34 @@ mod tests {
         assert_eq!(clean_name("  Impacts / Big;Ones?  "), "Impacts   Big Ones");
         assert_eq!(clean_name("x."), "x");
         assert_eq!(clean_name("::"), "");
+    }
+
+    /// Several rows out and back: the list as it was, whichever rows.
+    #[test]
+    fn many_rows_go_out_and_come_back_where_they_were() {
+        let p = |i: usize| PathBuf::from(format!("/a/{i}.wav"));
+        let whole: Vec<PathBuf> = (0..9).map(p).collect();
+        for pick in [vec![0], vec![8], vec![0, 1, 2], vec![7, 3, 8], vec![1, 3, 5, 7], (0..9).collect(), vec![4, 99]] {
+            let mut l = Playlist { paths: whole.clone(), ..Default::default() };
+            let paths: Vec<PathBuf> = pick.iter().map(|&i| p(i)).collect();
+            assert!(l.holds_any(&paths));
+            let gone = l.remove_all(&paths);
+            assert_eq!(l.paths.len(), 9 - pick.iter().filter(|&&i| i < 9).count(), "{pick:?}");
+            assert!(!l.holds_any(&paths));
+            // The same places a row at a time gives.
+            let mut one = Playlist { paths: whole.clone(), ..Default::default() };
+            let each: Vec<(usize, PathBuf)> = gone.iter().map(|(_, g)| (one.remove(g).unwrap(), g.clone())).collect();
+            assert_eq!(gone, each, "{pick:?}");
+            l.put_back(gone);
+            assert_eq!(l.paths, whole, "{pick:?}");
+        }
+        // Added again since, or the list shorter: no doubles, nothing lost.
+        let mut l = Playlist { paths: whole.clone(), ..Default::default() };
+        let gone = l.remove_all(&[p(2), p(6)]);
+        l.paths.truncate(3);
+        l.add([p(6)]);
+        l.put_back(gone);
+        assert_eq!(l.paths, [p(0), p(1), p(2), p(3), p(6)]);
     }
 
     #[test]

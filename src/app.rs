@@ -1612,59 +1612,82 @@ impl App {
         self.notice = Some(Notice::info(&text));
     }
 
-    /// Delete in a `pl:` search: take the selected row out of its
-    /// playlists (never the file off the disk). Ctrl+Z puts it back.
+    /// Delete in a `pl:` search: take the selected rows out of their
+    /// playlists (never the files off the disk). Ctrl+Z puts them back.
     fn remove_from_playlist(&mut self) {
         let (Some(row), Some(path)) = (self.sel_row, self.sel_path.clone()) else { return };
         if !self.playlists_ready() {
             return;
         }
-        let lists: Vec<String> = self.res_lists.clone();
+        if self.multi.len() > MAX_PLAYLIST_ADD {
+            self.notice = Some(Notice::error(format!("Too many rows to remove (most is {})", fmt_int(MAX_PLAYLIST_ADD as u64))));
+            return;
+        }
+        // [Liam] Several rows selected: all of them, as Ctrl+P adds them.
+        let several = self.multi.len() > 1;
+        let (first, last, paths) = if several {
+            let rows = || self.multi.rows();
+            (rows().next().unwrap_or(row), rows().last().unwrap_or(row), rows().filter_map(|r| self.entry_path(r)).collect())
+        } else {
+            (row, row, vec![path])
+        };
         let mut undo = Vec::new();
-        for name in lists {
-            if self.pls.get(&name).and_then(|l| l.index_of(&path)).is_some()
-                && let Some(at) = self.edit_playlist(&name, |l| l.remove(&path))
-            {
-                undo.push(Removed { list: name, at, path: path.clone() });
+        for name in self.res_lists.clone() {
+            if self.pls.get(&name).is_some_and(|l| l.holds_any(&paths)) {
+                let gone = self.edit_playlist(&name, |l| l.remove_all(&paths));
+                undo.extend(gone.into_iter().map(|(at, path)| Removed { list: name.clone(), at, path }));
             }
         }
         if undo.is_empty() {
             return;
         }
-        let names: Vec<&str> = undo.iter().map(|u| u.list.as_str()).collect();
-        self.notice = Some(Notice::info(&format!("Removed from {} · Ctrl+Z puts it back", names.join(", "))));
+        let mut names: Vec<&str> = undo.iter().map(|u| u.list.as_str()).collect();
+        names.dedup();
+        let names = names.join(", ");
+        let gone: std::collections::HashSet<&PathBuf> = undo.iter().map(|u| &u.path).collect();
+        let text = match gone.len() {
+            1 => format!("Removed from {names} · Ctrl+Z puts it back"),
+            n => format!("Removed {} from {names} · Ctrl+Z puts them back", fmt_int(n as u64)),
+        };
+        self.notice = Some(Notice::info(&text));
         self.pl_undo.push(undo);
         if self.pl_undo.len() > 100 {
             self.pl_undo.remove(0);
         }
-        if let Some(cur) = self.player.current.as_ref().filter(|c| c.path == path) {
-            let next = (row + 1..self.results.len()).take(FOLLOWERS).filter_map(|r| self.entry_path(r)).collect();
-            self.removed_playing = Some((cur.load_gen, self.res_lists.clone(), next));
+        if let Some((load_gen, playing)) = self.player.current.as_ref().map(|c| (c.load_gen, c.path.clone()))
+            && paths.contains(&playing)
+        {
+            let at = if several { self.multi.rows().find(|&r| self.entry_path(r).as_ref() == Some(&playing)).unwrap_or(row) } else { row };
+            let next = (at + 1..self.results.len()).take(FOLLOWERS + paths.len()).filter_map(|r| self.entry_path(r)).filter(|p| !several || self.still_listed(p)).take(FOLLOWERS).collect();
+            self.removed_playing = Some((load_gen, self.res_lists.clone(), next));
         }
-        // Its neighbour takes the selection, as it moves into its row. A
-        // second Delete can be here before the new results: these still have
-        // the rows taken out since.
+        // A neighbour takes the selection, as it moves into the first row
+        // that went. A second Delete can be here before the new results:
+        // these still have the rows taken out since.
         self.multi.clear();
-        let there = |r: usize| self.entry_path(r).filter(|p| self.still_listed(p));
-        let next = (row + 1..self.results.len()).find_map(there);
-        self.sel_path = next.or_else(|| (0..row).rev().find_map(there));
-        self.sel_row = self.sel_path.as_ref().map(|_| row.min(self.results.len().saturating_sub(2)));
+        let there = |r: usize| self.entry_path(r).filter(|p| self.still_listed(p)).map(|p| (r, p));
+        let next = (last + 1..self.results.len()).find_map(there).map(|(r, p)| (r.saturating_sub(paths.len()), p));
+        let (at, path) = next.or_else(|| (0..first).rev().find_map(there)).unzip();
+        self.sel_row = if several { at } else { at.map(|_| row.min(self.results.len().saturating_sub(2))) };
+        self.sel_path = path;
         self.wsel = None;
     }
 
-    /// Ctrl+Z: put the last removed row back where it was.
+    /// Ctrl+Z: put the last removed rows back where they were.
     fn undo_remove(&mut self) {
         if !self.playlists_ready() {
             return;
         }
         let Some(group) = self.pl_undo.pop() else { return };
         let path = group.first().map(|u| u.path.clone());
-        for u in group.into_iter().rev() {
-            self.edit_playlist(&u.list, |l| {
-                if l.index_of(&u.path).is_none() {
-                    l.paths.insert(u.at.min(l.paths.len()), u.path);
-                }
-            });
+        // Each playlist's rows are together, in the order they went.
+        let mut group = group.into_iter().peekable();
+        while let Some(u) = group.next() {
+            let mut gone = vec![(u.at, u.path)];
+            while let Some(v) = group.next_if(|v| v.list == u.list) {
+                gone.push((v.at, v.path));
+            }
+            self.edit_playlist(&u.list, |l| l.put_back(gone));
         }
         self.multi.clear();
         self.sel_path = path;
@@ -2606,8 +2629,17 @@ impl App {
             && DRAG_OUT_SUPPORTED
         {
             self.list_focus = true;
-            self.select(r, false, false);
-            self.drag_out = self.sel_path.clone().map(DragOut::File);
+            // [Liam] A drag from one of several selected rows takes them all.
+            if self.multi.len() > 1 && self.multi.contains(r) {
+                if self.multi.len() > MAX_DRAG {
+                    self.notice = Some(Notice::error(format!("Too many files to drag (most is {})", fmt_int(MAX_DRAG as u64))));
+                } else {
+                    self.drag_out = Some(DragOut::Files(self.multi.rows().filter_map(|r| self.entry_path(r)).collect()));
+                }
+            } else {
+                self.select(r, false, false);
+                self.drag_out = self.sel_path.clone().map(|p| DragOut::Files(vec![p]));
+            }
         }
 
         if let Some(dir) = copy_dir {
@@ -3763,8 +3795,11 @@ const CROWN_HALF: f32 = 3.0;
 /// Half the size of the playhead's square crown (4 px, plus a 1 px outline).
 const PLAYHEAD_CROWN_HALF: f32 = 2.0;
 
+/// The most files one drag carries: Explorer and DAWs choke on more.
+const MAX_DRAG: usize = 1000;
+
 enum DragOut {
-    File(PathBuf),
+    Files(Vec<PathBuf>),
     /// A waveform selection, exported to its own WAV when the drag starts.
     Region(PathBuf, f64, f64),
 }
@@ -3772,14 +3807,14 @@ enum DragOut {
 /// Hand a file to the OS drag-and-drop as a copy: the drop target (Explorer,
 /// a DAW, a mail client...) receives its own copy of the file.
 #[cfg(windows)]
-fn start_os_drag(frame: &eframe::Frame, path: PathBuf) {
+fn start_os_drag(frame: &eframe::Frame, paths: Vec<PathBuf>) {
     let icon = include_bytes!("../assets/drag.png").to_vec();
     let opts = drag::Options { skip_animatation_on_cancel_or_failure: false, mode: drag::DragMode::Copy };
-    let _ = drag::start_drag(frame, drag::DragItem::Files(vec![path]), drag::Image::Raw(icon), |_, _| {}, opts);
+    let _ = drag::start_drag(frame, drag::DragItem::Files(paths), drag::Image::Raw(icon), |_, _| {}, opts);
 }
 
 #[cfg(not(windows))]
-fn start_os_drag(_frame: &eframe::Frame, _path: PathBuf) {}
+fn start_os_drag(_frame: &eframe::Frame, _paths: Vec<PathBuf>) {}
 
 /// A small square with an × (remove) or + (add) in it, for list entries.
 /// The Folders and Bookmarks windows' last row: Browse…, an entry box and
@@ -4316,8 +4351,8 @@ impl eframe::App for App {
 
         if let Some(d) = self.drag_out.take() {
             let file = match d {
-                DragOut::File(p) => Ok(p),
-                DragOut::Region(p, a, b) => crate::region::export(&p, a, b),
+                DragOut::Files(f) => Ok(f),
+                DragOut::Region(p, a, b) => crate::region::export(&p, a, b).map(|f| vec![f]),
             };
             match file {
                 Ok(f) => start_os_drag(frame, f),
@@ -5604,6 +5639,34 @@ mod app_tests {
         }
     }
 
+    /// Delete with several rows selected took out only the current one.
+    #[test]
+    fn delete_takes_out_every_selected_row_and_undo_puts_them_back() {
+        let Some(mut r) = Rig::new("delmany", &[0.6; 7], |c| (c.autoplay, c.autoplay_next) = (false, true)) else { return };
+        let names = |a: &App| (0..a.results.len()).filter_map(|i| a.entry_path(i)).map(|p| p.file_stem().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>().join("");
+        r.play(2);
+        r.app.select(1, false, false);
+        r.app.extend_to(2, false);
+        r.app.toggle_row(4);
+        assert_eq!(r.app.multi.len(), 3);
+        r.app.remove_from_playlist();
+        r.frames_until(|a| a.results.len() == 4);
+        assert_eq!(names(&r.app), "0356");
+        assert_eq!((r.app.multi.len(), r.app.sel_row, r.app.sel_path.clone()), (0, Some(2), Some(r.dir.join("5.wav"))));
+        assert_eq!(r.app.pl_undo.len(), 1, "one Ctrl+Z for them all");
+        // The playing row went: on to the first after it that stayed.
+        assert_eq!(r.minimised_until(moved_on("2.wav")).0, ["2", "3"]);
+        r.app.undo_remove();
+        r.frames_until(|a| a.results.len() == 7);
+        assert_eq!(names(&r.app), "0123456");
+        // The last rows: the selection backs up.
+        r.app.select(5, false, false);
+        r.app.extend_to(6, false);
+        r.app.remove_from_playlist();
+        r.frames_until(|a| a.results.len() == 5);
+        assert_eq!((r.app.sel_row, r.app.sel_path.clone()), (Some(4), Some(r.dir.join("4.wav"))));
+    }
+
     /// Delete held down can outrun the search: the second one selected the
     /// file it had just taken out.
     #[test]
@@ -5812,6 +5875,26 @@ mod app_tests {
                 let _ = ctx.run_ui(egui::RawInput { screen_rect, events: vec![e], ..Default::default() }, |ui| r.app.table(ui));
             }
             assert_eq!(r.app.drag_out.take().is_some(), drags && DRAG_OUT_SUPPORTED, "{with:?}");
+        }
+        // [Liam] From one of several selected rows: all of them, still
+        // selected. From a row outside them: that row alone.
+        let drag = |r: &mut Rig, row: f32| {
+            let a = r.app.list_rect.unwrap().left_top() + Vec2::new(60.0, ROW_H * (row + 0.5));
+            let far = a + Vec2::new(24.0, 0.0);
+            let left = egui::PointerButton::Primary;
+            for e in [Event::PointerMoved(a), Event::PointerMoved(a), button(a, left, true), Event::PointerMoved(far), button(far, left, false)] {
+                let _ = ctx.run_ui(egui::RawInput { screen_rect, events: vec![e], ..Default::default() }, |ui| r.app.table(ui));
+            }
+            match r.app.drag_out.take() {
+                Some(DragOut::Files(f)) => f.len(),
+                _ => 0,
+            }
+        };
+        if DRAG_OUT_SUPPORTED {
+            r.app.select(1, false, false);
+            r.app.extend_to(3, false);
+            assert_eq!((drag(&mut r, 2.0), r.app.multi.len()), (3, 3));
+            assert_eq!((drag(&mut r, 0.0), r.app.multi.len()), (1, 0));
         }
     }
 
