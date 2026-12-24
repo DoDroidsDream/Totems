@@ -404,16 +404,19 @@ measured from those two, or chosen to come close to them. The constants are in `
   when it's switched on.
 - **Scale.** Every length is in pixels of the still, times 0.8 to 1.25 by its height, so it's the
   same drawing in a small window and a big one. Below, "px" are the still's.
-- **Curve:** `playhead`, 3.6 px, the boldest thing in it; `wave_out` under it. 120 points evenly
-  spaced in pitch, 30 Hz to 16 kHz, straight lines between them. **Peak line:** `accent`, 2.6 px.
+- **Curve:** `playhead`, 3.6 px, the boldest thing in it; `wave_out` under it. 150 points evenly
+  spaced in pitch, 30 Hz to 16 kHz, straight lines between them. [Liam 2026-12-24] It runs from
+  border to border: 30 Hz on the left one, 16 kHz on the right one, no margin at the sides. (150
+  points, up from 120, is an experiment of that day; the tag `spectrum-before-experiment-2026-12-24`
+  has the analyser as it was.) **Peak line:** `accent`, 2.6 px.
   **Traces:** where the curve was up to 70 and 140 ms ago, `playhead` at 26 % and 15 %, 1.6 px.
 - **Motion.** The curve rises at once and falls to a third in 0.16 s. The peak line falls like a
   dropped stone, 2 s from top to bottom. No other easing, but for a box that slides to a peak
   nearby.
-- **Boxes:** up to three, on the strongest peaks, picked every 0.4 s. 104 × 52 px, square corners,
-  `bg` with a 2.6 px `accent` outline, each 5 px lower than the one before; a line runs down to a
-  square on the peak. The note is bold (`playhead`, 17 to 27 px, Yu Gothic Bold), the frequency
-  small under it (`text` at 80 %, 10 to 13 px, monospace), with air all round.
+- **Boxes:** up to three, on the strongest peaks, picked every 0.4 s. [Liam 2026-12-24] 15 % smaller than the reference's: 89 × 44 px, square corners,
+  `bg` with a 2.6 px `accent` outline, each 4 px lower than the one before; a line runs down to a
+  square on the peak. The note is bold (`playhead`, 15 to 23 px, Yu Gothic Bold), the frequency
+  small under it (`text` at 80 %, 8.5 to 11 px, monospace), with air all round.
 - **Notes as in the reference:** ハ ニ ホ ヘ ト イ ロ are C D E F G A B, then `#` or `-` (natural), then
   the octave: A4 (440 Hz) is "イ-4". Western letters if there's no Japanese font.
 - **Along the foot:** 50 100 200 500 1.0k 2.0k 5.0k 10k, `dim`, monospace, 12 to 14 px. No dB scale,

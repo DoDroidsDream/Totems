@@ -101,8 +101,9 @@ impl Tap {
 
 // ------------------------------------------------------------- the analysis
 
-/// Points on the curve, evenly spaced in pitch between these two.
-const BANDS: usize = 120;
+/// Points on the curve, evenly spaced in pitch from the first of these two
+/// to the second: the curve starts and ends on the plot's sides.
+const BANDS: usize = 150;
 const LOW_HZ: f32 = 30.0;
 const HIGH_HZ: f32 = 16_000.0;
 /// The level at the foot of the plot; a full-scale sine reaches the top.
@@ -122,7 +123,7 @@ fn across(hz: f32) -> f32 {
 
 /// How far across the plot the middle of a band is.
 fn mid(band: usize) -> f32 {
-    (band as f32 + 0.5) / BANDS as f32
+    band as f32 / (BANDS - 1) as f32
 }
 
 /// The reference draws the bass a little lower than it is (72% of its height
@@ -158,7 +159,7 @@ impl Analyser {
         });
         // Every bin whose width touches the band: at the bottom a bin is
         // wider than a band, and several share one.
-        let edge = |band: usize| hz_at(band as f32 / BANDS as f32) * n as f32 / rate as f32 + 0.5;
+        let edge = |band: usize| hz_at((band as f32 - 0.5) / (BANDS - 1) as f32) * n as f32 / rate as f32 + 0.5;
         let bands = (0..BANDS).map(|b| (edge(b) as usize).clamp(1, n / 2)..(edge(b + 1).ceil() as usize).min(n / 2));
         Self { rate, fft: Fft::new(n), window: window.collect(), z: vec![Complex::default(); n], bands: bands.collect(), tops: [1; BANDS] }
     }
@@ -234,9 +235,9 @@ const PROMINENCE: f32 = 0.01;
 /// The head start a peak already called out has over its rivals.
 const STICKY: f32 = 0.12;
 /// Callouts are at least this many bands apart (more if the boxes need it).
-const APART: usize = 16;
+const APART: usize = 20;
 /// A box slides to a new peak within this many bands; further, it's a new box.
-const SLIDE: usize = 20;
+const SLIDE: usize = 25;
 /// While a band's level is within this of the curve (4.5 dB), the sound there
 /// now is what the curve shows; lower, the curve is only falling, and the
 /// callout keeps the frequency it had.
@@ -398,9 +399,9 @@ const STILL_H: f32 = 285.0;
 const SCALE_MIN: f32 = 0.8;
 const SCALE_MAX: f32 = 1.25;
 
-/// Round the plot: its sides, the room above (the callouts' boxes stand over
-/// the plot's top line) and below, and how far down the frequencies stand.
-const SIDES: f32 = 22.0;
+/// Round the plot: the room above (the callouts' boxes stand over the plot's
+/// top line) and below, and how far down the frequencies stand. None at the
+/// sides: [Liam] the curve runs from border to border.
 const ABOVE: f32 = 18.0;
 const BELOW: f32 = 34.0;
 const AXIS_FOOT: f32 = 21.0;
@@ -412,22 +413,22 @@ const IDLE_LINE: f32 = 2.0;
 /// A callout: its box and outline, the least space between two boxes, how far
 /// the first one stands over the plot's top line and how much lower each next
 /// one hangs, the feet of its two lines of text.
-const BOX: Vec2 = vec2(104.5, 51.5);
+const BOX: Vec2 = vec2(88.8, 43.8);
 const BOX_LINE: f32 = 2.6;
 const BOX_GAP: f32 = 6.0;
-const BOX_RISE: f32 = 10.6;
-const STAGGER: f32 = 5.0;
-const NOTE_FOOT: f32 = 29.8;
-const HZ_FOOT: f32 = 43.8;
+const BOX_RISE: f32 = 9.0;
+const STAGGER: f32 = 4.25;
+const NOTE_FOOT: f32 = 25.3;
+const HZ_FOOT: f32 = 37.2;
 /// The line from a box down to its peak, how near the box's corners it comes,
 /// and the square on the peak.
 const LEADER: f32 = 2.0;
-const LEADER_INSET: f32 = 9.0;
-const MARKER: f32 = 8.8;
+const LEADER_INSET: f32 = 7.65;
+const MARKER: f32 = 7.5;
 /// Font sizes. The words that only stand by, the frequencies along the foot
 /// and the idle hint, never get bigger than this many points.
-const NOTE_FONT: f32 = 21.5;
-const HZ_FONT: f32 = 10.4;
+const NOTE_FONT: f32 = 18.3;
+const HZ_FONT: f32 = 8.8;
 const AXIS_FONT: f32 = 14.4;
 const HINT_FONT: f32 = 14.5;
 const QUIET_MAX: f32 = 14.0;
@@ -570,7 +571,7 @@ impl Spectrum {
         self.over |= heard && !sounding && self.ended.is_some_and(|(_, at)| at != written);
         let levels = if sounding { self.levels } else { [0.0; BANDS] };
         let s = scale(rect.height());
-        let plot = Rect::from_min_max(rect.min + vec2(SIDES, ABOVE) * s, rect.max - vec2(SIDES, BELOW) * s);
+        let plot = Rect::from_min_max(rect.min + vec2(0.0, ABOVE) * s, rect.max - vec2(0.0, BELOW) * s);
         let apart = ((BOX.x + BOX_GAP) * s * BANDS as f32 / plot.width()).ceil() as usize;
         self.motion.step(&levels, dt, apart.max(APART));
         if fresh {
@@ -622,12 +623,10 @@ impl Spectrum {
             return;
         }
 
-        // The fill goes down to the plot's bottom corners, so its ends slant.
         let mut fill = egui::Mesh::default();
-        fill.reserve_vertices(2 * (BANDS + 2));
-        fill.reserve_triangles(2 * (BANDS + 1));
-        let tops = (0..BANDS).map(|i| point(mid(i), m.live[i]));
-        for top in std::iter::once(plot.left_bottom()).chain(tops).chain(std::iter::once(plot.right_bottom())) {
+        fill.reserve_vertices(2 * BANDS);
+        fill.reserve_triangles(2 * (BANDS - 1));
+        for top in (0..BANDS).map(|i| point(mid(i), m.live[i])) {
             let n = fill.vertices.len() as u32;
             fill.colored_vertex(top, colors.fill);
             fill.colored_vertex(pos2(top.x, plot.bottom()), colors.fill);
@@ -637,9 +636,6 @@ impl Spectrum {
             }
         }
         painter.add(Shape::mesh(fill));
-        for (corner, i) in [(plot.left_bottom(), 0), (plot.right_bottom(), BANDS - 1)] {
-            painter.line_segment([corner, point(mid(i), m.live[i])], Stroke::new(1.0 / ppp, colors.fill)); // smooth
-        }
         line(&|i| m.ghosts[1][i], GHOST_LINE, colors.curve.gamma_multiply(0.15));
         line(&|i| m.ghosts[0][i], GHOST_LINE, colors.curve.gamma_multiply(0.26));
         line(&|i| fallen(m.held[i]), PEAK_LINE, colors.accent);
@@ -669,7 +665,7 @@ impl Spectrum {
             painter.rect_filled(Rect::from_center_size(peak, Vec2::splat(marker)), 0.0, colors.accent);
             painter.rect(r, 0.0, colors.bg, Stroke::new(whole(BOX_LINE), colors.accent), StrokeKind::Inside);
             text(r.center_top() + vec2(0.0, NOTE_FOOT * s), note_name(hz, self.kana), bold((NOTE_FONT * s).round()), colors.curve);
-            text(r.center_top() + vec2(0.0, HZ_FOOT * s), fmt_hz(hz), FontId::monospace((HZ_FONT * s).round().max(10.0)), colors.text.gamma_multiply(0.8));
+            text(r.center_top() + vec2(0.0, HZ_FOOT * s), fmt_hz(hz), FontId::monospace((HZ_FONT * s).round().max(8.5)), colors.text.gamma_multiply(0.8));
         }
     }
 }
@@ -680,6 +676,11 @@ mod tests {
     use std::f32::consts::TAU;
 
     const RATES: [u32; 5] = [44_100, 48_000, 88_200, 96_000, 192_000];
+
+    /// The band a frequency is in.
+    fn band_of(hz: f32) -> usize {
+        (across(hz) * (BANDS - 1) as f32).round() as usize
+    }
 
     /// A tap that has just heard `f(t)`, left and right at `t` seconds.
     fn tap_of(rate: u32, f: impl Fn(f32) -> (f32, f32)) -> Tap {
@@ -802,7 +803,7 @@ mod tests {
         let mut run = |f: &dyn Fn(f32) -> (f32, f32)| {
             let mut levels = [0.0; BANDS];
             a.run(&tap_of(48_000, f), &mut levels);
-            levels[(across(440.0) * BANDS as f32) as usize]
+            levels[band_of(440.0)]
         };
         let same = run(&|t| (tone(t), tone(t)));
         assert!((run(&|t| (tone(t), -tone(t))) - same).abs() < 1e-4);
@@ -830,7 +831,7 @@ mod tests {
         let mut a = Analyser::new(16_000);
         let mut levels = [0.0; BANDS];
         assert!(a.run(&noise(16_000), &mut levels));
-        let nyquist = (across(8000.0) * BANDS as f32) as usize;
+        let nyquist = band_of(8000.0);
         assert!(levels[..nyquist].iter().all(|v| *v > 0.0) && levels[nyquist + 1..].iter().all(|v| *v == 0.0));
     }
 
@@ -1102,7 +1103,7 @@ mod tests {
         for rate in [48_000, 96_000] {
             frame_of(&ctx, vec2(1076.0, 212.0), &mut s, Source { tap: &tap, rate, state: State::Playing, sound: 1 }, 1.0);
         }
-        assert!((s.hz[(across(440.0) * BANDS as f32) as usize] - 440.0).abs() < 2.0);
+        assert!((s.hz[band_of(440.0)] - 440.0).abs() < 2.0);
     }
 
     /// Ended and died away, the ring isn't read again until something else
