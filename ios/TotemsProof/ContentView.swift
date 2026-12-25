@@ -215,12 +215,15 @@ struct ContentView: View {
             key(engine.status.state == 1 ? .pause : .play, "playpause") { engine.togglePause() }
             key(.stop, "stop") { engine.stop() }
             key(.next, "next") { engine.step(forward: true) }
+            // [Liam, 2026-12-26] Loop Playlist, right of Next: lit while it's on.
+            key(.loopPlaylist, "loop-key", width: 40, lit: engine.options.contains(.loopPlaylist)) { engine.toggle(.loopPlaylist) }
+                .accessibilityValue(engine.options.contains(.loopPlaylist) ? "on" : "off")
             Spacer(minLength: 4)
             Text(times)
                 .font(.system(size: 13).monospacedDigit())
                 .foregroundColor(Pal.text)
                 .lineLimit(1)
-                .minimumScaleFactor(0.8)
+                .minimumScaleFactor(0.65)
                 .accessibilityIdentifier("time")
                 .accessibilityValue(probe)
             // Ctrl+P and the other playlist keys; the Playback menu.
@@ -232,9 +235,9 @@ struct ContentView: View {
         .padding(.trailing, wavePad - 8)
     }
 
-    private func key(_ kind: TransportIcon.Kind, _ name: String, width: CGFloat = 46, _ action: @escaping () -> Void) -> some View {
+    private func key(_ kind: TransportIcon.Kind, _ name: String, width: CGFloat = 46, lit: Bool = true, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            TransportIcon(kind: kind).fill(Pal.text).frame(width: width, height: transportHeight).contentShape(Rectangle())
+            TransportIcon(kind: kind).fill(lit ? Pal.text : Pal.dim.opacity(0.55)).frame(width: width, height: transportHeight).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier(name)

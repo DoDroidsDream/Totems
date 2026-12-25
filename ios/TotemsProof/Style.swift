@@ -38,7 +38,7 @@ func clock(_ seconds: Double) -> String {
 /// The transport's icons, drawn as shapes so that they match (a font's ‖ is
 /// thin and short beside its ▶).
 struct TransportIcon: Shape {
-    enum Kind { case play, pause, stop, previous, next, add, menu }
+    enum Kind { case play, pause, stop, previous, next, loopPlaylist, add, menu }
     let kind: Kind
 
     func path(in r: CGRect) -> Path {
@@ -65,6 +65,20 @@ struct TransportIcon: Shape {
         case .next:
             triangle(from: cx - 7, to: cx + 4)
             p.addRect(CGRect(x: cx + 5, y: top, width: 3, height: h))
+        case .loopPlaylist:
+            // Round and round: a square-cornered ring, an arrowhead going
+            // right on its top side and one going left on its bottom side.
+            let ring = CGRect(x: cx - 9, y: cy - 6, width: 18, height: 12)
+            p.addRect(CGRect(x: ring.minX, y: ring.minY, width: ring.width, height: 2))
+            p.addRect(CGRect(x: ring.minX, y: ring.maxY - 2, width: ring.width, height: 2))
+            p.addRect(CGRect(x: ring.minX, y: ring.minY, width: 2, height: ring.height))
+            p.addRect(CGRect(x: ring.maxX - 2, y: ring.minY, width: 2, height: ring.height))
+            for (side, way) in [(ring.minY + 1, CGFloat(1)), (ring.maxY - 1, CGFloat(-1))] {
+                p.move(to: CGPoint(x: cx - 1 * way, y: side - 3))
+                p.addLine(to: CGPoint(x: cx + 4 * way, y: side))
+                p.addLine(to: CGPoint(x: cx - 1 * way, y: side + 3))
+                p.closeSubpath()
+            }
         case .add:
             p.addRect(CGRect(x: cx - 7, y: cy - 1, width: 14, height: 2))
             p.addRect(CGRect(x: cx - 1, y: cy - 7, width: 2, height: 14))

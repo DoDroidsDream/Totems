@@ -247,10 +247,15 @@ final class TotemsProofUITests: XCTestCase {
         type("pl:Short")
         wait("the short ones") { self.names == ["Kick 808", "Snare Noise"] }
 
-        // Loop Playlist: from the last file round to the first.
-        pick("playback", "Loop Playlist")
-        closePopOut()
+        // Loop Playlist, by its key right of Next: from the last file round to the first.
+        let loopKey = app.buttons["loop-key"]
+        XCTAssertEqual(loopKey.value as? String, "off")
+        shot("35-loop-key-off")
+        loopKey.tap()
+        XCTAssertEqual(loopKey.value as? String, "on")
         XCTAssertEqual(app.staticTexts["modes"].label, "Loop Playlist")
+        XCTAssert(app.buttons["next"].frame.maxX <= loopKey.frame.minX + 0.5, "the key is right of Next")
+        shot("35-loop-key-on")
         row("Snare Noise.wav").tap()
         wait("the snare") { self.player.file == "Snare Noise.wav" }
         wait("round to the kick") { self.player.file == "Kick 808.wav" }
@@ -258,9 +263,11 @@ final class TotemsProofUITests: XCTestCase {
         app.buttons["stop"].tap()
 
         // Shuffle Playlist: each file once, then it stops; the list keeps its order.
+        // The menu's tick and the key are one setting.
         pick("playback", "Loop Playlist")
         app.buttons["shufflePlaylist"].tap()
         closePopOut()
+        XCTAssertEqual(loopKey.value as? String, "off")
         XCTAssertEqual(app.staticTexts["modes"].label, "Shuffle")
         row("Kick 808.wav").tap()
         wait("the kick") { self.player.file == "Kick 808.wav" }
