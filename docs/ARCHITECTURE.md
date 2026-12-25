@@ -104,7 +104,9 @@ in), `playback.rs` (results, ticks, what plays next), `playlists.rs`, `sync.rs` 
   nothing moves on when a file ends, as on the desktop with several rows selected.
 - **The screen:** search box with a `pl:` button (File › Playlists as a pop-out: a touch searches
   one); the list; the waveform strip (a touch seeks, a drag scrubs, and a file that ends under the
-  finger waits for it to lift); previous / play or pause / stop / next; `+` (Ctrl+P's menu: "Add
+  finger waits for it to lift; [Liam, 2026-12-26] its top edge is dragged to make it taller or
+  shorter, as on the desktop: 32 to 400 points, never so tall that the list has fewer than
+  three rows, kept between runs; the edge takes a finger 24 points high and draws nothing); previous / play or pause / stop / next; `+` (Ctrl+P's menu: "Add
   to" or "Add 3 to", the playlists, "New…", "All N Results…", and in a playlist view Remove, Move
   Up, Move Down, Undo Remove); `≡` (the Playback menu's ticks, kept between runs); the status bar (counts,
   notices with Undo, and on the right the ticks that count for this list).
@@ -199,7 +201,7 @@ Not checked: whether a cable copy (Finder, Apple Devices) keeps the Unicode form
 accents; if it doesn't, a playlist's line no longer finds that file.
 The UI tests (`ios/TotemsProofUITests`: search and transport, Autoplay Next also from the home
 screen, playlists with Loop Playlist and Shuffle Playlist, ticking several files, the list
-scrolling, a long MP3, a tree written by `export::run`, pairing and a whole sync with a PC if one serves and
+scrolling, a long MP3, the waveform's height, a tree written by `export::run`, pairing and a whole sync with a PC if one serves and
 `TEST_RUNNER_SYNC_CODE` gives its code, with `TEST_RUNNER_SYNC_SLOW=1` also progress and Stop) run in a folder and with
 settings of their own: `xcodebuild test -project ios/TotemsProof.xcodeproj -scheme TotemsProof
 -destination 'platform=iOS Simulator,name=iPhone 17' CODE_SIGNING_ALLOWED=NO`.

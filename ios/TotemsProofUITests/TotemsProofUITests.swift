@@ -364,6 +364,37 @@ final class TotemsProofUITests: XCTestCase {
         wait("stopped") { self.player.state == 0 }
     }
 
+    /// The waveform's top edge is dragged, as on the desktop: taller, no
+    /// smaller than the desktop's least, and kept for the next launch.
+    func testTheWaveformResizes() {
+        start()
+        let wave = app.otherElements["waveform"]
+        let edge = app.otherElements["wave-edge"]
+        XCTAssert(edge.waitForExistence(timeout: 5))
+        let was = wave.frame.height
+        var grip = edge.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        grip.press(forDuration: 0.1, thenDragTo: grip.withOffset(CGVector(dx: 0, dy: -120)))
+        wait("the waveform taller by the drag") { abs(wave.frame.height - (was + 120)) < 16 }
+        shot("31-wave-taller")
+        // The strip still seeks and the list still plays.
+        row("Sweep Up.wav").tap()
+        wait("playing under the taller waveform") { self.player.state == 1 }
+        app.buttons["stop"].tap()
+        grip = edge.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        grip.press(forDuration: 0.1, thenDragTo: grip.withOffset(CGVector(dx: 0, dy: -900)))
+        wait("the list keeps three rows") { wave.frame.height > was + 120 && wave.frame.height <= 400 && self.app.scrollViews.firstMatch.frame.height >= 190 }
+        shot("32-wave-tallest")
+        grip = edge.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        grip.press(forDuration: 0.1, thenDragTo: grip.withOffset(CGVector(dx: 0, dy: 700)))
+        wait("no smaller than the desktop's least") { abs(wave.frame.height - 32) < 1 }
+        shot("33-wave-least")
+        app.terminate()
+        app.launchEnvironment["TOTEMS_TEST_RESET"] = nil
+        app.launch()
+        XCTAssert(wave.waitForExistence(timeout: 15))
+        XCTAssertEqual(wave.frame.height, 32, accuracy: 1, "the height was not kept")
+    }
+
     /// A tree written by the PC's exporter (File › Export for Phone), if one
     /// is in the app's tmp/PhoneExport/Documents: its playlists are listed
     /// and its files play, one after the other.

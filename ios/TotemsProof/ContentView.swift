@@ -20,6 +20,15 @@ struct ContentView: View {
         case add(all: Bool)
     }
 
+    /// The waveform's height: its top edge is dragged, as on the desktop
+    /// (32 to 400 there; here also never more than leaves the list room).
+    @State private var waveHeight: CGFloat
+    @State private var waveHeightWas: CGFloat?
+    /// The height of the whole screen below the status bar.
+    @State private var room: CGFloat = 800
+    private let settings: UserDefaults
+    private static let waveHeights: ClosedRange<CGFloat> = 32...400
+
     private let searchHeight: CGFloat = 50
     private let transportHeight: CGFloat = 44
     private let statusHeight: CGFloat = 22
@@ -27,6 +36,35 @@ struct ContentView: View {
     init(root: URL, settings: UserDefaults, suite: String?) {
         _engine = StateObject(wrappedValue: Engine(root: root, settings: settings))
         _sync = StateObject(wrappedValue: Sync(root: root, settings: settings, suite: suite))
+        self.settings = settings
+        let kept = settings.double(forKey: "waveHeight")
+        _waveHeight = State(initialValue: kept > 0 ? min(max(kept, Self.waveHeights.lowerBound), Self.waveHeights.upperBound) : 72)
+    }
+
+    /// As tall as the waveform may be here: the list keeps three rows.
+    private var waveHeightMost: CGFloat {
+        max(Self.waveHeights.lowerBound, min(Self.waveHeights.upperBound, room - searchHeight - transportHeight - statusHeight - 3 * 65))
+    }
+
+    /// The waveform's top edge, wider than its line so that a finger finds
+    /// it: nothing is drawn and nothing lights up (docs/STYLE_GUIDE.md).
+    private var waveEdge: some View {
+        Color.clear
+            .frame(height: 24)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                .onChanged { drag in
+                    let was = waveHeightWas ?? waveHeight
+                    waveHeightWas = was
+                    waveHeight = min(max(was - drag.translation.height, Self.waveHeights.lowerBound), waveHeightMost)
+                }
+                .onEnded { _ in
+                    waveHeightWas = nil
+                    settings.set(Double(waveHeight), forKey: "waveHeight")
+                })
+            .accessibilityElement()
+            .accessibilityIdentifier("wave-edge")
+            .offset(y: -14)
     }
 
     var body: some View {
@@ -35,11 +73,18 @@ struct ContentView: View {
             line
             list
             line
-            WaveStrip(engine: engine).frame(height: 72)
+            WaveStrip(engine: engine)
+                .frame(height: min(waveHeight, waveHeightMost))
+                .overlay(alignment: .top) { waveEdge }
             line
             transport
             statusBar
         }
+        .background(GeometryReader { all in
+            Color.clear
+                .onAppear { room = all.size.height }
+                .onChange(of: all.size.height) { room = all.size.height }
+        })
         .overlay { popOuts }
         .background(Pal.frame.ignoresSafeArea())
         .preferredColorScheme(.dark)
