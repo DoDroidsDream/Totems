@@ -82,9 +82,12 @@ the waveform's peaks (`workers::Waves`, folded to one (min, max) a column as the
 unzoomed), what plays when a file ends, playlists, and finding what is copied in later. `ios/TotemsProof` is a one-screen SwiftUI
 app on it, in the dark theme's colours (`Style.swift`). `ios/build.sh` builds both static
 libraries and the Xcode project (full Xcode and XcodeGen needed). Test the interface on a Mac with
-`cargo test --release -p totems-ffi`.
+`cargo test --release -p totems-ffi`. One file a job in `ios/ffi/src/`: `lib.rs` (the state, starting
+and stopping, what the app asks), `c.rs` (the C functions), `lookout.rs` (finding what was copied
+in), `playback.rs` (results, ticks, what plays next), `playlists.rs`, `sync.rs` (Phone Sync),
+`demo.rs` (the four test sounds), `tests.rs`.
 
-- **The rules are the desktop's, kept in `ios/ffi/src/lib.rs`, not in Swift:** `autoplay_next`,
+- **The rules are the desktop's, kept in `ios/ffi/src/` (`playback.rs`, `playlists.rs`), not in Swift:** `autoplay_next`,
   `add_to_playlist`, `remove_from_playlist`, `undo_remove`, `move_in_playlist` and
   `pump_playlists` follow `App`'s of the same names. `totems_poll` (30 times a second, also while
   the list is scrolled and while the app is in the background) is what `App::logic` is there: it

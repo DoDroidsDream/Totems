@@ -1,0 +1,220 @@
+//! The results on show, the ticks, and what plays next: the desktop's rules
+//! (src/app.rs `autoplay_next`), with the choosing itself in the core.
+
+use super::*;
+
+impl Inner {
+    pub(super) fn say(&mut self, text: impl Into<String>) {
+        self.notice = Some((false, text.into()));
+    }
+
+    pub(super) fn fail(&mut self, text: impl Into<String>) {
+        self.notice = Some((true, text.into()));
+    }
+
+    pub(super) fn entry_path(&self, row: usize) -> Option<PathBuf> {
+        let ix = self.index.as_ref()?;
+        Some(ix.full_path(*self.rows.get(row)? as usize))
+    }
+
+    pub(super) fn row_of(&self, path: &Path) -> Option<usize> {
+        let id = self.index.as_ref()?.find(path)?;
+        self.rows.iter().position(|&x| x as usize == id)
+    }
+
+    /// Select `path`.
+    pub(super) fn show(&mut self, path: PathBuf) {
+        if self.shown.as_ref() != Some(&path) {
+            self.shown_gen += 1;
+            self.shown = Some(path);
+        }
+    }
+
+    pub(super) fn play_row(&mut self, row: usize) -> bool {
+        let Some(path) = self.entry_path(row) else { return false };
+        self.show(path.clone());
+        self.row = Some(row);
+        self.player.play(path, 0.0);
+        true
+    }
+
+    /// Tick row `row` and play it (the desktop's Ctrl+click), or untick it.
+    /// Whether it is ticked now.
+    pub(super) fn toggle_tick(&mut self, row: usize) -> Option<bool> {
+        let path = self.entry_path(row)?;
+        self.multi_gen += 1;
+        if let Some(i) = self.multi.iter().position(|p| *p == path) {
+            self.multi.remove(i);
+            return Some(false);
+        }
+        if self.multi.len() >= MAX_PLAYLIST_ADD {
+            self.fail(format!("Too many files selected (most is {})", fmt_int(MAX_PLAYLIST_ADD)));
+            return Some(false);
+        }
+        self.multi.push(path);
+        self.play_row(row);
+        Some(true)
+    }
+
+    pub(super) fn clear_ticks(&mut self) {
+        if !self.multi.is_empty() {
+            self.multi.clear();
+            self.multi_gen += 1;
+        }
+    }
+
+    /// The rows of the latest search that are ticked.
+    pub(super) fn ticked_rows(&self) -> Vec<usize> {
+        let Some(ix) = self.index.as_ref().filter(|_| !self.multi.is_empty()) else { return Vec::new() };
+        let ids: HashSet<usize> = self.multi.iter().filter_map(|p| ix.find(p)).collect();
+        self.rows.iter().enumerate().filter(|(_, id)| ids.contains(&(**id as usize))).map(|(row, _)| row).collect()
+    }
+
+    /// Take in what a search found.
+    pub(super) fn found(&mut self, text: &str, index: Arc<Index>, found: query::Found) {
+        // The same rows again (the playlists changed, this search's didn't)
+        // keep their number: a tap on one of them still counts.
+        let same = self.index.as_ref().is_some_and(|old| Arc::ptr_eq(old, &index)) && self.rows == found.ids && self.lists == found.lists;
+        self.query = text.to_owned();
+        self.index = Some(index);
+        (self.rows, self.lists, self.missing) = (found.ids, found.lists, found.missing);
+        if !same {
+            self.seq += 1;
+        }
+        self.row = self.shown.clone().and_then(|p| self.row_of(&p));
+    }
+
+    /// The latest search again, at once: the playlists have changed, and the
+    /// next command goes by the rows as they are now.
+    pub(super) fn search_again(&mut self, indexer: &Indexer) {
+        let text = self.query.clone();
+        if let (Some(ix), Ok(q)) = (indexer.index(), Query::parse(&text, &Options::default())) {
+            let found = query::search_in(&ix, &q, sort_for(&text), true, &self.pls);
+            self.found(&text, ix, found);
+        }
+    }
+
+    /// Shuffle Playlist: the row to play after `row` (the file `cur`), which
+    /// has had its turn.
+    pub(super) fn shuffled(&mut self, row: Option<usize>, cur: Option<&Path>, loop_pl: bool) -> Option<usize> {
+        if self.shuffle_for != self.lists {
+            self.shuffle_for = self.lists.clone();
+            self.shuffle_played.clear();
+            self.shuffle_before.clear();
+        }
+        if let Some(cur) = cur {
+            self.shuffle_played.insert(cur.to_path_buf());
+        }
+        // xorshift: no need for more.
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng = x;
+        let (next, again) =
+            shuffled_row(row, self.rows.len(), loop_pl, |i| self.entry_path(i).is_some_and(|p| self.shuffle_played.contains(&p)), x);
+        // The round is over, whether another follows by itself or the next
+        // file to be started begins one.
+        if again || next.is_none() {
+            self.shuffle_played.clear();
+        }
+        if let (Some(_), Some(cur)) = (next, cur) {
+            self.shuffle_before.push(cur.to_path_buf());
+            if self.shuffle_before.len() > MAX_BEFORE {
+                self.shuffle_before.remove(0);
+            }
+        }
+        next
+    }
+
+    /// The row after the file that is playing once it has been taken out of
+    /// the playlists shown: the first of the files that followed it.
+    pub(super) fn after_removed(&self, removed: Option<(u64, Vec<String>, Vec<PathBuf>)>, load_gen: u64) -> Option<usize> {
+        let (_, _, next) = removed.filter(|(load, lists, _)| *load == load_gen && *lists == self.lists)?;
+        Some(next.iter().find_map(|p| self.row_of(p)).unwrap_or(self.rows.len()))
+    }
+
+    /// Autoplay Next: a file that played to its end (not one that was
+    /// stopped) moves on one row and plays it. Files that won't play are
+    /// skipped, up to `MAX_NEXT_FAILS` in a row. In a playlist view, Shuffle
+    /// Playlist and Loop Playlist carry on too, Autoplay Next on or not. Loop
+    /// wins over all three.
+    pub(super) fn autoplay_next(&mut self) {
+        if self.player.state() != State::Ended || self.hold {
+            return;
+        }
+        let Some(cur) = self.player.current.clone() else { return };
+        if cur.load_gen == self.advanced_gen {
+            return;
+        }
+        // Each ending is seen once, setting on or off: switching it on later
+        // doesn't jump on from a file that ended long ago.
+        self.advanced_gen = cur.load_gen;
+        let removed = self.removed_playing.take();
+        let in_pl = !self.lists.is_empty();
+        let (shuffle, loop_pl) = (in_pl && self.opts.shuffle_playlist, in_pl && self.opts.loop_playlist);
+        // Nor while files are ticked, as on the desktop with several rows
+        // selected: a tap there ticks, and the list is being picked from.
+        if !(self.opts.autoplay_next || shuffle || loop_pl) || self.opts.looping || !self.multi.is_empty() {
+            return;
+        }
+        // A file with no audio in it ends without an error.
+        let failed = self.player.error().is_some() || self.player.played_nothing();
+        self.next_fails = if failed { self.next_fails + 1 } else { 0 };
+        if self.next_fails >= MAX_NEXT_FAILS {
+            self.next_fails = 0;
+            self.fail(format!("Autoplay Next stopped: {MAX_NEXT_FAILS} files in a row wouldn't play"));
+            return;
+        }
+        let row = self.row_of(&cur.path);
+        let after = row.map(|r| r + 1).or_else(|| self.after_removed(removed, cur.load_gen));
+        let next = match after.filter(|_| cur.end.is_none()) {
+            Some(_) if shuffle => self.shuffled(row, Some(&cur.path), loop_pl),
+            Some(after) => next_row(after, loop_pl, self.rows.len()),
+            None => None, // the file is not in these results
+        };
+        if let Some(next) = next {
+            self.play_row(next);
+        }
+    }
+
+    /// The Next and Previous buttons: the row below or above the selected
+    /// file (with none in the list: the first). In a playlist view they
+    /// follow Loop Playlist round the ends, and Shuffle Playlist: Next is
+    /// the file that would follow if this one ended, Previous the one before.
+    pub(super) fn step(&mut self, forward: bool) {
+        let n = self.rows.len();
+        if n == 0 {
+            return;
+        }
+        let in_pl = !self.lists.is_empty();
+        let (shuffle, loop_pl) = (in_pl && self.opts.shuffle_playlist, in_pl && self.opts.loop_playlist);
+        let next = match (self.row, forward) {
+            (row, true) if shuffle => {
+                let cur = self.shown.clone();
+                self.shuffled(row, cur.as_deref(), loop_pl)
+            }
+            (_, false) if shuffle => {
+                let mut back = None;
+                while back.is_none() {
+                    let Some(p) = self.shuffle_before.pop() else { break };
+                    back = self.row_of(&p);
+                }
+                back
+            }
+            (Some(r), true) => next_row(r + 1, loop_pl, n),
+            (Some(r), false) => r.checked_sub(1).or_else(|| loop_pl.then(|| n - 1)),
+            (None, _) => {
+                let load = self.player.current.as_ref().map(|c| c.load_gen);
+                let after = load.and_then(|l| self.after_removed(self.removed_playing.clone(), l)).filter(|_| forward);
+                match after {
+                    Some(after) => next_row(after, loop_pl, n),
+                    None => Some(0),
+                }
+            }
+        };
+        if let Some(next) = next {
+            self.play_row(next);
+        }
+    }
+}
