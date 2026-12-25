@@ -206,6 +206,9 @@ peaks in it.
   - **The running app is told nothing.** The files land in the indexed folder and `look_out`
     finds them, as after a cable copy: the PC's playlist played in the simulator without a
     restart or a reload.
+  - **With nothing to do, Sync is faint** (`TotemsSyncTodo.nothing`, the core's
+    `Todo::nothing`: no file and no playlist would change). The panel asks the PC again each
+    time it is opened, so a change on the PC shows the next time.
   - **Room is checked before, not found out halfway:** what comes less what goes against
     `volumeAvailableCapacityForImportantUsage`; short of it the panel says by how much and Sync
     is faint.
@@ -235,6 +238,11 @@ peaks in it.
     sync, a sync from the real Windows server, more files than a handful, a full disk, a name
     that differs by case alone (the simulator's file system ignores case, the phone's doesn't).
     An app signed by a free team stops opening after 7 days and is installed again by cable.
+  - **Seen once, cause not found (2026-12-26):** in 1 of 13 runs of the sync UI test in the
+    simulator the app's main thread stopped for good the moment the panel was opened a second
+    time (after a sync and a played file); no sample was taken. The keychain read, which waits
+    on another process, was on the main thread there and is now off it (`ask`); that it was the
+    cause is not shown. The 12 other runs, 4 of them after the change, passed.
 
 Found on 2026-12-25, on a Mac and in the iPhone simulator (iOS 26.5); what has run on a phone
 since is said where it was checked.

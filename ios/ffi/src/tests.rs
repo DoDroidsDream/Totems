@@ -319,7 +319,7 @@ fn a_sync_through_the_c_interface() {
     assert_eq!(search(t, "pl:Mix").2, ["Tone 440.wav", "100% #1 Ünï kick.wav", "Sweep Up.wav"]);
     // The same again: nothing to do.
     let s = plan(&built);
-    assert_eq!(todo(s), TotemsSyncTodo { there: 3, missing: 1, ..Default::default() });
+    assert_eq!(todo(s), TotemsSyncTodo { there: 3, missing: 1, nothing: 1, ..Default::default() });
     unsafe { totems_sync_free(s) };
 
     // On the phone meanwhile: a file copied in by cable, and Mix changed.

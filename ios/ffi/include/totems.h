@@ -144,6 +144,7 @@ typedef struct {
     uint32_t missing;         // files the PC can't read now: the phone's stay
     uint32_t there;           // files here already, as the PC has them
     uint32_t unplaceable;     // names this phone can't take
+    uint32_t nothing;         // 1: a sync would change no file and no playlist
 } TotemsSyncTodo;
 
 typedef struct {

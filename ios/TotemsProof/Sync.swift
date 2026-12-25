@@ -54,6 +54,8 @@ final class Sync: ObservableObject {
         /// More than the phone has room for, by this much.
         var short: Int64 = 0
         var free: Int64 = 0
+        /// The phone is as the PC wants it: a sync would change nothing.
+        var nothing = false
     }
 
     /// A sync that runs: the file it is at, and the bytes so far.
@@ -210,8 +212,12 @@ final class Sync: ObservableObject {
     /// What the paired PC would send. Where it was last, and if it has
     /// moved, where Bonjour now finds it.
     private func ask() {
-        guard let pc = paired, let token = Keychain.get(vault, pc.id) else { return }
+        guard let pc = paired else { return }
+        let vault = self.vault
         run("Looking for \(pc.name)…") {
+            // The keychain is another process: its answer isn't waited for
+            // on the main thread.
+            guard let token = await Task.detached(operation: { Keychain.get(vault, pc.id) }).value else { return }
             let (data, status) = try await self.send(pc, "GET", "/v1/manifest", token: token)
             if status == 401 {
                 throw Failure.forgotten
@@ -238,6 +244,7 @@ final class Sync: ObservableObject {
                 return parts.count == 2 ? Offer.List(name: String(parts[0]), files: Int(parts[1]) ?? 0) : nil
             }
             var todo = Todo(fetch: Int(t.fetch), fetchBytes: Int64(t.fetch_bytes), remove: Int(t.remove), removeNamed: Int(t.remove_named), missing: Int(t.missing), unplaceable: Int(t.unplaceable), replaced: plan.names(1), droppedChanged: plan.names(2))
+            todo.nothing = t.nothing != 0
             // Room: what comes, less what goes first.
             let free = (try? self.root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage
             if let free {
@@ -254,7 +261,7 @@ final class Sync: ObservableObject {
     /// Make the phone as the PC says: what it no longer lists goes, what is
     /// new is fetched, and its playlists are written last. One at a time.
     func start() {
-        guard let plan, let todo, todo.short == 0, progress == nil, let pc = paired, let token = Keychain.get(vault, pc.id) else { return }
+        guard let plan, let todo, todo.short == 0, !todo.nothing, progress == nil, let pc = paired, let token = Keychain.get(vault, pc.id) else { return }
         (self.plan, result, problem) = (nil, "", "")
         progress = Progress(file: min(1, todo.fetch), files: todo.fetch, bytes: 0, ofBytes: todo.fetchBytes)
         // The screen stays on: with the app gone from the front the sync stops.

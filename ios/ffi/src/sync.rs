@@ -32,6 +32,8 @@ pub struct TotemsSyncTodo {
     pub missing: u32,
     pub there: u32,
     pub unplaceable: u32,
+    /// 1: the phone is as the PC wants it; a sync would change nothing.
+    pub nothing: u32,
 }
 
 /// What a sync did.
@@ -92,6 +94,7 @@ pub unsafe extern "C" fn totems_sync_todo(s: *const TotemsSync, out: *mut Totems
         missing: t.missing as u32,
         there: t.there as u32,
         unplaceable: t.unplaceable.len() as u32,
+        nothing: t.nothing() as u32,
     };
 }
 

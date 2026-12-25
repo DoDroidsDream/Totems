@@ -209,7 +209,9 @@ struct SyncPanel: View {
                 if todo.short > 0 {
                     note("Needs \(Sync.amount(todo.short)) more room: \(Sync.amount(todo.free)) free", colour: Pal.crown)
                 }
-                button("Sync", faint: todo.short > 0 || sync.busy) {
+                // Faint with nothing to do; the panel asks the PC again each
+                // time it is opened.
+                button("Sync", faint: todo.short > 0 || todo.nothing || sync.busy) {
                     sync.start()
                     started()
                 }

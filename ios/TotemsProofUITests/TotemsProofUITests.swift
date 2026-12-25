@@ -643,6 +643,7 @@ final class TotemsProofUITests: XCTestCase {
         app.buttons["playlists"].tap()
         app.buttons["sync"].tap()
         wait("nothing new the second time", within: 10) { counts.exists && counts.label == "No new files" }
+        XCTAssertFalse(app.buttons["sync-go"].isEnabled, "Sync can be pressed with nothing to do")
         shot("30-sync-nothing-new")
     }
 }
