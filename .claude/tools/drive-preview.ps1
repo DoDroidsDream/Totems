@@ -5,9 +5,11 @@
 # x,y are physical pixels inside the window's client area.
 # A mouse step is skipped, and says so, unless the preview is what's under the pointer at that moment: someone may be
 # using the PC. The clipboard is put back (its text only) if a step may have changed it, and otherwise not touched.
-# [Liam] The preview never appears on the screen he works on: it starts hidden (TOTEMS_START_HIDDEN) and is shown
-# maximised on -Screen, by default DISPLAY2 (the portrait one). Coordinates are of the client area there.
-param([string]$Steps, [string]$Dir, [string]$Screen = 'DISPLAY2')
+# [Liam] The preview never appears on the screen he works on: it is born on -Screen (TOTEMS_PREVIEW_AT), by default
+# DISPLAY2 (the portrait one), and shown maximised there. Coordinates are of the client area there.
+# It runs on its own copy of the settings (TOTEMS_PREVIEW, target\preview\data), made new each run unless -KeepData:
+# settings may be changed in it. The index, the playlist files and the sound card are still the real ones.
+param([string]$Steps, [string]$Dir, [string]$Screen = 'DISPLAY2', [switch]$KeepData)
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type @'
 using System; using System.Text; using System.Runtime.InteropServices;
@@ -31,6 +33,7 @@ public class U {
   [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, uint d, UIntPtr e);
   [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint f, UIntPtr e);
   [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr c);
+  [DllImport("user32.dll")] public static extern uint GetDpiForSystem();
   public static bool WasVisible;
   public struct RECT { public int L, T, R, B; }
   public struct POINT { public int X, Y; }
@@ -48,13 +51,28 @@ $clip = $Steps -match 'clip:|rclick:|\^c'   # the steps that may change the clip
 $old = if ($clip) { [Windows.Forms.Clipboard]::GetText() }
 $to = [Windows.Forms.Screen]::AllScreens | Where-Object { $_.DeviceName -like "*$Screen" } | Select-Object -First 1
 if (-not $to -or $to.Primary) { throw "no screen $Screen other than the main one: not showing the preview" }
-$env:TOTEMS_START_HIDDEN = '1'
+# The preview gets its own copy of the settings as they are now (so nothing done in it reaches the
+# real ones; -KeepData: the copy from the last run), without the window's saved place: eframe shows
+# a window after its first frame wherever that place is, and the saved one is on the main screen.
+$data = 'F:\Dev_storage\Totems\target\preview\data'
+New-Item -ItemType Directory -Force $data | Out-Null
+$real = Join-Path $env:APPDATA 'Totems\data\app.ron'
+if (-not $KeepData -or -not (Test-Path (Join-Path $data 'app.ron'))) {
+  Remove-Item (Join-Path $data '*.ron') -ErrorAction SilentlyContinue
+  if (Test-Path $real) { Get-Content -LiteralPath $real -Encoding UTF8 | Where-Object { $_ -notmatch '^\s*"window":' } | Set-Content -LiteralPath (Join-Path $data 'app.ron') -Encoding UTF8 }
+}
+$env:TOTEMS_PREVIEW = $data
+# Born on the other screen (in points: the system's scale), where it may be seen for a moment.
+$scale = [U]::GetDpiForSystem() / 96.0
+$env:TOTEMS_PREVIEW_AT = '{0},{1}' -f [int](($to.WorkingArea.X + 40) / $scale), [int](($to.WorkingArea.Y + 40) / $scale)
 $p = Start-Process "F:\Dev_storage\Totems\target\preview\release\totems.exe" -PassThru
 try {
   $h = [IntPtr]::Zero
   for ($i = 0; $i -lt 50 -and $h -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 200; $h = [U]::Find($p.Id) }
   if ($h -eq [IntPtr]::Zero) { throw "no window" }
   [U]::WasVisible = [U]::IsWindowVisible($h)
+  $w = New-Object U+RECT; [U]::GetWindowRect($h, [ref]$w) | Out-Null
+  if ($w.R -gt $to.Bounds.Right -or $w.L -lt $to.Bounds.Left - 16) { "WARNING: born at $($w.L),$($w.T)..$($w.R),$($w.B), not inside $Screen ($($to.Bounds))" }
   Start-Sleep -Milliseconds 800   # its first frame, drawn unseen
   $b = $to.WorkingArea
   [U]::SetWindowPos($h, [IntPtr]::Zero, $b.X + 40, $b.Y + 40, [Math]::Min(1600, $b.Width - 80), [Math]::Min(1000, $b.Height - 80), 0x94) | Out-Null   # no activate, no z-order, hidden

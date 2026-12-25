@@ -53,6 +53,21 @@ the wrong version first, then the right one.
    screenshot, don't eyeball it. Liam: "should line up perfectly", "the highlighted line should
    be no thicker than the column heading divider line", "the mouse icon change when hovering
    over the dividers is enough". See §7 *Lines and borders*.
+7. **No text that describes. [Liam 2026-12-26, a standing rule]** Wrong: a line that says what
+   a window or its controls do ("Ticked playlists go to the phone"), and a control named by a
+   sentence about what it does ("Phones can sync"). Right: nothing in the line's place, and the
+   thing's name beside its control (a tick square, then "Phone Sync"). The test for every
+   line of text in a window: is it a name, a value or a state? If it is none of those, it goes.
+   A control that can't be understood without a sentence gets another name or another design,
+   not the sentence. Liam: "I hate text like that where it's just overly descriptive", "I hate
+   the wordy descriptive text for functions. Find a different way to represent it simply, just
+   incredibly simply", "Just have it as phone sync and then a checkbox next to it." And the
+   square goes on the left, in one column with the window's other ticks: "The checkbox for
+   phone sync should be on the left, like all the other checkboxes in that menu."
+   Applied the same day by Claude's reading of it (he saw the result in the mock-up): "Type it
+   on the phone" gone, "This PC is 192.168.1.20:47816" cut to the value, "Phones" and "None
+   yet" dropped where the rows name themselves, "Ticked playlists are copied" gone from Export
+   for Phone. One-word dim headings over a list ("Indexed", item 4) stay.
 
 Two more checks that follow from these:
 
@@ -145,13 +160,20 @@ in both themes.
   | 13 | Semilight | Window titles, centred |
   | 12 | Regular | Secondary columns (`SUB_FONT`), **secondary text entry boxes**, dialog text, Help rows |
   | 12 | Semilight | Buttons and menu items |
-  | 11 | Regular | Waveform selection label |
+  | 11 | Regular | Waveform selection label; grey subtext in the Export for Phone and Phone Sync windows (`export_ui::subtext`) |
   | 12 | Monospace | Anything monospace |
 
   The spectrum analyser has sizes of its own, from the reference (§7).
 
 - **[Liam] Secondary columns are one size smaller than the main one.** The same applies to
   every control: chrome is one step below body.
+- **[Liam 2026-12-26] Grey subtext is one size smaller than the white text it goes with**: 11 px
+  beside or under 12 px ("Music 9", "iPhone synced 23:41", "15 files · 518 MB", an address, "5
+  wrong codes"). "Make the grey subtext (for example, 5 wrong codes, synced 23:41, 9 files, 212
+  MB, the IP address) slightly smaller than the main text, which is in white." Beside a name it
+  is one label (`export_ui::with_subtext`), so both sit on one baseline. Done in the Phone Sync
+  and Export for Phone windows; the older dialogs' `dim` lines ("Indexed", "Folder" in
+  Playlists) are still 12 px and he has not been asked about them.
 - **[Liam] Buttons, menu items and window titles use Segoe UI Semilight** (`segoeuisl.ttf`,
   family `light`). Regular Segoe UI read "too thick" and "too big" there.
 - **Title Case for names, sentence case for sentences** (the Windows convention). Menus, menu
@@ -472,7 +494,7 @@ The menus, in order:
 
 | Menu | Items |
 |---|---|
-| File | Folders…, Bookmarks…, Playlists…, Rebuild Index, Exit |
+| File | Folders…, Bookmarks…, Playlists…, Export for Phone…, Phone Sync…, Rebuild Index, Exit |
 | Search | Match Case, Match Path, Enable Regex (checkboxes) |
 | Playback | Autoplay on Select, Autoplay Next, **[Liam]** Shuffle Playlist, Loop Playlist (2026-12-23: playlist views only; shuffle changes the order played, never the order shown), a line, Loop, Crossfade Loop (checkboxes); Output ▸ (radio buttons: Windows Default, a line, then each device by name, numbers in order: "Analog (3+4)" before "Analog (11+12)"; a chosen device that's unplugged is listed last as "Name (not connected)"). Picking one closes the menu and the status bar says "Output: Name" |
 | View | Dark; Classic Dark (greyed out unless Dark is on): the dark colours from before 2026-11-26, `DARK_CLASSIC`: `list_bg` and `search_bg` `#1F1F1F`, `frame_bg` and `scroll_track` `#2B2B2B`, the rest as Dark. Colour changes to Dark don't touch it. Then Spectrum, off by default: the analyser above the waveform (see *Spectrum analyser*), also Ctrl+E |
@@ -501,13 +523,25 @@ last row, `folder_entry_row`). Each row has a second 13 px square after the ×: 
 key digit (1–9, 0 for Ctrl+0; "·" in `dim` for none). Clicking it opens a snug menu of
 Ctrl+1 … Ctrl+0 and None.
 
-**[Liam 2026-12-25, from a mock-up]** Export for Phone is the Playlists window's twin: header
-line "Ticked playlists are copied", a tick square in front of each playlist (its name `dim`
-when unticked), "Folder" and the same last row, then 6 px, one `dim` line ("15 files · 518 MB ·
-1 missing"; "Copying 4 of 9 · 96 of 212 MB" while it copies; how it went afterwards) and one
+**[Liam 2026-12-25, from a mock-up]** Export for Phone is the Playlists window's twin: no header
+line (it had "Ticked playlists are copied" until 2026-12-26, §2 item 7), a tick square in front
+of each playlist (its name `dim` when unticked, its count in 11 px grey), "Folder" and the same
+last row, then 6 px, one grey 11 px line ("15 files · 518 MB · 1 missing"; "Copying 4 of 9 · 96
+of 212 MB" while it copies; how it went afterwards) and one
 text button, "Export", which reads "Stop" while it copies. It is the one dialog with an action
 button: a copy of that size needs a start. The status bar says "Exported 9 files, 212 MB" when
 it is done.
+
+**[Liam 2026-12-26, from a mock-up he corrected four times]** Phone Sync has the same playlist
+rows (the ticks are shared with Export for Phone), 6 px, then a tick square and "Phone Sync" in
+white, **the square on the left in one column with the playlists' ticks** ("The checkbox for
+phone sync should be on the left, like all the other checkboxes in that menu"). Ticked, below
+it in grey 11 px: what the ticks come to ("15 files · 518 MB"), 4 px, then one row a phone:
+its name in white, its state in grey ("8 of 15 · 208 of 518 MB" while it syncs, "synced 07:46"
+after, the date on another day) and a × square that unpairs it. While a phone can pair: "Code
+445 431" in white and the PC's address in grey ("192.168.0.80:47816"), nothing else; otherwise a
+"Pair…" button, with "5 wrong codes" in grey above it when pairing closed itself. No headings,
+no instructions (§2 item 7). The body is never narrower than the title bar (§9 trap 14).
 
 Playlists is their twin too: header line "Click to search · Ctrl+P adds", then one 12 px row
 per playlist (its name, clickable, then its file count in `dim`), then a `dim` "Folder" line,
@@ -622,6 +656,15 @@ ctx.all_styles_mut(|s| {
     `ctx.read_response(id)`: table `scope_id().with(IdSalt::new(salt)).with("resize_column").with(i)`,
     panel `scope_id().with_salt(IdSalt::new(salt)).with("__resize")`.)
 
+14. **A title bar is as wide as its title needs, even over a narrower body**: a window with
+    little in it gets a title bar that sticks out past its frame. Give the body that width
+    (`ui.set_min_width`; Phone Sync: the title's width + two title squares + 24).
+15. **eframe 0.37 shows every window after its first frame** (`with_visible(false)` only lasts
+    until then) **and restores the saved window place even with `persist_window: false`.** A
+    copy that must not appear where the real one was needs settings with no `window` entry and
+    a position of its own (`TOTEMS_PREVIEW`, `TOTEMS_PREVIEW_AT`; `docs/ARCHITECTURE.md`,
+    "Saved settings").
+
 ## 10. Things Liam rejected (don't bring back)
 
 - MS Shell Dlg / Tahoma / Microsoft Sans Serif: "too blobby and thick".
@@ -630,6 +673,8 @@ ctx.all_styles_mut(|s| {
 - egui's default 2 px, full-line-height caret, and any caret that touches the box border.
 - Text entry boxes with egui's default frame: roomy padding, body-size text, or no visible box.
 - Prose in an entry box hint (use "…").
+- A line that describes what a window or a control does, and a control named by a sentence
+  ("Ticked playlists go to the phone", "Phones can sync"; 2026-12-26, §2 item 7).
 - A big titled Help window with long descriptions (2026-11-20: "not working for me visually").
 - "Remove" and "Add" text buttons, wide button padding, and bold or oversized button and title
   text (2026-11-21).

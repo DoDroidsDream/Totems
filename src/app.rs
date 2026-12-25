@@ -1042,7 +1042,7 @@ pub struct App {
     show_playlists: bool,
     /// File › Export for Phone… (`app/export_ui.rs`).
     export: export_ui::ExportUi,
-    /// Phone Sync's server (`app/sync_ui.rs`).
+    /// File › Phone Sync… and its server (`app/sync_ui.rs`).
     sync: sync_ui::SyncUi,
     /// Playback › Output: the devices listed when the submenu last opened,
     /// and the frame it was last drawn in.
@@ -2154,6 +2154,11 @@ impl App {
                 }
                 if ui.button("Export for Phone…").clicked() {
                     self.export.show();
+                    self.reload_playlists();
+                    ui.close();
+                }
+                if ui.button("Phone Sync…").clicked() {
+                    self.sync.show();
                     self.reload_playlists();
                     ui.close();
                 }
@@ -4293,6 +4298,7 @@ impl eframe::App for App {
                     && !self.show_bookmarks
                     && !self.show_playlists
                     && !self.export.open
+                    && !self.sync.open
                     && self.pl_menu.is_none()
                     && !egui::Popup::is_any_open(&ctx)
                 {
@@ -4350,6 +4356,9 @@ impl eframe::App for App {
         }
         if self.export.open {
             self.export_window(&ctx);
+        }
+        if self.sync.open {
+            self.sync_window(&ctx);
         }
         if self.pl_menu.is_some() {
             self.playlist_menu(&ctx);

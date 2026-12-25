@@ -15,6 +15,10 @@ pub fn default_path() -> Option<PathBuf> {
     if cfg!(test) {
         return None;
     }
+    // The preview driver's copy keeps its own, beside its own settings.
+    if let Some(dir) = crate::preview_dir() {
+        return Some(dir.join("config-backup.ron"));
+    }
     eframe::storage_dir(APP_NAME).map(|d| d.join("config-backup.ron"))
 }
 

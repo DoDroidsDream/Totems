@@ -62,7 +62,7 @@ numbers go stale.
 | Playlists | `fn pump_playlists`, `fn edit_playlist`, `fn playlist_menu`, `fn playlist_keys`, `fn playlists_window`, `fn complete_playlists` |
 | Keyboard shortcuts | `fn handle_keys`, `fn raw_input_hook`, `fn keyboard_is_ours` |
 | Menu bar, output device menu | `fn menu`, `fn output_menu` |
-| Phone Sync: the server's life in the app | not in `app.rs`: `src/app/sync_ui.rs` (`fn pump_sync`); announcing the PC on the network is `src/advert.rs` |
+| File › Phone Sync…, and the server's life in the app | not in `app.rs`: `src/app/sync_ui.rs` (`fn sync_window`, `fn pump_sync`; the playlist tick rows and the wording of counts are `export_ui.rs`'s); announcing the PC on the network is `src/advert.rs` |
 | File › Export for Phone… | not in `app.rs`: `src/app/export_ui.rs` (a child module, so it uses `folder_entry_row`, `tick_square`, `Notice`) |
 | Results list: headings, rows, clicks, scrolling | `fn header_cell`, `fn table`, `fn name_job`, `fn list_top_row`, `fn bar_handle`, `struct ScrollIntent` |
 | Waveform strip, time selection, scrub, wheel zoom | `fn waveform`, `fn wave_frame`, `fn selection_for`, `fn consume_seek`, `struct WaveView` (wheel events are taken in `raw_input_hook`, as the list's are) |
@@ -445,6 +445,13 @@ settings of their own: `xcodebuild test -project ios/TotemsProof.xcodeproj -sche
   they're cut short or have no readable folder list (`readable_config`). One bad field is not
   damage: `load_config` replaces that field alone.
 - A test never touches the real folder: `config_backup::default_path` is None under `cfg(test)`.
+- **The preview driver's copy has settings of its own.** `TOTEMS_PREVIEW=<folder>` (set by
+  `.claude/tools/drive-preview.ps1`, read by `preview_dir` in `src/main.rs`) puts `app.ron` and
+  the safety copy in that folder, so nothing done in a preview reaches the real settings. The
+  driver fills it with a copy of the real `app.ron` less its `window` entry: eframe 0.37 loads
+  a saved window place whatever `persist_window` says and shows every window after its first
+  frame, so a preview with Liam's saved place appeared maximised on his main screen for a
+  second (found 2026-12-26). `TOTEMS_PREVIEW_AT=x,y` (points) is where that copy is born.
 
 ## Seeking (`decode::Seeking`)
 
@@ -591,7 +598,9 @@ His three decisions (2026-12-26), each a test in `sync/phone.rs`:
   Files app) is never put in it, even when the PC offers the same file.
 - **The PC's playlists win**, and the phone says so before it runs (`Todo::replaced`,
   `dropped_changed`). A playlist made on the phone is never touched. Nothing goes from the phone
-  to the PC.
+  to the PC. `Todo::nothing` is true only when a sync would change no file, no playlist and
+  nothing in `Kept` (the phone's Sync button goes by it): a playlist whose order alone changed
+  on the PC is in `Todo::written`.
 - Synced sounds are left out of the phone's iCloud backup, playlists stay in it (`ios/`).
 
 The protocol, version 1 (**change neither side alone**; `sync/round_trip_tests.rs` runs both
@@ -643,6 +652,21 @@ What must stay true:
 - **Stopping never hangs:** `Server::stop` wakes the listener with a connection of its own, shuts
   every open connection, and joins only a thread it woke.
 
+The window (File › Phone Sync…, `src/app/sync_ui.rs`): the playlists' ticks are Export for
+Phone's (`Config::export_off`); the Phone Sync tick is `Config::sync_on`, and `pump_sync` starts
+and stops the server by it (`0.0.0.0:47816`; Windows asks about the firewall the first time).
+
+- **A code is good only while the window shows it.** With nobody paired the window asks for one
+  by itself; otherwise Pair… does. Closing the window takes it back (`pump_sync`), and so does
+  a phone that pairs.
+- × beside a phone unpairs it: its next request gets 401. The settings follow the server
+  (`Server::changed`), never the other way round while it runs.
+- What the ticks come to ("15 files  ·  518 MB") is counted by an `export` thread
+  (`export::spawn_plan`), as in the export window; nothing is counted while Phone Sync is off.
+- A copy started by the preview driver (`TOTEMS_PREVIEW`, see "Saved settings") listens on
+  `127.0.0.1` only and is not announced: Windows asks about each program that listens to the
+  network, and a test must not put that in front of Liam.
+
 Finding the PC: `src/advert.rs` announces `_totems._tcp` through Windows' own DNS-SD
 (`DnsServiceRegister`: asked in 85 µs, done by Windows about 0.8 s later, taken back by Windows
 when Totems ends), with `v`, `name` and `id` as its text. Seen from another machine on
@@ -653,9 +677,15 @@ the address for a phone to be given by hand.
 To try a phone's side without the desktop app:
 `cargo run --release -p totems-core --example sync_serve -- <an exported folder>`.
 
-Not checked by anyone yet: a sync with a real iPhone, a request from another machine to the
-server (the Windows Firewall asks at the first listen), and a network that Windows has set to
-Public (it blocks both the port and the announcement).
+Checked on 2026-12-26: every state of the window in the preview copy, with a pretend phone on
+the same PC (paired with the code read off the window, 219 MB fetched, a report of the end,
+five wrong codes, ×); the phone app in the simulator, and then on a real iPhone over Wi-Fi by
+Liam's hand, against `sync_serve` on a Mac (the Mac session's report: found by Bonjour, paired
+by code, `Authorization: Bearer` through URLSession, 5 files of 81,655,718 bytes within 6 s of
+pairing; see "iPhone proof"). Not checked by anyone yet: a phone or any other machine against
+the desktop app on Windows. The Windows Firewall asks at its first listen, and Liam's PC has
+its network set to Public (2026-12-26): the answer has to cover public networks, or the port
+stays shut to the phone. The announcement gets out on that network as it is (the Mac saw it).
 
 ## Export for Phone
 

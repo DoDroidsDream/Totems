@@ -31,7 +31,7 @@ const IDLE: Duration = Duration::from_secs(30);
 /// disk shows up at the next sync, without a stat of every file per request.
 const FRESH: Duration = Duration::from_secs(10);
 /// Wrong codes before pairing closes, so the six digits can't be tried out.
-const WRONG_CODES: u32 = 5;
+pub const WRONG_CODES: u32 = 5;
 /// A phone that began a sync and then says nothing for this long has stopped
 /// (iOS suspended the app, or it left the network): no report comes then.
 const QUIET: Duration = Duration::from_secs(15);

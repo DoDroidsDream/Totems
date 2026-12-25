@@ -42,11 +42,13 @@ app's own code isn't.
   `CARGO_TARGET_DIR=target/preview cargo build --release`, then
   `pwsh -STA -NoProfile -File .claude/tools/drive-preview.ps1 -Dir <folder for shots> -Steps '<steps>'`
   (steps: `click:x,y`, `rclick:x,y`, `wheel:x,y,notches` (`cwheel` with Ctrl, `swheel` with Shift), `keys:^v`, `clip:text`, `getclip`, `wait:ms`, `shot:name`;
-  x,y in physical pixels of the client area). The preview starts hidden and is shown only on
+  x,y in physical pixels of the client area). The preview is born and shown only on
   Liam's second screen (`-Screen`, default `DISPLAY2`, client 2160x3734), never the main one. It puts the preview on top, clicks with the real
   mouse, sends keys only while the preview is the foreground window, captures with
-  `PrintWindow`, restores the clipboard and stops the preview. The preview shares Liam's
-  settings and index: don't change folders or settings in it.
+  `PrintWindow`, restores the clipboard and stops the preview. The preview runs on its own copy of
+  Liam's settings (`target\preview\data`, made new each run; `-KeepData` keeps the last run's), so
+  settings may be changed in it, and Phone Sync in it listens to this PC only. It still shares his
+  index, his playlist files and the sound card: don't change folders or edit playlists in it.
 - **Liam's desktop shortcut opens `target/latest/totems.exe`.** It must always be the newest build that
   passed its tests: after every such build run `pwsh -NoProfile -File .claude/tools/update-latest.ps1`
   (copies the preview build there; works while he has it open). He starts a new copy to see the change.

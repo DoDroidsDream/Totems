@@ -117,9 +117,15 @@ pub struct Todo {
     pub remove_named: usize,
     /// Files whose folder the PC now spells another way: from, to.
     pub moves: Vec<(String, String)>,
-    /// Playlists here that aren't as sync left them (changed on this phone,
-    /// or never sync's), which the PC's will replace.
+    /// The PC's playlists that will be written: new here, or not saying what
+    /// the PC's says (once the files are here).
+    pub written: Vec<String>,
+    /// Of `written`, the ones that aren't as sync left them (changed on this
+    /// phone, or never sync's): the PC's replaces them.
     pub replaced: Vec<String>,
+    /// Playlists that say already what the PC's says, but that sync never
+    /// wrote (copied in by cable): from this sync on they follow the PC.
+    pub adopted: Vec<String>,
     /// Playlists sync wrote that the PC no longer offers: they go. And of
     /// those, the ones changed on this phone since.
     pub dropped: Vec<String>,
@@ -131,6 +137,14 @@ pub struct Todo {
     /// Places that can't be made on this phone (a name too long, or one that
     /// is no place in the tree).
     pub unplaceable: Vec<String>,
+}
+
+impl Todo {
+    /// The phone is as the PC wants it: a sync would change no file, no
+    /// playlist, and nothing in the list of what sync wrote.
+    pub fn nothing(&self) -> bool {
+        self.fetch.is_empty() && self.remove.is_empty() && self.moves.is_empty() && self.dropped.is_empty() && self.written.is_empty() && self.adopted.is_empty()
+    }
 }
 
 /// What a sync did.
@@ -244,8 +258,8 @@ impl Sync {
             }
         }
 
-        // The playlists. One that isn't as sync left it is named, unless it
-        // says already what the PC's will say once the files are here.
+        // The playlists that will be written. Of those, one that isn't as
+        // sync left it is named: the screen says so before the sync runs.
         let dir = root.join(PLAYLISTS);
         let ids: HashMap<&str, &File> = manifest.files.iter().map(|f| (f.id.as_str(), f)).collect();
         let mut offered: HashSet<String> = HashSet::new();
@@ -255,12 +269,15 @@ impl Sync {
                 continue;
             };
             let now = std::fs::read(dir.join(format!("{name}.m3u8"))).ok();
+            let after = text(list, &ids, root, |f| if f.missing { to.contains(f.rel.as_str()) || at(root, &f.rel).is_file() } else { true });
             let as_left = now.as_ref().is_none_or(|now| kept.playlists.get(&name) == Some(&fingerprint(now)));
-            if !as_left {
-                let after = text(list, &ids, root, |f| if f.missing { to.contains(f.rel.as_str()) || at(root, &f.rel).is_file() } else { true });
-                if now.as_deref() != Some(after.as_bytes()) {
+            if now.as_deref() != Some(after.as_bytes()) {
+                todo.written.push(name.clone());
+                if !as_left {
                     todo.replaced.push(name.clone());
                 }
+            } else if !as_left {
+                todo.adopted.push(name.clone());
             }
             offered.insert(name);
         }
@@ -520,6 +537,7 @@ pub(crate) mod tests {
         let m = manifest(vec![file("a", "F/Kicks/a.wav", 10), file("b", "F/Kicks/b #1.wav", 20), file("c", "UNC/nas/sfx/c.wav", 30)], &[("Mix", "a c a"), ("Kicks", "b")]);
         let plan = Sync::plan(&serde_json::to_vec(&m).unwrap(), &phone.root, &phone.kept).unwrap();
         assert_eq!((plan.todo.fetch.len(), plan.todo.fetch_bytes, plan.todo.remove.len(), plan.pc()), (3, 60, 0, "STUDIO-PC"));
+        assert_eq!((plan.todo.written.as_slice(), plan.todo.replaced.len(), plan.todo.nothing()), (&["Mix".to_string(), "Kicks".to_string()][..], 0, false));
         assert!(!phone.root.join("F").exists() && !phone.kept.exists(), "a plan changes nothing");
 
         let (_, done) = phone.sync(&m, &[("a", A), ("b", B), ("c", C)]);
@@ -536,7 +554,17 @@ pub(crate) mod tests {
 
         let (todo, done) = phone.sync(&m, &[]);
         assert_eq!((todo.fetch.len(), todo.there, todo.replaced.len()), (0, 3, 0));
+        assert!(todo.nothing(), "{todo:?}");
         assert_eq!(done, Done { playlists: 2, ..Default::default() });
+
+        // Only a playlist's order changed on the PC: no file moves, and there is something to do.
+        let mut m = m;
+        m.playlists[0].files.reverse();
+        m.playlists[0].files.pop();
+        let (todo, done) = phone.sync(&m, &[]);
+        assert_eq!((todo.fetch.len(), todo.written.as_slice(), todo.replaced.len(), todo.nothing()), (0, &["Mix".to_string()][..], 0, false));
+        assert_eq!((done.new, phone.playlist("Mix").len()), (0, 2));
+        assert!(phone.sync(&m, &[]).0.nothing());
     }
 
     #[test]
@@ -607,7 +635,14 @@ pub(crate) mod tests {
         std::fs::create_dir_all(phone.root.join(PLAYLISTS)).unwrap();
         std::fs::write(phone.root.join(PLAYLISTS).join("Mix.m3u8"), "#EXTM3U\r\n../F/a.wav\r\n").unwrap();
         let (todo, _) = phone.sync(&m, &[]);
-        assert!(todo.replaced.is_empty() && todo.fetch.is_empty());
+        assert!(todo.replaced.is_empty() && todo.fetch.is_empty() && todo.written.is_empty());
+        // It is sync's from now on, which is something to do: once.
+        assert_eq!((todo.adopted.as_slice(), todo.nothing()), (&["Mix".to_string()][..], false));
+        assert!(phone.sync(&m, &[]).0.nothing());
+        // So the PC taking its tick away takes the playlist away, and not the file that was copied in.
+        let (todo, _) = phone.sync(&manifest(vec![], &[]), &[]);
+        assert_eq!((todo.dropped.as_slice(), todo.remove.len()), (&["Mix".to_string()][..], 0));
+        assert!(!phone.root.join(PLAYLISTS).join("Mix.m3u8").exists() && phone.root.join("F/a.wav").is_file());
     }
 
     #[test]
