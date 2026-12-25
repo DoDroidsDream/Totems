@@ -363,4 +363,107 @@ final class TotemsProofUITests: XCTestCase {
         app.buttons["stop"].tap()
         wait("stopped") { self.player.state == 0 }
     }
+
+    /// A tree written by the PC's exporter (File › Export for Phone), if one
+    /// is in the app's tmp/PhoneExport/Documents: its playlists are listed
+    /// and its files play, one after the other.
+    func testAnExportFromThePC() throws {
+        app.launchEnvironment["TOTEMS_VOLUME_DB"] = "-40"
+        app.launchEnvironment["TOTEMS_TEST_ROOT"] = "PhoneExport"
+        app.launch()
+        XCTAssert(app.buttons["playlists"].waitForExistence(timeout: 15))
+        app.buttons["playlists"].tap()
+        let list = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Phone Mix'")).firstMatch
+        try XCTSkipUnless(list.waitForExistence(timeout: 3), "no export in tmp/PhoneExport")
+        shot("22-export-playlists")
+        list.tap()
+        wait("the playlist's five files, in its order") { self.status.hasPrefix("5 of ") && self.names.first == "crmp148" }
+        row("crmp148.wav").tap()
+        wait("a file of the export playing") { self.player.state == 1 && self.player.position > 1.0 && self.player.length > 5 }
+        XCTAssert(player.file.contains("crmp148"), "\(player)")
+        shot("23-export-playing")
+        app.buttons["next"].tap()
+        wait("the next of the playlist, an MP3") { self.player.state == 1 && self.player.position > 0.5 && self.player.file.contains("PULS_01") }
+        app.buttons["stop"].tap()
+        wait("stopped") { self.player.state == 0 }
+    }
+
+    /// Phone Sync's first time, if a PC is serving on this network and its
+    /// code is known (TEST_RUNNER_SYNC_CODE; core's example sync_serve
+    /// prints one, and the dns-sd line that advertises it): found without an
+    /// address, a wrong code is refused, the right one pairs, and the PC's
+    /// ticked playlists are listed, again after the panel was closed.
+    func testPairAndSyncWithThePC() throws {
+        let code = ProcessInfo.processInfo.environment["SYNC_CODE"] ?? ""
+        try XCTSkipUnless(code.count == 6, "no SYNC_CODE: no PC to pair with")
+        start()
+        app.buttons["playlists"].tap()
+        shot("24-sync-row")
+        app.buttons["sync"].tap()
+        let pc = app.staticTexts["sync-pc"]
+        XCTAssert(pc.waitForExistence(timeout: 15), "no PC found on the network")
+        let problem = app.staticTexts["sync-problem"]
+        app.typeText("000000")
+        app.buttons["pair"].tap()
+        XCTAssert(problem.waitForExistence(timeout: 10), "a wrong code was taken")
+        XCTAssertEqual(problem.label, "The PC didn't take that code")
+        app.typeText(String(code.prefix(4)))
+        shot("25-sync-code")
+        app.typeText(String(code.suffix(2)))
+        app.buttons["pair"].tap()
+        let ticked = app.staticTexts["Ticked on the PC"]
+        XCTAssert(ticked.waitForExistence(timeout: 10), "not paired: '\(problem.exists ? problem.label : "")'")
+        shot("26-sync-ticked")
+        // Paired: no code the next time.
+        closePopOut()
+        app.buttons["playlists"].tap()
+        app.buttons["sync"].tap()
+        XCTAssert(ticked.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["pair"].exists)
+        // What a sync would do, then the sync: the status line tells it.
+        let counts = app.staticTexts["sync-counts"]
+        XCTAssert(counts.waitForExistence(timeout: 10))
+        XCTAssert(counts.label.hasPrefix("5 new"), counts.label)
+        shot("28-sync-counts")
+        app.buttons["sync-go"].tap()
+        if ProcessInfo.processInfo.environment["SYNC_SLOW"] == "1" {
+            // A PC that sends slowly (TEST_RUNNER_SYNC_SLOW): the progress,
+            // and Stop. What came stays, and the next sync fetches the rest.
+            wait("the progress, in the status line", within: 20) { self.status.hasPrefix("Getting ") && self.status.contains(" MB") }
+            XCTAssertFalse(ticked.exists, "the panel stayed open")
+            if ProcessInfo.processInfo.environment["SYNC_GONE"] == "1" {
+                // The PC goes away in the middle (whoever runs the test stops
+                // it now): said, and not waited out file by file.
+                wait("a PC that is gone is noticed", within: 120) { self.status.hasPrefix("Sync stopped") && self.status.hasSuffix("the PC stopped answering") }
+                shot("29-sync-pc-gone")
+                return
+            }
+            shot("29-sync-getting")
+            app.buttons["sync-stop"].tap()
+            wait("the sync stopped", within: 10) { self.status.hasPrefix("Sync stopped") }
+            XCTAssertFalse(app.buttons["sync-stop"].exists)
+            app.buttons["playlists"].tap()
+            app.buttons["sync"].tap()
+            wait("the rest is still to fetch", within: 10) { counts.exists && counts.label.contains(" new  ·  ") }
+            shot("29-sync-the-rest")
+            app.buttons["sync-go"].tap()
+            wait("the rest, fetched", within: 120) { self.status.hasPrefix("Synced  ·  ") && self.status.hasSuffix("  ·  0 removed") }
+        } else {
+            wait("the sync, told in the status line", within: 60) { self.status.hasPrefix("Synced  ·  5 new  ·  0 removed") }
+        }
+        XCTAssertFalse(ticked.exists, "the panel stayed open")
+        shot("29-sync-done")
+        // The PC's playlist plays, with nothing asked of the app in between.
+        pick("playlists", "Phone Mix")
+        wait("the PC's playlist, in its order", within: 15) { self.status.hasPrefix("5 of ") && self.names.first == "crmp148" }
+        row("crmp148.wav").tap()
+        wait("a synced file playing") { self.player.state == 1 && self.player.position > 1.0 && self.player.length > 5 }
+        app.buttons["stop"].tap()
+        wait("stopped") { self.player.state == 0 }
+        // The same again: nothing to fetch.
+        app.buttons["playlists"].tap()
+        app.buttons["sync"].tap()
+        wait("nothing new the second time", within: 10) { counts.exists && counts.label == "No new files" }
+        shot("30-sync-nothing-new")
+    }
 }

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ContentView: View {
     @StateObject private var engine: Engine
+    @StateObject private var sync: Sync
     @State private var query = ""
     @FocusState private var focus: Field?
     /// The pop-out that is open.
@@ -15,7 +16,7 @@ struct ContentView: View {
 
     /// The desktop's Playback menu, File › Playlists, and Ctrl+P's menu.
     private enum PopOutKind: Equatable {
-        case playback, playlists
+        case playback, playlists, sync
         case add(all: Bool)
     }
 
@@ -23,8 +24,9 @@ struct ContentView: View {
     private let transportHeight: CGFloat = 44
     private let statusHeight: CGFloat = 22
 
-    init(root: URL, settings: UserDefaults) {
+    init(root: URL, settings: UserDefaults, suite: String?) {
         _engine = StateObject(wrappedValue: Engine(root: root, settings: settings))
+        _sync = StateObject(wrappedValue: Sync(root: root, settings: settings, suite: suite))
     }
 
     var body: some View {
@@ -48,6 +50,10 @@ struct ContentView: View {
         // Back in front: files and playlists may have been copied in meanwhile.
         .onChange(of: phase) { _, now in
             engine.front(now == .active)
+            // A sync needs the app in front (docs: Phone Sync): the next one carries on.
+            if now == .background {
+                sync.stop()
+            }
         }
     }
 
@@ -192,10 +198,12 @@ struct ContentView: View {
     private var statusBar: some View {
         HStack(spacing: 10) {
             Text(statusText.0)
-                .foregroundColor(statusText.1 ? Pal.error : Pal.dim)
+                .foregroundColor(statusText.1 ? Pal.error : syncing ? Pal.text : Pal.dim)
                 .lineLimit(1)
                 .accessibilityIdentifier("status")
-            if engine.notice?.undoes == true, engine.status.undo != 0 {
+            if syncing {
+                // Its Stop is at the far end, below.
+            } else if engine.notice?.undoes == true, engine.status.undo != 0 {
                 Button("Undo") { engine.undoRemove() }
                     .buttonStyle(.plain)
                     .foregroundColor(Pal.prompt)
@@ -207,11 +215,18 @@ struct ContentView: View {
                     .accessibilityIdentifier("clear")
             }
             Spacer(minLength: 0)
-            Text(modes)
-                .foregroundColor(Pal.dim)
-                .lineLimit(1)
-                .layoutPriority(1)
-                .accessibilityIdentifier("modes")
+            if syncing {
+                Button("Stop") { sync.stop() }
+                    .buttonStyle(.plain)
+                    .foregroundColor(Pal.text)
+                    .accessibilityIdentifier("sync-stop")
+            } else {
+                Text(modes)
+                    .foregroundColor(Pal.dim)
+                    .lineLimit(1)
+                    .layoutPriority(1)
+                    .accessibilityIdentifier("modes")
+            }
         }
         .font(.system(size: 12).monospacedDigit())
         .frame(height: statusHeight, alignment: .top)
@@ -222,10 +237,16 @@ struct ContentView: View {
 
     private func open(_ kind: PopOutKind) {
         focus = nil
+        if kind == .sync {
+            sync.open()
+        }
         (popOut, newName) = (kind, nil)
     }
 
     private func close() {
+        if popOut == .sync {
+            sync.close()
+        }
         (popOut, newName) = (nil, nil)
     }
 
@@ -243,6 +264,10 @@ struct ContentView: View {
                     switch popOut {
                     case .playlists:
                         playlistsPopOut
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                            .padding(.top, searchHeight - 6)
+                    case .sync:
+                        SyncPanel(sync: sync) { close() }
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
                             .padding(.top, searchHeight - 6)
                     case .playback:
@@ -283,6 +308,11 @@ struct ContentView: View {
                 query = list.query
                 close()
             }
+            // The PC is the hub: its ticked playlists and their sounds come from there.
+            line.padding(.vertical, 2)
+            PopRow(title: "Sync with PC…", detail: synced) { open(.sync) }
+                .accessibilityIdentifier("sync")
+            line.padding(.vertical, 2)
             PopLabel(text: "Folder")
             Text(place(engine.playlistFolder))
                 .font(.system(size: 12))
@@ -395,6 +425,12 @@ struct ContentView: View {
         if engine.ticking {
             return ("\(engine.status.selected) selected", false)
         }
+        if let p = sync.progress {
+            return ("Getting \(p.file) of \(p.files)  ·  \(Sync.amount(p.bytes, of: p.ofBytes))", false)
+        }
+        if !sync.result.isEmpty {
+            return (sync.result, sync.resultIsError)
+        }
         var parts = ["\(engine.found) of \(engine.status.files) files", String(format: "%.2f ms", Double(engine.searchMicros) / 1000)]
         if engine.missing > 0 {
             parts.append("\(engine.missing) missing")
@@ -403,6 +439,11 @@ struct ContentView: View {
             parts.append("indexing…")
         }
         return (parts.joined(separator: "  ·  "), false)
+    }
+
+    /// A sync runs and the status line is its: "Getting 4 of 9 …", and Stop.
+    private var syncing: Bool {
+        sync.progress != nil && engine.message.isEmpty && engine.notice == nil && !engine.ticking
     }
 
     /// What happens when this file ends, if anything but stopping: the
@@ -426,6 +467,12 @@ struct ContentView: View {
             }
         }
         return parts.joined(separator: "  ·  ")
+    }
+
+    /// When the last sync ended: the time today, else the day.
+    private var synced: String {
+        guard let at = sync.lastSynced else { return "" }
+        return at.formatted(Calendar.current.isDateInToday(at) ? .dateTime.hour().minute() : .dateTime.day().month())
     }
 
     private var times: String {

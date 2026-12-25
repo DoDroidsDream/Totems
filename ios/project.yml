@@ -41,6 +41,12 @@ targets:
         # Autoplay Next goes on with the screen locked or another app in
         # front, as the desktop's does while minimised.
         UIBackgroundModes: [audio]
+        # Phone Sync: the PC is found by Bonjour and asked over plain HTTP on
+        # the home network (from iOS 17 an IP address needs this key).
+        NSBonjourServices: [_totems._tcp]
+        NSLocalNetworkUsageDescription: Totems finds your PC on this network to sync playlists and their sounds.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
     settings:
       base:
         SWIFT_OBJC_BRIDGING_HEADER: ffi/include/totems.h

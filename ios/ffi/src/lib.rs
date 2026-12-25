@@ -1292,6 +1292,173 @@ pub fn seed_demo(dir: &Path) -> usize {
     written
 }
 
+// --------------------------------------------------------------- Phone Sync
+
+/// One sync with the PC (the core's `sync::phone`): the app only moves the
+/// bytes. Its own lock, so that files can be handed over from any thread.
+pub struct TotemsSync {
+    sync: Mutex<totems_core::sync::phone::Sync>,
+    /// The playlists the PC offers: name, lines.
+    lists: Vec<(String, usize)>,
+}
+
+impl TotemsSync {
+    fn lock(&self) -> MutexGuard<'_, totems_core::sync::phone::Sync> {
+        self.sync.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// What a sync would do; nothing has been done.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TotemsSyncTodo {
+    pub fetch_bytes: u64,
+    pub remove_bytes: u64,
+    pub fetch: u32,
+    pub remove: u32,
+    pub remove_named: u32,
+    pub replaced: u32,
+    pub dropped: u32,
+    pub dropped_changed: u32,
+    pub missing: u32,
+    pub there: u32,
+    pub unplaceable: u32,
+}
+
+/// What a sync did.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TotemsSyncDone {
+    pub placed: u32,
+    pub removed: u32,
+    pub left: u32,
+    pub playlists: u32,
+}
+
+/// # Safety
+/// `manifest` is `len` bytes; `root` and `kept` are NUL-terminated strings;
+/// `error` is NULL or takes a string to free with `totems_string_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn totems_sync_plan(manifest: *const u8, len: usize, root: *const c_char, kept: *const c_char, error: *mut *mut c_char) -> *mut TotemsSync {
+    use totems_core::sync::{manifest::Manifest, phone::Sync};
+    let planned = (|| {
+        let (Some(root), Some(kept)) = (text(root), text(kept)) else { return Err("no folder".to_string()) };
+        if manifest.is_null() {
+            return Err("no list".into());
+        }
+        // SAFETY: see above.
+        let json = unsafe { std::slice::from_raw_parts(manifest, len) };
+        let lists = Manifest::parse(json)?.playlists.into_iter().map(|l| (l.name, l.files.len())).collect();
+        Ok(TotemsSync { sync: Mutex::new(Sync::plan(json, Path::new(&root), Path::new(&kept))?), lists })
+    })();
+    match planned {
+        Ok(sync) => Box::into_raw(Box::new(sync)),
+        Err(why) => {
+            if !error.is_null() {
+                // SAFETY: see above.
+                unsafe { *error = give(clean(&why)) };
+            }
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+/// `s` came from `totems_sync_plan`; `out` points to a `TotemsSyncTodo`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn totems_sync_todo(s: *const TotemsSync, out: *mut TotemsSyncTodo) {
+    // SAFETY: see above.
+    let (Some(s), Some(out)) = (unsafe { s.as_ref() }, unsafe { out.as_mut() }) else { return };
+    let g = s.lock();
+    let t = &g.todo;
+    *out = TotemsSyncTodo {
+        fetch_bytes: t.fetch_bytes,
+        remove_bytes: t.remove_bytes,
+        fetch: t.fetch.len() as u32,
+        remove: t.remove.len() as u32,
+        remove_named: t.remove_named as u32,
+        replaced: t.replaced.len() as u32,
+        dropped: t.dropped.len() as u32,
+        dropped_changed: t.dropped_changed.len() as u32,
+        missing: t.missing as u32,
+        there: t.there as u32,
+        unplaceable: t.unplaceable.len() as u32,
+    };
+}
+
+/// # Safety
+/// `s` came from `totems_sync_plan`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn totems_sync_names(s: *const TotemsSync, which: u32) -> *mut c_char {
+    // SAFETY: see above.
+    let Some(s) = (unsafe { s.as_ref() }) else { return std::ptr::null_mut() };
+    let g = s.lock();
+    let lines: Vec<String> = match which {
+        0 => s.lists.iter().map(|(name, files)| format!("{}\t{files}", clean(name))).collect(),
+        1 => g.todo.replaced.iter().map(|n| clean(n)).collect(),
+        2 => g.todo.dropped_changed.iter().map(|n| clean(n)).collect(),
+        3 => g.todo.unplaceable.iter().map(|n| clean(n)).collect(),
+        4 => vec![clean(g.pc())],
+        _ => Vec::new(),
+    };
+    give(lines.join("\n"))
+}
+
+/// # Safety
+/// `s` came from `totems_sync_plan`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn totems_sync_fetch(s: *const TotemsSync, from: u32, max: u32) -> *mut c_char {
+    // SAFETY: see above.
+    let Some(s) = (unsafe { s.as_ref() }) else { return std::ptr::null_mut() };
+    let g = s.lock();
+    let lines: Vec<String> = g.todo.fetch.iter().skip(from as usize).take(max as usize).map(|f| format!("{}\t{}", clean(&f.id), f.size)).collect();
+    give(lines.join("\n"))
+}
+
+/// # Safety
+/// `s` came from `totems_sync_plan`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn totems_sync_clear(s: *mut TotemsSync) -> u32 {
+    // SAFETY: see above.
+    unsafe { s.as_ref() }.map_or(0, |s| s.lock().clear() as u32)
+}
+
+/// # Safety
+/// `s` came from `totems_sync_plan`; `id` and `tmp` are NUL-terminated strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn totems_sync_place(s: *mut TotemsSync, id: *const c_char, tmp: *const c_char) -> *mut c_char {
+    // SAFETY: see above.
+    let (Some(s), Some(id), Some(tmp)) = (unsafe { s.as_ref() }, text(id), text(tmp)) else { return give("no file".into()) };
+    match s.lock().place(&id, Path::new(&tmp)) {
+        Ok(()) => std::ptr::null_mut(),
+        Err(e) => give(clean(&e.to_string())),
+    }
+}
+
+/// # Safety
+/// `s` came from `totems_sync_plan`; `out` points to a `TotemsSyncDone`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn totems_sync_finish(s: *mut TotemsSync, out: *mut TotemsSyncDone) -> *mut c_char {
+    // SAFETY: see above.
+    let Some(s) = (unsafe { s.as_ref() }) else { return std::ptr::null_mut() };
+    let done = s.lock().finish();
+    // SAFETY: see above.
+    if let Some(out) = unsafe { out.as_mut() } {
+        *out = TotemsSyncDone { placed: done.new as u32, removed: done.removed as u32, left: done.left as u32, playlists: done.playlists as u32 };
+    }
+    done.error.map_or(std::ptr::null_mut(), |e| give(clean(&e)))
+}
+
+/// # Safety
+/// `s` came from `totems_sync_plan` and isn't used again.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn totems_sync_free(s: *mut TotemsSync) {
+    if !s.is_null() {
+        // SAFETY: see above.
+        drop(unsafe { Box::from_raw(s) });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1450,6 +1617,182 @@ mod tests {
         assert_eq!(poll(t).files, 1957);
         unsafe { totems_front(t, 1) };
         files(1958, "the file that came meanwhile");
+        done(&dir, t);
+    }
+
+    /// What the PC's exporter itself writes (core's export::run, the code
+    /// behind File › Export for Phone) into Documents while the app runs:
+    /// found, listed, searched and played with nothing asked of the app.
+    /// Only the PC's own look at its drives (export::plan) isn't run here.
+    #[test]
+    fn the_pcs_export_is_read_as_it_is_written() {
+        use totems_core::export::{Item, Outcome, Plan, Progress, mirror, run};
+        let (dir, t, sound) = rig("export");
+        // The PC's files: real sounds, outside what the phone indexes.
+        let pc = dir.parent().unwrap().join("pc");
+        assert_eq!(unsafe { totems_seed_demo(c(pc.to_str().unwrap()).as_ptr()) }, 4);
+        let item = |name: &str, on_pc: &str| {
+            let src = pc.join(name);
+            let meta = std::fs::metadata(&src).unwrap();
+            let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_500_000_000);
+            std::fs::File::options().write(true).open(&src).unwrap().set_modified(old).unwrap();
+            Item { src, rel: mirror(on_pc).unwrap().iter().collect(), size: meta.len(), modified: Some(old) }
+        };
+        let items = vec![
+            item("Tone 440.wav", r"F:\Samples\Tones\Tone 440.wav"),
+            item("Kick 808.wav", r"f:\Samples\100% #1 Ünï kick.wav"),
+            item("Sweep Up.wav", r"\\nas\sfx\Sweep Up.wav"),
+        ];
+        let bytes = items.iter().map(|i| i.size).sum();
+        // Mix names one file twice; Sweeps shares a file with it.
+        let plan = Plan { items, lists: vec![("Mix".into(), vec![0, 1, 2, 0]), ("Sweeps".into(), vec![2])], bytes, missing: 1 };
+        let out = run(&plan, &dir, &Progress::default());
+        assert_eq!(out, Outcome { files: 3, bytes, missing: 1, ..Default::default() });
+
+        wait("the export's files and playlists", Duration::from_secs(30), || {
+            let st = poll(t);
+            st.files == 7 && st.scanning == 0 && lines(unsafe { totems_playlists(t) })[1..] == ["Mix\t4\tpl:Mix ", "Sweeps\t1\tpl:Sweeps "]
+        });
+        assert_eq!(search(t, "pl:Mix").2, ["Tone 440.wav", "100% #1 Ünï kick.wav", "Sweep Up.wav"]);
+        let head = lines(unsafe { totems_search(t, c("pl:Mix").as_ptr(), 100) }).remove(0);
+        assert!(head.ends_with("\t0\tMix"), "every line names a file that is there: {head}");
+        assert_eq!(search(t, "pl:Sweeps").2, ["Sweep Up.wav"]);
+        assert_eq!(search(t, r"\unc\nas\sfx\").2, ["Sweep Up.wav"], "where it was on the PC");
+        // The tree: the drive in capitals, the playlist as the PC writes it.
+        assert!(dir.join("F/Samples/100% #1 Ünï kick.wav").is_file() && dir.join("UNC/nas/sfx/Sweep Up.wav").is_file());
+        let text = std::fs::read_to_string(dir.join("Playlists/Mix.m3u8")).unwrap();
+        assert_eq!(text, "#EXTM3U\r\n../F/Samples/Tones/Tone 440.wav\r\n../F/Samples/100% #1 Ünï kick.wav\r\n../UNC/nas/sfx/Sweep Up.wav\r\n../F/Samples/Tones/Tone 440.wav\r\n");
+        // An export again copies nothing: the dates came across.
+        assert_eq!(run(&plan, &dir, &Progress::default()).kept, 3);
+        if sound {
+            let (seq, _, _) = search(t, "pl:Mix");
+            assert_eq!(unsafe { totems_play(t, seq, 0) }, 1);
+            let mut st = poll(t);
+            wait("the exported sound to start", Duration::from_secs(5), || {
+                st = poll(t);
+                st.state == 1 && st.loading == 0 && st.position > 0.2
+            });
+            assert!((st.duration - 1.5).abs() < 0.01, "{st:?}");
+            assert_eq!(shown(t), "Tone 440.wav");
+        }
+        done(&dir, t);
+    }
+
+    /// A sync through the C interface, as the app does one: the PC's list
+    /// (the core's own `manifest::build`), the plan, the files handed over
+    /// one by one, the playlists. The running phone finds it all without
+    /// being asked; what sync didn't write is never removed.
+    #[test]
+    fn a_sync_through_the_c_interface() {
+        use totems_core::sync::manifest::{Built, Served, build};
+        let (dir, t, _) = rig("sync");
+        let top = dir.parent().unwrap().to_path_buf();
+        let pc = top.join("pc");
+        assert_eq!(unsafe { totems_seed_demo(c(pc.to_str().unwrap()).as_ptr()) }, 4);
+        let kept = top.join("sync-kept.txt");
+        let (tone, kick, sweep) = (("F/Samples/Tone 440.wav", "Tone 440.wav"), ("F/Samples/100% #1 Ünï kick.wav", "Kick 808.wav"), ("UNC/nas/sfx/Sweep Up.wav", "Sweep Up.wav"));
+        let offer = |lists: &[(&str, &[(&str, &str)])]| {
+            let served: Vec<Served> = lists.iter().map(|(name, files)| Served { name: name.to_string(), files: files.iter().map(|(rel, src)| (rel.to_string(), pc.join(src))).collect() }).collect();
+            build(&served, "STUDIO-PC", "0123")
+        };
+        let plan = |built: &Built| {
+            let mut why = std::ptr::null_mut();
+            let s = unsafe { totems_sync_plan(built.json.as_ptr(), built.json.len(), c(dir.to_str().unwrap()).as_ptr(), c(kept.to_str().unwrap()).as_ptr(), &mut why) };
+            assert!(!s.is_null(), "{:?}", (!why.is_null()).then(|| lines(why)));
+            s
+        };
+        let todo = |s: *mut TotemsSync| {
+            let mut t = TotemsSyncTodo::default();
+            unsafe { totems_sync_todo(s, &mut t) };
+            t
+        };
+        let names = |s: *mut TotemsSync, which: u32| lines(unsafe { totems_sync_names(s, which) });
+        // What the app's downloads do: a file in a temp place, handed over.
+        let place = |s: *mut TotemsSync, built: &Built, id: &str| {
+            let tmp = top.join(format!("tmp-{id}"));
+            std::fs::copy(built.src.get(id).unwrap_or(&pc.join("Tone 440.wav")), &tmp).unwrap();
+            let said = unsafe { totems_sync_place(s, c(id).as_ptr(), c(tmp.to_str().unwrap()).as_ptr()) };
+            if said.is_null() { String::new() } else { lines(said).remove(0) }
+        };
+        let fetch = |s: *mut TotemsSync| -> Vec<String> { lines(unsafe { totems_sync_fetch(s, 0, 100) }).iter().map(|l| l.split('\t').next().unwrap().to_owned()).collect() };
+        let finish = |s: *mut TotemsSync| {
+            let mut done = TotemsSyncDone::default();
+            let said = unsafe { totems_sync_finish(s, &mut done) };
+            assert!(said.is_null(), "{:?}", lines(said));
+            unsafe { totems_sync_free(s) };
+            done
+        };
+        let phone = |files: u32, lists: &[&str], what: &str| {
+            wait(what, Duration::from_secs(30), || {
+                let st = poll(t);
+                st.files == files && st.scanning == 0 && lines(unsafe { totems_playlists(t) })[1..].iter().map(|l| l.rsplit_once('\t').unwrap().0).eq(lists.iter().copied())
+            })
+        };
+
+        // The first sync: three files, one of them named twice, and one the
+        // PC can't read now.
+        let built = offer(&[("Mix", &[tone, kick, sweep, tone, ("I/x/gone.wav", "gone.wav")]), ("Kicks", &[kick])]);
+        let s = plan(&built);
+        let size = |name: &str| std::fs::metadata(pc.join(name)).unwrap().len();
+        let all = size("Tone 440.wav") + size("Kick 808.wav") + size("Sweep Up.wav");
+        assert_eq!(todo(s), TotemsSyncTodo { fetch: 3, fetch_bytes: all, missing: 1, ..Default::default() });
+        assert_eq!(names(s, 0), ["Mix\t5", "Kicks\t1"]);
+        assert_eq!(names(s, 4), ["STUDIO-PC"]);
+        let ids = fetch(s);
+        assert_eq!(ids.len(), 3);
+        assert_eq!(place(s, &built, &ids[0]), "clear comes first");
+        assert_eq!(unsafe { totems_sync_clear(s) }, 0);
+        // Cut short on the way, and a file that is none of this sync's.
+        let short = top.join("short");
+        std::fs::write(&short, [0u8; 9]).unwrap();
+        let said = unsafe { totems_sync_place(s, c(&ids[0]).as_ptr(), c(short.to_str().unwrap()).as_ptr()) };
+        assert_eq!(lines(said), ["not the size the PC said"]);
+        assert_eq!(place(s, &built, "0000000000000000"), "not a file of this sync");
+        for id in &ids {
+            assert_eq!(place(s, &built, id), "");
+        }
+        assert_eq!(finish(s), TotemsSyncDone { placed: 3, removed: 0, left: 0, playlists: 2 });
+        phone(7, &["Kicks\t1", "Mix\t4"], "the first sync, not asked for");
+        assert_eq!(search(t, "pl:Mix").2, ["Tone 440.wav", "100% #1 Ünï kick.wav", "Sweep Up.wav"]);
+        // The same again: nothing to do.
+        let s = plan(&built);
+        assert_eq!(todo(s), TotemsSyncTodo { there: 3, missing: 1, ..Default::default() });
+        unsafe { totems_sync_free(s) };
+
+        // On the phone meanwhile: a file copied in by cable, and Mix changed.
+        std::fs::write(dir.join("F/Samples/mine.wav"), [0u8; 64]).unwrap();
+        std::fs::write(dir.join("Playlists/Mix.m3u8"), "#EXTM3U\r\n../F/Samples/mine.wav\r\n").unwrap();
+        // On the PC: Kicks is unticked, Mix is the tone alone.
+        let built = offer(&[("Mix", &[tone])]);
+        let s = plan(&built);
+        let gone = size("Kick 808.wav") + size("Sweep Up.wav");
+        assert_eq!(todo(s), TotemsSyncTodo { remove: 2, remove_bytes: gone, replaced: 1, dropped: 1, there: 1, ..Default::default() });
+        assert_eq!(names(s, 1), ["Mix"]);
+        assert_eq!(unsafe { totems_sync_clear(s) }, 2);
+        assert_eq!(finish(s), TotemsSyncDone { placed: 0, removed: 2, left: 0, playlists: 1 });
+        phone(6, &["Mix\t1"], "what the PC no longer lists is gone");
+        assert!(dir.join("F/Samples/mine.wav").is_file(), "a file sync never wrote");
+        assert!(!dir.join("UNC").exists(), "the folders it leaves empty go too");
+        assert_eq!(search(t, "pl:Mix").2, ["Tone 440.wav"]);
+
+        // A sync stopped after one file of two: the playlist names what is there.
+        let built = offer(&[("Mix", &[tone, kick, sweep])]);
+        let s = plan(&built);
+        let ids = fetch(s);
+        assert_eq!((todo(s).fetch, ids.len()), (2, 2));
+        unsafe { totems_sync_clear(s) };
+        assert_eq!(place(s, &built, &ids[0]), "");
+        assert_eq!(finish(s), TotemsSyncDone { placed: 1, removed: 0, left: 1, playlists: 1 });
+        phone(7, &["Mix\t2"], "a stopped sync fits together");
+        // The next one fetches the rest.
+        let s = plan(&built);
+        assert_eq!((todo(s).fetch, todo(s).there, fetch(s)), (1, 2, vec![ids[1].clone()]));
+        unsafe { totems_sync_free(s) };
+
+        // No list at all: said, not crashed.
+        let mut why = std::ptr::null_mut();
+        let none = unsafe { totems_sync_plan(b"{}".as_ptr(), 2, c(dir.to_str().unwrap()).as_ptr(), c(kept.to_str().unwrap()).as_ptr(), &mut why) };
+        assert!(none.is_null() && lines(why)[0].starts_with("The PC's list can't be read"));
         done(&dir, t);
     }
 

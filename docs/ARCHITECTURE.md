@@ -121,7 +121,9 @@ libraries and the Xcode project (full Xcode and XcodeGen needed). Test the inter
   index and playlists of relative lines, both read as above
   (`what_is_copied_in_is_found` writes such a tree by hand, with a name of spaces, `#`, `%` and
   accents, a file named twice, a line for a file that isn't there, and an unfinished
-  `.totems-part`). Change the format on neither side alone.
+  `.totems-part`; `the_pcs_export_is_read_as_it_is_written` runs the PC's own `export::run`
+  into Documents while the app runs: found, listed, searched and played, a second export copies
+  nothing). Change the format on neither side alone.
 - **Nothing watches the files; the folders' dates are looked at** (`look_out`, a thread of
   `totems-ffi`). The core's watcher is `notify`'s kqueue on iOS, which is no good there (below),
   so the phone starts the index with `Indexer::start_unwatched` and, twice a second while the app
@@ -131,13 +133,62 @@ libraries and the Xcode project (full Xcode and XcodeGen needed). Test the inter
   looked at file by file (name, size, date) and read again when it differs, the app's own saves
   included (a reload is harmless: the desktop does one whenever its window gets the focus).
   Not seen: a file written over in place, which is the same name in the index anyway.
+- **Phone Sync, the phone's half** (`Sync.swift`, `SyncPanel.swift`, `totems_sync_*` in
+  `ios/ffi`; the protocol and what goes where are the PC's and the core's). [Liam, 2026-12-26]
+  The phone's screens are as mocked up: a row "Sync with PC…" under the playlists, a panel in
+  the pop-outs' style, the code in six boxes, what a sync would do before it runs ("9 new · 212
+  MB · 3 to remove", and each playlist of the phone's that the PC's replaces), then the panel
+  goes and the status line tells it ("Getting 4 of 9 · 96 of 212 MB", Stop; "Synced · 9 new · 3
+  removed"). The PC is the hub: nothing is chosen on the phone.
+  - **Finding and pairing.** The network is touched only once that row is: iOS asks about the
+    local network when sync is asked for, not at launch. `NWBrowser` finds `_totems._tcp`; a
+    connection to the service is opened only to read its IPv4 address and port, since
+    `URLSession` wants a URL (an IPv6 link-local address needs a zone that URLs carry badly).
+    Plain HTTP on the home network needs `NSAllowsLocalNetworking` (from iOS 17 an IP address is
+    refused without it). The PC's token is in the Keychain by the PC's id (readable after the
+    first unlock), the PC's id, name and last address in the settings; a 401, also in the middle
+    of a sync, means the PC has taken this phone off its list: the phone forgets it and asks for
+    a code again.
+  - **Swift moves bytes and decides nothing.** The manifest goes to `totems_sync_plan` as it
+    came (off the main thread: the core looks at every file); the panel shows its `Todo`.
+    `Fetcher` runs four `URLSession` download tasks at a time on one serial queue of its own and
+    hands each temp file to `totems_sync_place` inside `didFinishDownloadingTo` (the file is gone
+    when that returns). `clear` runs before the first request, `finish` after the last task has
+    ended, also after Stop. `TotemsSync` has a lock of its own, not the engine's: a sync never
+    waits on a search or the other way round. The list of what sync wrote is in Application
+    Support, outside the indexed folder.
+  - **The running app is told nothing.** The files land in the indexed folder and `look_out`
+    finds them, as after a cable copy: the PC's playlist played in the simulator without a
+    restart or a reload.
+  - **Room is checked before, not found out halfway:** what comes less what goes against
+    `volumeAvailableCapacityForImportantUsage`; short of it the panel says by how much and Sync
+    is faint.
+  - **A PC that goes away is noticed, not waited out:** four files failing one after the
+    other end the sync ("Sync stopped · 2 new · the PC stopped answering") instead of every
+    remaining request running to its timeout.
+  - **In front only** (v1). The screen is kept on while a sync runs, and the app going to the
+    background stops it as Stop does. A file cut off halfway is fetched whole next time (no
+    `Range` yet); the whole files stay and the playlists name them.
+  - [Liam, 2026-12-26, to the PC's session] The tree's top folders (a drive's letter, `UNC`) are
+    marked `isExcludedFromBackup` after every sync; `Playlists` is not.
+  - Checked in the simulator against `sync_serve` (the PC's own server code) with five of the
+    Mac's tracks, 81,655,718 bytes: pair by code after a wrong one, sync, play, a second sync
+    with nothing to fetch; and through a slow proxy (1.5 MB/s a connection): progress, Stop, the
+    rest at the next sync, and the proxy killed in the middle (`TEST_RUNNER_SYNC_GONE=1`). `a_sync_through_the_c_interface` (ffi) covers what a UI test can't
+    reach: a file the PC can't read, a playlist changed on the phone, a file sync never wrote
+    left alone, a file of the wrong size refused.
+  - Not checked: anything on a real phone (the local-network question and its refusal, the
+    Keychain, `Authorization` through `URLSession`, Wi-Fi speeds, whether the screen stays on),
+    a sync from the real Windows server, more files than a handful, a full disk. The
+    simulator's file system ignores case where the phone's doesn't.
 
 Found on 2026-12-25, on a Mac and in the iPhone simulator (iOS 26.5); nothing has run on a phone.
 Not checked: whether a cable copy (Finder, Apple Devices) keeps the Unicode form of a name with
 accents; if it doesn't, a playlist's line no longer finds that file.
 The UI tests (`ios/TotemsProofUITests`: search and transport, Autoplay Next also from the home
 screen, playlists with Loop Playlist and Shuffle Playlist, ticking several files, the list
-scrolling, a long MP3) run in a folder and with
+scrolling, a long MP3, a tree written by `export::run`, pairing and a whole sync with a PC if one serves and
+`TEST_RUNNER_SYNC_CODE` gives its code, with `TEST_RUNNER_SYNC_SLOW=1` also progress and Stop) run in a folder and with
 settings of their own: `xcodebuild test -project ios/TotemsProof.xcodeproj -scheme TotemsProof
 -destination 'platform=iOS Simulator,name=iPhone 17' CODE_SIGNING_ALLOWED=NO`.
 
@@ -592,6 +643,10 @@ tree over the network.
   folder Totems keeps its playlists in is refused (`export::clashes`). Those keep full paths.
 - The size is counted before anything is copied (one stat a file, off the UI thread): `X` is a
   second copy on the PC, and the phone holds a third.
+- Checked on a Mac and in the iPhone simulator (2026-12-26): a tree written by `export::run`
+  (5 files, 82 MB, a WAV named with a backtick, an MP3, a network path, a file named twice) is
+  listed and plays in the phone app, its playlist in order (`testAnExportFromThePC`,
+  `the_pcs_export_is_read_as_it_is_written`). `export::plan` only runs on Windows.
 - Not checked by anyone: how the tree gets from `X` into the phone app's Documents on Windows
   (Apple Devices or iTunes file sharing), and paths too long for those tools.
 

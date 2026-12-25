@@ -2,6 +2,7 @@
 // that is returned is freed with totems_string_free.
 #ifndef TOTEMS_H
 #define TOTEMS_H
+#include <stddef.h>
 #include <stdint.h>
 
 typedef struct Totems Totems;
@@ -125,6 +126,55 @@ char *totems_notice(Totems *t);
 // Why the current file or the output failed; NULL if nothing did.
 char *totems_error(Totems *t);
 void totems_string_free(char *s);
+
+// Phone Sync: one sync with the PC, as the core's sync::phone does it. The
+// app moves the bytes and nothing else. In this order: plan (changes
+// nothing), clear, place once per fetched file, finish (also after a stop).
+typedef struct TotemsSync TotemsSync;
+
+typedef struct {
+    uint64_t fetch_bytes;
+    uint64_t remove_bytes;
+    uint32_t fetch;           // files to fetch
+    uint32_t remove;          // files sync wrote that the PC no longer lists
+    uint32_t remove_named;    // of those, named by a playlist made on the phone
+    uint32_t replaced;        // playlists changed on the phone that the PC's replace
+    uint32_t dropped;         // sync's playlists the PC no longer offers: they go
+    uint32_t dropped_changed; // of those, changed on the phone since
+    uint32_t missing;         // files the PC can't read now: the phone's stay
+    uint32_t there;           // files here already, as the PC has them
+    uint32_t unplaceable;     // names this phone can't take
+} TotemsSyncTodo;
+
+typedef struct {
+    uint32_t placed;    // files fetched and in the tree
+    uint32_t removed;
+    uint32_t left;      // to fetch and not placed: failed, or not reached
+    uint32_t playlists; // the PC's playlists now on the phone
+} TotemsSyncDone;
+
+// `manifest`: what GET /v1/manifest gave. `root`: the indexed folder.
+// `kept`: the file of what sync itself wrote, outside `root`. NULL, and
+// why in `*error` (free it), if the manifest can't be read.
+TotemsSync *totems_sync_plan(const uint8_t *manifest, size_t len, const char *root, const char *kept, char **error);
+void totems_sync_todo(const TotemsSync *s, TotemsSyncTodo *out);
+// A line each. 0: the PC's playlists, "<name>\t<lines>". 1: the replaced
+// playlists. 2: the dropped ones changed here. 3: the unplaceable names.
+// 4: the PC's name.
+char *totems_sync_names(const TotemsSync *s, uint32_t which);
+// The files to fetch from `from` on, `max` at most: "<id>\t<bytes>" each,
+// for GET /v1/file/<id>.
+char *totems_sync_fetch(const TotemsSync *s, uint32_t from, uint32_t max);
+// Before the first place: removes what the PC no longer lists. How many.
+uint32_t totems_sync_clear(TotemsSync *s);
+// A fetched file, in a temp file on the same disk: checked, dated and moved
+// into the tree. NULL if it was; else why not (free it), `tmp` left alone.
+// From any thread.
+char *totems_sync_place(TotemsSync *s, const char *id, const char *tmp);
+// Writes the playlists, naming what is there. The first thing that went
+// wrong (free it), or NULL.
+char *totems_sync_finish(TotemsSync *s, TotemsSyncDone *out);
+void totems_sync_free(TotemsSync *s);
 
 // Write four short test sounds into `dir`. Returns how many were written.
 int32_t totems_seed_demo(const char *dir);
