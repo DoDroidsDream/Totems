@@ -87,7 +87,7 @@ libraries and the Xcode project (full Xcode and XcodeGen needed). Test the inter
 `cargo test --release -p totems-ffi`. One file a job in `ios/ffi/src/`: `lib.rs` (the state, starting
 and stopping, what the app asks), `c.rs` (the C functions), `lookout.rs` (finding what was copied
 in), `playback.rs` (results, ticks, what plays next), `playlists.rs`, `sync.rs` (Phone Sync),
-`panel.rs` (the section above the waveform), `demo.rs` (the four test sounds), `tests.rs`. The formats are the core's, all of symphonia's:
+`panel.rs` (the section above the waveform: the analyser's frames, the file's picture), `demo.rs` (the four test sounds), `tests.rs`. The formats are the core's, all of symphonia's:
 `a_flac_plays` has macOS's encoder write a FLAC from a demo sound and finds the WAV's length and
 peaks in it.
 
@@ -134,6 +134,17 @@ peaks in it.
     (`SpectrumFeed`), so the list and the waveform are not drawn again with each. Idle is the
     line along the foot; the desktop's hint "Runs while a sound plays" is left out (Liam's rule
     against explaining text; open to him).
+  - **Album Artwork is the selected file's picture** (`totems_artwork`: the core's
+    `decode::artwork`, the front cover else the first picture, as stored), whole and never
+    cropped or stretched, in the section's middle and as high as it (as wide, once the section
+    is too tall for that), on the list's background. A file without one leaves the section
+    there, empty (mine in the approved mock-ups; open to Liam). The picture goes the moment the
+    selection changes, and the next one is read and made small off the main thread
+    (`CGImageSourceCreateThumbnailAtIndex`, 1,320 pixels at most on its longer side: a 3,512
+    pixel cover is never 49 MB of bitmap); an answer for a selection that has moved on is
+    dropped by `TotemsStatus.shown`. Nothing is read while the tick is off.
+    `the_selected_files_picture` (ffi) puts a picture block into a FLAC from macOS's encoder:
+    the bytes come back as they went in, and the file plays at its length.
   - Measured on a Mac (M-series), `bench_spectrum_frame`: one frame through the C interface
     while a sound plays, called 60 times a second, median 96 µs, p99 1.2 ms (the PC's figure for
     `step` alone in a tight loop: 21 µs). Not measured: on a phone, and the drawing.
@@ -231,7 +242,7 @@ Not checked: whether a cable copy (Finder, Apple Devices) keeps the Unicode form
 accents; if it doesn't, a playlist's line no longer finds that file.
 The UI tests (`ios/TotemsProofUITests`: search and transport, Autoplay Next also from the home
 screen, playlists with Loop Playlist and Shuffle Playlist, ticking several files, the list
-scrolling, a long MP3, the waveform's height, the section above the waveform (one or the other, its height, a 440 Hz tone called out as A-4 over the curve), a tree written by `export::run`, changing to another PC if two serve (`TEST_RUNNER_SYNC_PC`, `_SYNC_OTHER`, `_SYNC_OTHER_CODE`), pairing and a whole sync with a PC if one serves and
+scrolling, a long MP3, the waveform's height, the section above the waveform (one or the other, its height, a 440 Hz tone called out as A-4 over the curve), Album Artwork if a FLAC with a 300 × 200 picture and one without are in `tmp/Covers/Documents` (shown whole, gone on the file without, back again), a tree written by `export::run`, changing to another PC if two serve (`TEST_RUNNER_SYNC_PC`, `_SYNC_OTHER`, `_SYNC_OTHER_CODE`), pairing and a whole sync with a PC if one serves and
 `TEST_RUNNER_SYNC_CODE` gives its code, with `TEST_RUNNER_SYNC_SLOW=1` also progress and Stop) run in a folder and with
 settings of their own: `xcodebuild test -project ios/TotemsProof.xcodeproj -scheme TotemsProof
 -destination 'platform=iOS Simulator,name=iPhone 17' CODE_SIGNING_ALLOWED=NO`.

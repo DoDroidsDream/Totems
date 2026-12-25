@@ -105,6 +105,8 @@ final class Engine: ObservableObject {
     private var seq: UInt32 = 0
     private var waveDone = true
     private let searchQueue = DispatchQueue(label: "search")
+    private let artQueue = DispatchQueue(label: "artwork", qos: .userInitiated)
+    private var artAsked = 0
     private let frames = FrameLink()
     private var curves = [Float](repeating: 0, count: 4 * SpectrumFrame.bands)
     private var inFront = true
@@ -234,6 +236,30 @@ final class Engine: ObservableObject {
         (wave, waveFilled, waveFailed, length) = ([], 0, false, 0)
         (current, waveDone) = (hit, false)
         message = ""
+        readArtwork()
+    }
+
+    /// The selected file's picture, while Album Artwork is ticked. The old
+    /// one goes at once: the next file never wears the last one's cover.
+    /// The file is read and the picture made small off the main thread, and
+    /// an answer for a selection that has moved on is dropped.
+    private func readArtwork() {
+        artAsked += 1
+        if artwork != nil {
+            artwork = nil
+        }
+        guard panel == .artwork, current != nil else { return }
+        let (mine, core) = (artAsked, self.core)
+        artQueue.async {
+            var (len, shown) = (0, UInt32(0))
+            guard let raw = totems_artwork(core, &len, &shown) else { return }
+            let data = Data(bytesNoCopy: raw, count: len, deallocator: .custom { bytes, count in totems_bytes_free(bytes, count) })
+            let picture = ArtworkView.decode(data, side: ArtworkView.side)
+            DispatchQueue.main.async {
+                guard mine == self.artAsked, shown == self.status.shown else { return }
+                self.artwork = picture
+            }
+        }
     }
 
     /// Which of the rows shown are ticked. After a search that is not shown
@@ -427,6 +453,7 @@ final class Engine: ObservableObject {
         totems_spectrum_on(core, panel == .spectrum ? 1 : 0)
         feed.frame = nil
         frames.run(inFront && panel == .spectrum)
+        readArtwork()
     }
 
     /// One frame of the analyser, from totems-core. When it says the next

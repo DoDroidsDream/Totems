@@ -454,7 +454,7 @@ final class TotemsProofUITests: XCTestCase {
         XCTAssertEqual(wave.frame, waveWas, "the waveform moved")
         XCTAssertEqual(app.scrollViews.firstMatch.frame, listWas, "the list moved")
         // The demo sounds have no picture: the section is there, empty.
-        XCTAssertFalse(app.images["picture"].exists)
+        XCTAssertFalse(app.descendants(matching: .any)["picture"].exists)
         shot("36-artwork-none")
         // One or the other.
         pick("playback", "Spectrum")
@@ -504,6 +504,48 @@ final class TotemsProofUITests: XCTestCase {
     /// A tree written by the PC's exporter (File › Export for Phone), if one
     /// is in the app's tmp/PhoneExport/Documents: its playlists are listed
     /// and its files play, one after the other.
+    /// Album Artwork, if a FLAC with a 300 x 200 picture in it and one without
+    /// have been copied into tmp/Covers/Documents: the picture is shown
+    /// whole in the section, goes on a file without one, and comes back.
+    func testAlbumArtwork() throws {
+        app.launchEnvironment["TOTEMS_VOLUME_DB"] = "-40"
+        app.launchEnvironment["TOTEMS_TEST_ROOT"] = "Covers"
+        app.launch()
+        XCTAssert(app.buttons["playback"].waitForExistence(timeout: 15))
+        try XCTSkipUnless(row("With Cover.flac").waitForExistence(timeout: 5), "no With Cover.flac in tmp/Covers/Documents")
+        let (section, picture) = (app.otherElements["panel-artwork"], app.descendants(matching: .any)["picture"])
+        func tick(_ id: String) {
+            app.buttons["playback"].tap()
+            if app.buttons[id].value as? String == "off" {
+                app.buttons[id].tap()
+            }
+            closePopOut()
+        }
+        tick("artwork")
+        XCTAssert(section.waitForExistence(timeout: 3))
+        row("With Cover.flac").tap()
+        wait("the file's picture") { picture.exists }
+        shot("39-artwork")
+        // Whole, as high as the section, in its middle: 300 x 200 pixels.
+        let high = Int(section.frame.height.rounded())
+        XCTAssertEqual(picture.value as? String, "300 x 200 drawn \(high * 3 / 2) x \(high)")
+        XCTAssertEqual(picture.frame.midX, section.frame.midX, accuracy: 1)
+        wait("the FLAC with a picture playing at its length") { self.player.state == 1 && abs(self.player.length - 3) < 0.05 }
+        // A file without one: the section stays, empty.
+        row("No Cover.flac").tap()
+        wait("no picture on a file without one") { !picture.exists }
+        XCTAssert(section.exists)
+        shot("40-artwork-file-without")
+        row("With Cover.flac").tap()
+        wait("the picture again") { picture.exists }
+        // Spectrum takes its place; ticked again, the picture is read again.
+        tick("spectrum")
+        XCTAssertFalse(picture.exists || section.exists)
+        tick("artwork")
+        wait("the picture after Spectrum") { picture.exists }
+        app.buttons["stop"].tap()
+    }
+
     func testAnExportFromThePC() throws {
         app.launchEnvironment["TOTEMS_VOLUME_DB"] = "-40"
         app.launchEnvironment["TOTEMS_TEST_ROOT"] = "PhoneExport"

@@ -197,6 +197,15 @@ void totems_spectrum_on(Totems *t, int32_t on);
 // the state or the file changes), -1 while the tick is off.
 int32_t totems_spectrum(Totems *t, double now, uint32_t apart, float *curves, TotemsCallout *callouts, uint32_t *count);
 
+// The selected file's picture as it is stored in the file (a JPEG, a
+// PNG...), `*len` bytes, or NULL if it has none: the front cover if the file
+// names one, else its first picture. `*shown`: the selection it was read
+// for (TotemsStatus.shown), to drop an answer that comes after the selection
+// has moved on. It reads the file: not for the main thread. Free it with
+// totems_bytes_free.
+void *totems_artwork(Totems *t, size_t *len, uint32_t *shown);
+void totems_bytes_free(void *bytes, size_t len);
+
 // Write four short test sounds into `dir`. Returns how many were written.
 int32_t totems_seed_demo(const char *dir);
 

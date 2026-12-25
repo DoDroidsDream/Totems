@@ -26,10 +26,20 @@ struct ArtworkView: View {
                     .resizable()
                     .interpolation(.high)
                     .aspectRatio(contentMode: .fit)
-                    .accessibilityIdentifier("picture")
+                    // For the UI test: the picture's own size in pixels and
+                    // the size it is drawn at in points.
+                    .overlay(GeometryReader { geo in
+                        Color.clear
+                            .accessibilityElement()
+                            .accessibilityIdentifier("picture")
+                            .accessibilityValue("\(picture.width) x \(picture.height) drawn \(Int(geo.size.width.rounded())) x \(Int(geo.size.height.rounded()))")
+                    })
             }
         }
     }
+
+    /// The widest iPhone screen in pixels: no picture is kept bigger.
+    static let side: CGFloat = 1320
 
     /// The picture in `data` no bigger than `side` pixels, decoded at that
     /// size: a 3,500 pixel cover never becomes 49 MB of bitmap.

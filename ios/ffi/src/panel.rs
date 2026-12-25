@@ -1,7 +1,10 @@
 //! The section above the waveform, in C: the analyser's frames (the
-//! desktop's View › Spectrum, worked out by totems-core).
+//! desktop's View › Spectrum, worked out by totems-core) and the selected
+//! file's picture.
 
 use super::*;
+use std::ffi::c_void;
+use totems_core::decode;
 use totems_core::spectrum::{self, BANDS, CALLOUTS, Source, Spectrum};
 
 /// A box over one of the curve's peaks.
@@ -60,6 +63,17 @@ impl Totems {
         }
         Some((moving, found.len().min(callouts.len())))
     }
+
+    /// The selected file's picture, as it is stored in the file, and which
+    /// selection it is of (`TotemsStatus::shown`). It reads the file, and
+    /// nothing else waits meanwhile.
+    pub fn artwork(&self) -> (Option<Vec<u8>>, u32) {
+        let (path, shown) = {
+            let g = self.lock();
+            (g.shown.clone(), g.shown_gen)
+        };
+        (path.and_then(|p| decode::artwork(&p)).map(|p| p.bytes), shown)
+    }
 }
 
 /// # Safety
@@ -87,5 +101,37 @@ pub unsafe extern "C" fn totems_spectrum(t: *mut Totems, now: f64, apart: u32, c
             moving as i32
         }
         None => -1,
+    }
+}
+
+/// The selected file's picture (a JPEG, a PNG...) and its length, or NULL:
+/// the front cover if the file names one, else its first picture.
+/// `*shown`: the selection it was read for, to tell an answer that comes
+/// after the selection has moved on. It reads the file: not for the main
+/// thread. Free it with totems_bytes_free.
+///
+/// # Safety
+/// `t` from totems_start; `len` and `shown` have room for one number each.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn totems_artwork(t: *mut Totems, len: *mut usize, shown: *mut u32) -> *mut c_void {
+    let (Some(t), false, false) = (unsafe { t.as_ref() }, len.is_null(), shown.is_null()) else { return std::ptr::null_mut() };
+    let (bytes, of) = t.artwork();
+    unsafe { *shown = of };
+    match bytes {
+        Some(bytes) if !bytes.is_empty() => {
+            let bytes = bytes.into_boxed_slice();
+            unsafe { *len = bytes.len() };
+            Box::into_raw(bytes) as *mut c_void
+        }
+        _ => std::ptr::null_mut(),
+    }
+}
+
+/// # Safety
+/// `bytes` and `len` from totems_artwork, once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn totems_bytes_free(bytes: *mut c_void, len: usize) {
+    if !bytes.is_null() {
+        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(bytes as *mut u8, len)) });
     }
 }

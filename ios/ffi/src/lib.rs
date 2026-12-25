@@ -13,7 +13,8 @@
 //! `c.rs` is the C interface to it; `lookout.rs` finds what was copied in;
 //! `playback.rs` is the results, the ticks and what plays next;
 //! `playlists.rs` the playlist commands; `sync.rs` Phone Sync's C interface;
-//! `panel.rs` the analyser's frames for the section above the waveform;
+//! `panel.rs` the analyser's frames and the picture for the section above
+//! the waveform;
 //! `demo.rs` the four test sounds.
 
 mod c;

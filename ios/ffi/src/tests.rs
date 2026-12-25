@@ -60,11 +60,30 @@ fn rig(tag: &str) -> (PathBuf, *mut Totems, bool) {
         std::fs::copy(dir.join("Snare Noise.wav"), dir.join("Drums").join("Hat.wav")).unwrap();
         files = 5;
     }
-    if tag == "flac" {
+    if tag == "flac" || tag == "cover" {
         // macOS's own encoder; where there is none the test has nothing to play.
         let (wav, flac) = (dir.join("Tone 440.wav"), dir.join("Tone 440.flac"));
-        if std::process::Command::new("afconvert").args(["-f", "flac", "-d", "flac"]).arg(wav).arg(flac).status().is_ok_and(|s| s.success()) {
+        if std::process::Command::new("afconvert").args(["-f", "flac", "-d", "flac"]).arg(wav).arg(&flac).status().is_ok_and(|s| s.success()) {
             files = 5;
+            if tag == "cover" {
+                // A front cover, in a block of its own after the first.
+                let f = std::fs::read(&flac).unwrap();
+                assert!(f.starts_with(b"fLaC") && f[4] & 0x7f == 0, "not a FLAC that starts with its stream info");
+                let first = 8 + u32::from_be_bytes([0, f[5], f[6], f[7]]) as usize;
+                let (pic, mime) = (cover(), b"image/png");
+                let mut body = Vec::new();
+                for part in [&3u32.to_be_bytes()[..], &(mime.len() as u32).to_be_bytes(), mime, &[0; 4], &[0; 16], &(pic.len() as u32).to_be_bytes(), &pic] {
+                    body.extend_from_slice(part);
+                }
+                let mut out = b"fLaC".to_vec();
+                out.push(0);
+                out.extend_from_slice(&f[5..first]);
+                out.push(6 | (f[4] & 0x80));
+                out.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+                out.extend_from_slice(&body);
+                out.extend_from_slice(&f[first..]);
+                std::fs::write(&flac, out).unwrap();
+            }
         }
     }
     let t = unsafe { totems_start(c(dir.to_str().unwrap()).as_ptr()) };
@@ -411,6 +430,57 @@ fn bench_spectrum_frame() {
     }
     took.sort_by(f64::total_cmp);
     println!("one frame at 60 a second, 600 frames: median {:.1} µs, p99 {:.1} µs, most {:.1} µs", took[300], took[594], took[599]);
+    unsafe { totems_stop(t) };
+    done(&dir, t);
+}
+
+/// The picture the "cover" rig puts into its FLAC: a PNG by its first bytes.
+fn cover() -> Vec<u8> {
+    let mut p = b"\x89PNG\r\n\x1a\n".to_vec();
+    p.extend((0..5000u32).map(|i| (i * 7 % 251) as u8));
+    p
+}
+
+fn artwork(t: *mut Totems) -> (Option<Vec<u8>>, u32) {
+    let (mut len, mut shown) = (0usize, 0u32);
+    let p = unsafe { totems_artwork(t, &mut len, &mut shown) };
+    if p.is_null() {
+        return (None, shown);
+    }
+    // SAFETY: `p` and `len` are what the library just gave.
+    let bytes = unsafe { std::slice::from_raw_parts(p as *const u8, len) }.to_vec();
+    unsafe { totems_bytes_free(p, len) };
+    (Some(bytes), shown)
+}
+
+/// Album Artwork: the selected file's picture comes back byte for byte,
+/// with the selection it is of; a file without one, and no selection, give
+/// none. The FLAC with a picture in it still plays at its length.
+#[test]
+fn the_selected_files_picture() {
+    let (dir, t, sound) = rig("cover");
+    assert_eq!(artwork(t).0, None, "a picture with nothing selected");
+    if !sound || !dir.join("Tone 440.flac").is_file() {
+        eprintln!("no afconvert or no audio output: the picture not checked");
+        return done(&dir, t);
+    }
+    let (seq, _, names) = search(t, "tone .flac");
+    assert_eq!(names, ["Tone 440.flac"]);
+    assert_eq!(unsafe { totems_play(t, seq, 0) }, 1);
+    let (picture, of) = artwork(t);
+    assert_eq!(picture, Some(cover()));
+    assert_eq!(of, poll(t).shown);
+    let mut st = poll(t);
+    wait("the FLAC with a picture to play", Duration::from_secs(5), || {
+        st = poll(t);
+        st.state == 1 && st.loading == 0 && st.position > 0.2
+    });
+    assert!((st.duration - 1.5).abs() < 0.01 && unsafe { totems_error(t) }.is_null(), "{st:?}");
+    let (seq, _, _) = search(t, "kick");
+    assert_eq!(unsafe { totems_play(t, seq, 0) }, 1);
+    let (picture, next) = artwork(t);
+    assert_eq!(picture, None, "a WAV's picture");
+    assert_ne!(next, of, "the same selection after another file");
     unsafe { totems_stop(t) };
     done(&dir, t);
 }
