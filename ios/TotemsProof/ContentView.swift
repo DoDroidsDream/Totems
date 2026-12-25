@@ -215,8 +215,9 @@ struct ContentView: View {
             key(engine.status.state == 1 ? .pause : .play, "playpause") { engine.togglePause() }
             key(.stop, "stop") { engine.stop() }
             key(.next, "next") { engine.step(forward: true) }
-            // [Liam, 2026-12-26] Loop Playlist, right of Next: lit while it's on.
-            key(.loopPlaylist, "loop-key", width: 40, lit: engine.options.contains(.loopPlaylist)) { engine.toggle(.loopPlaylist) }
+            // [Liam, 2026-12-26] Loop Playlist, right of Next: Totems' blue while
+            // it's on, white like the other keys while it's off.
+            key(.loopPlaylist, "loop-key", width: 40, colour: engine.options.contains(.loopPlaylist) ? Pal.accent : Pal.text) { engine.toggle(.loopPlaylist) }
                 .accessibilityValue(engine.options.contains(.loopPlaylist) ? "on" : "off")
             Spacer(minLength: 4)
             Text(times)
@@ -235,9 +236,9 @@ struct ContentView: View {
         .padding(.trailing, wavePad - 8)
     }
 
-    private func key(_ kind: TransportIcon.Kind, _ name: String, width: CGFloat = 46, lit: Bool = true, _ action: @escaping () -> Void) -> some View {
+    private func key(_ kind: TransportIcon.Kind, _ name: String, width: CGFloat = 46, colour: Color = Pal.text, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            TransportIcon(kind: kind).fill(lit ? Pal.text : Pal.dim.opacity(0.55)).frame(width: width, height: transportHeight).contentShape(Rectangle())
+            TransportIcon(kind: kind).fill(colour).frame(width: width, height: transportHeight).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier(name)

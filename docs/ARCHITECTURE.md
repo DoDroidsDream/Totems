@@ -105,11 +105,11 @@ peaks in it.
   searches go in together, in the order ticked (the desktop: list order). While any is ticked
   nothing moves on when a file ends, as on the desktop with several rows selected.
 - **The screen:** search box with a `pl:` button (File › Playlists as a pop-out: a touch searches
-  one); the list; the waveform strip (a touch seeks, a drag scrubs, and a file that ends under the
-  finger waits for it to lift; [Liam, 2026-12-26] its top edge is dragged to make it taller or
+  one); the list; the waveform strip (from screen edge to screen edge [Liam, 2026-12-26]; a touch seeks, a drag
+  scrubs, and a file that ends under the finger waits for it to lift; [Liam, 2026-12-26] its top edge is dragged to make it taller or
   shorter, as on the desktop: 32 to 400 points, never so tall that the list has fewer than
   three rows, kept between runs; the edge takes a finger 24 points high and draws nothing); previous / play or pause / stop / next, and right of Next [Liam, 2026-12-26] a key for Loop
-  Playlist (the same setting as the menu's tick; dim while it's off); `+` (Ctrl+P's menu: "Add
+  Playlist (the same setting as the menu's tick; Totems' blue while it's on, white while it's off); `+` (Ctrl+P's menu: "Add
   to" or "Add 3 to", the playlists, "New…", "All N Results…", and in a playlist view Remove, Move
   Up, Move Down, Undo Remove); `≡` (the Playback menu's ticks, kept between runs); the status bar (counts,
   notices with Undo, and on the right the ticks that count for this list).
