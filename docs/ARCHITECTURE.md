@@ -39,7 +39,8 @@ switches the feature on as a dev-dependency only, so the shipped build never has
 | `core/src/playlist.rs` | Playlists: `.m3u8` files in one folder, parsed and written; the `playlists` I/O thread. Also which row plays when a file ends (`next_row`, `shuffled_row`) and a playlist's search (`playlist_query`): the desktop and the phone share them |
 | `core/src/selection.rs` | Several selected rows as sorted ranges (`Multi`), kept across new results; the text Ctrl+C copies |
 | `core/src/tap.rs` | The spectrum analyser's tap: the ring the audio callback copies its output into while the analyser is on |
-| `src/spectrum.rs` | Spectrum analyser (View › Spectrum, off by default): the FFT, the curve's motion, the drawing |
+| `core/src/spectrum.rs` | Spectrum analyser without its drawing: the FFT, the curve's motion, the callouts, when it listens. The desktop and the phone draw from it |
+| `src/spectrum.rs` | Spectrum analyser (View › Spectrum, off by default): the drawing |
 | `src/config_backup.rs` | The safety copy of the settings: written at every save that changed something, read at start-up when eframe's own file can't be |
 | `src/app.rs` | egui UI: search box, table, waveform, status bar, keyboard, drag-out |
 
@@ -64,7 +65,7 @@ numbers go stale.
 | File › Export for Phone… | not in `app.rs`: `src/app/export_ui.rs` (a child module, so it uses `folder_entry_row`, `tick_square`, `Notice`) |
 | Results list: headings, rows, clicks, scrolling | `fn header_cell`, `fn table`, `fn name_job`, `fn list_top_row`, `fn bar_handle`, `struct ScrollIntent` |
 | Waveform strip, time selection, scrub, wheel zoom | `fn waveform`, `fn wave_frame`, `fn selection_for`, `fn consume_seek`, `struct WaveView` (wheel events are taken in `raw_input_hook`, as the list's are) |
-| Spectrum analyser: its place, on and off | `fn spectrum_ui`, `above` in `fn table`, `cfg.spectrum` in `App::ui`; the rest is `src/spectrum.rs` and `core/src/tap.rs` |
+| Spectrum analyser: its place, on and off | `fn spectrum_ui`, `above` in `fn table`, `cfg.spectrum` in `App::ui`; the drawing is `src/spectrum.rs`; the analysis and the motion are `core/src/spectrum.rs`, the tap `core/src/tap.rs` |
 | Status bar, transport icon, messages | `fn status`, `fn player_status`, `fn paint_transport`, `struct Notice`, `fn go_to_playing` |
 | Volume fader | `fn volume_ui`, `fn fader_db`, `fn fader_pos` |
 | Search box caret, bars between pasted paths | `fn paint_caret`, `fn search_job` |
@@ -681,7 +682,7 @@ tree over the network.
 
 ## Spectrum analyser
 
-View › Spectrum, `src/spectrum.rs`; the tap is `core/src/tap.rs`. No thread: the audio callback leaves a copy of its output in
+View › Spectrum. The drawing is `src/spectrum.rs`; what it draws (`Spectrum::step`: the analysis, the motion, when it listens) is `core/src/spectrum.rs`, with no UI in it, so the phone draws from the same numbers; the tap is `core/src/tap.rs`. No thread: the audio callback leaves a copy of its output in
 the tap, and the UI thread analyses the newest 170 ms of it while it draws: once a frame, if there
 has been new audio since the last one.
 
@@ -749,7 +750,7 @@ Measured on 4 cores in Linux CI; Windows desktops are typically faster. Rows mar
 | Resampler, 44.1→48 kHz stereo | ≤ 1 ms per second of audio (was 10 ms) | `cargo test --release bench_resampler -- --ignored --nocapture` |
 | Resampler setup per Load | ≤ 1 µs (cached kernel; cold 44.1→48 kHz build 0.36 ms, was 1.1 ms on every Load) | `cargo test --release bench_resampler_new -- --ignored --nocapture` |
 | Audio callback, 480-frame stereo buffer | ≈ 0.06 µs at 0 dB, ≈ 1 µs with volume or soft clip (was 4.8–6.4 µs); the spectrum analyser's tap adds ≈ 0.2 µs in stereo and up to 1.4 µs with 8 channels while it's on, nothing measurable off | `cargo test --release bench_render -- --ignored --nocapture` |
-| Spectrum analyser, while it's on | analysis ≈ 19 µs a frame at 48 kHz, 35 at 96, 66 at 192; with the drawing ≈ 48 µs a frame with 150 points on the curve (43 with 120, before 2026-12-24; 17 without new audio), on the UI thread. Switching it on ≈ 3 ms, once (mostly reading the Japanese font). The app then draws 75–80 frames a second while playing: ≈ 5–7 % of a core for a long file, against ≈ 1 % with it off. ≈ 15 MB (font and ring) stays held after it is switched off. Ryzen 9 5950X, Windows, 2026-12-23 | `cargo test --release bench_spectrum -- --ignored --nocapture` |
+| Spectrum analyser, while it's on | analysis ≈ 19 µs a frame at 48 kHz, 35 at 96, 66 at 192; with the drawing ≈ 48 µs a frame with 150 points on the curve (43 with 120, before 2026-12-24; 17 without new audio), on the UI thread. The analysis and the motion moved to the core on 2026-12-26 with these numbers unchanged (19, 35 and 67 µs; 47 with the drawing) and every shape of 2,700 frames the same; one `Spectrum::step` without any drawing, which is what a phone pays, ≈ 21 µs. Switching it on ≈ 3 ms, once (mostly reading the Japanese font). The app then draws 75–80 frames a second while playing: ≈ 5–7 % of a core for a long file, against ≈ 1 % with it off. ≈ 15 MB (font and ring) stays held after it is switched off. Ryzen 9 5950X, Windows, 2026-12-23 | `cargo test --release bench_spectrum -- --ignored --nocapture` |
 | A whole UI frame, 79k results | 48 rows (1920×1080): ≈ 0.35 ms of UI (was 0.51), 0.5 ms while scrolling (was 0.68), plus 0.12 ms of tessellation; 91 rows (2160×1900): ≈ 0.6 ms (was 0.89). 32-core Windows desktop, 2026-12-24; a busy PC takes up to twice as long | `cargo test --release bench_frame -- --ignored --nocapture` |
 | Start-up on the UI thread, before the first frame | `App::new` ≈ 2–3 ms (was 24–33 ms: it waited for the output device to open), then ≈ 1–2 ms for each of the first two frames; the window itself isn't in it | `cargo test --release bench_startup -- --ignored --nocapture` |
 | Region export (warm) | ≤ 3 ms for SFX-length ranges | `TOTEMS_AUDIO_DIR=… TOTEMS_OUT=… cargo test --release export_dir -- --ignored --nocapture` |

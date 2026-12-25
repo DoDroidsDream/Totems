@@ -393,7 +393,7 @@ loop starts again or after a seek back.
 **[Liam]** (2026-12-23) A toggle, off by default. It pops up just above the waveform, designed like
 his reference, in Totems' colours. (The reference is a still and a video, in the folder
 `spectrum analyser reference` on his desktop.) The rest of this section is not his word: it was
-measured from those two, or chosen to come close to them. The constants are in `src/spectrum.rs`.
+measured from those two, or chosen to come close to them. The drawing's constants are in `src/spectrum.rs`, the timings and the note names in `core/src/spectrum.rs`.
 
 - **Place.** Over the bottom of the list, which doesn't move. As wide as the waveform, black line
   along the top, 4:1 like the reference, but at most two fifths of the list and 356 px high.
