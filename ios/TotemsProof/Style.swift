@@ -76,9 +76,10 @@ struct TransportIcon: Shape {
             for (side, way) in [(ring.minY + 1, CGFloat(1)), (ring.maxY - 1, CGFloat(-1))] {
                 // Both drawn the same way round as the ring's sides: the other
                 // way round, the fill leaves a hole where the two overlap.
-                p.move(to: CGPoint(x: cx - 1 * way, y: side - 3 * way))
-                p.addLine(to: CGPoint(x: cx + 4 * way, y: side))
-                p.addLine(to: CGPoint(x: cx - 1 * way, y: side + 3 * way))
+                // [Liam] One over the other: both centred on the ring's middle.
+                p.move(to: CGPoint(x: cx - 3 * way, y: side - 3 * way))
+                p.addLine(to: CGPoint(x: cx + 3 * way, y: side))
+                p.addLine(to: CGPoint(x: cx - 3 * way, y: side + 3 * way))
                 p.closeSubpath()
             }
         case .add:
