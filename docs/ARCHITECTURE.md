@@ -10,19 +10,34 @@ development and CI. Drag-out is Windows-only.
 
 ## Modules
 
+Two packages in one workspace. **`core/` (`totems-core`) is Totems without a window**: the index,
+search, decoding, the playback engine, playlists. It has no UI code and no UI dependency, so it
+can be built for a phone. The package at the root (`totems`, `src/`) is the desktop app on top of
+it. `src/main.rs` imports the core's modules, so the app's code says `crate::player`,
+`crate::index`… as before the split. Build, test and clippy at the root cover both.
+
+**Never add egui, eframe or anything else for a window to `core/Cargo.toml`.**
+
+**Test helpers the app's tests share** (`cache_path` and `regions_dir` in the temp folder,
+`Player::new`, `query::search`…) are behind the core's `test-support` feature, not `cfg(test)`
+alone: a dependency's `cfg(test)` is off while another package's tests run. The root package
+switches the feature on as a dev-dependency only, so the shipped build never has it;
+`these_tests_never_touch_the_users_files` fails if that link is lost.
+
 | File | Role |
 |---|---|
-| `src/index.rs` | In-memory database: columnar, name-sorted entries; rank tables; cache file (`TOTEMIX7`); filesystem scan (parallel `std::fs::read_dir` walk on rayon; each folder listed once, size/mtime taken from the listing, free on Windows, never a per-file stat) |
-| `src/indexer.rs` | Index lifecycle: cache load → background rescan → live updates via `notify`, batched and debounced |
-| `src/query.rs` | Query language (lexer, parser, AST) and the parallel search engine |
-| `src/decode.rs` | `Source`: symphonia wrapper: open, decode to interleaved f32, sample-accurate seek (each buffer starts at `pts + trim_start`; audio is dropped up to the target across packets; see "Seeking" below). Files symphonia refuses or opens with no length get a second try: MP3 inside WAV (tag 0x55/0x50) through a window on the data chunk, and RF64/BW64, sizes of 0 / 0xFFFFFFFF or more than the file holds through a patched header (`wav_repair`). A header claiming over 256 channels or 2^20 frames a packet is refused before there's a decoder to make room for it |
-| `src/dsp.rs` | Channel mapping/downmix and the streaming Kaiser-windowed sinc resampler |
-| `src/player.rs` | Preview engine: decoder thread, lock-free ring buffer, markers, audio callback, volume/clip |
-| `src/workers.rs` | Background header probes (Length column) and waveform peak computation |
-| `src/region.rs` | Export a waveform selection to WAV; cleanup of exported files |
-| `src/playlist.rs` | Playlists: `.m3u8` files in one folder, parsed and written; the `playlists` I/O thread |
-| `src/selection.rs` | Several selected rows as sorted ranges (`Multi`), kept across new results; the text Ctrl+C copies |
-| `src/spectrum.rs` | Spectrum analyser (View › Spectrum, off by default): the tap the callback copies its output into, the FFT, the curve's motion, the drawing |
+| `core/src/index.rs` | In-memory database: columnar, name-sorted entries; rank tables; cache file (`TOTEMIX7`); filesystem scan (parallel `std::fs::read_dir` walk on rayon; each folder listed once, size/mtime taken from the listing, free on Windows, never a per-file stat) |
+| `core/src/indexer.rs` | Index lifecycle: cache load → background rescan → live updates via `notify`, batched and debounced |
+| `core/src/query.rs` | Query language (lexer, parser, AST) and the parallel search engine |
+| `core/src/decode.rs` | `Source`: symphonia wrapper: open, decode to interleaved f32, sample-accurate seek (each buffer starts at `pts + trim_start`; audio is dropped up to the target across packets; see "Seeking" below). Files symphonia refuses or opens with no length get a second try: MP3 inside WAV (tag 0x55/0x50) through a window on the data chunk, and RF64/BW64, sizes of 0 / 0xFFFFFFFF or more than the file holds through a patched header (`wav_repair`). A header claiming over 256 channels or 2^20 frames a packet is refused before there's a decoder to make room for it |
+| `core/src/dsp.rs` | Channel mapping/downmix and the streaming Kaiser-windowed sinc resampler |
+| `core/src/player.rs` | Preview engine: decoder thread, lock-free ring buffer, markers, audio callback, volume/clip |
+| `core/src/workers.rs` | Background header probes (Length column) and waveform peak computation |
+| `core/src/region.rs` | Export a waveform selection to WAV; cleanup of exported files |
+| `core/src/playlist.rs` | Playlists: `.m3u8` files in one folder, parsed and written; the `playlists` I/O thread |
+| `core/src/selection.rs` | Several selected rows as sorted ranges (`Multi`), kept across new results; the text Ctrl+C copies |
+| `core/src/tap.rs` | The spectrum analyser's tap: the ring the audio callback copies its output into while the analyser is on |
+| `src/spectrum.rs` | Spectrum analyser (View › Spectrum, off by default): the FFT, the curve's motion, the drawing |
 | `src/config_backup.rs` | The safety copy of the settings: written at every save that changed something, read at start-up when eframe's own file can't be |
 | `src/app.rs` | egui UI: search box, table, waveform, status bar, keyboard, drag-out |
 
@@ -45,7 +60,7 @@ numbers go stale.
 | Menu bar, output device menu | `fn menu`, `fn output_menu` |
 | Results list: headings, rows, clicks, scrolling | `fn header_cell`, `fn table`, `fn name_job`, `fn list_top_row`, `fn bar_handle`, `struct ScrollIntent` |
 | Waveform strip, time selection, scrub, wheel zoom | `fn waveform`, `fn wave_frame`, `fn selection_for`, `fn consume_seek`, `struct WaveView` (wheel events are taken in `raw_input_hook`, as the list's are) |
-| Spectrum analyser: its place, on and off | `fn spectrum_ui`, `above` in `fn table`, `cfg.spectrum` in `App::ui`; the rest is `src/spectrum.rs` |
+| Spectrum analyser: its place, on and off | `fn spectrum_ui`, `above` in `fn table`, `cfg.spectrum` in `App::ui`; the rest is `src/spectrum.rs` and `core/src/tap.rs` |
 | Status bar, transport icon, messages | `fn status`, `fn player_status`, `fn paint_transport`, `struct Notice`, `fn go_to_playing` |
 | Volume fader | `fn volume_ui`, `fn fader_db`, `fn fader_pos` |
 | Search box caret, bars between pasted paths | `fn paint_caret`, `fn search_job` |
@@ -153,7 +168,7 @@ numbers go stale.
   first run (no cache) the indexer publishes a partial index after 1.5 s, empty or not, then
   whenever it has grown. Counting files alone left a PC with little audio on a frozen
   "Indexing… 0 files" with nothing searchable until every drive was done.
-- Tests use a per-process cache file in the temp folder (`cache_path` under `cfg(test)`), never
+- Tests use a per-process cache file in the temp folder (`cache_path` under `cfg(test)` or the `test-support` feature), never
   the user's.
 - **Playlist files outside the roots** are in the index too: the UI sends every playlist path
   (`Indexer::set_extras`); after a full scan, a cache load or a playlist change the indexer adds
@@ -365,7 +380,7 @@ plays what is there; it is past the end only when the seek fails.
 
 ## Spectrum analyser
 
-View › Spectrum, `src/spectrum.rs`. No thread: the audio callback leaves a copy of its output in
+View › Spectrum, `src/spectrum.rs`; the tap is `core/src/tap.rs`. No thread: the audio callback leaves a copy of its output in
 the tap, and the UI thread analyses the newest 170 ms of it while it draws: once a frame, if there
 has been new audio since the last one.
 

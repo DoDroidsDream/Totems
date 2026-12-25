@@ -2,18 +2,12 @@
 
 mod app;
 mod config_backup;
-mod decode;
-mod dsp;
 mod fonts;
-mod index;
-mod indexer;
-mod player;
-mod playlist;
-mod query;
-mod region;
-mod selection;
 mod spectrum;
-mod workers;
+
+// Everything but the window is the core (`core/`): the rest of the app says
+// `crate::player`, `crate::index`… as if it were here.
+use totems_core::{decode, index, indexer, player, playlist, query, region, selection, tap, workers};
 
 use eframe::egui;
 

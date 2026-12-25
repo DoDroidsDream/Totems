@@ -9,7 +9,7 @@
 
 use crate::decode::{Info, Source};
 use crate::dsp::{Resampler, map_channels};
-use crate::spectrum::Tap;
+use crate::tap::Tap;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
@@ -276,7 +276,7 @@ impl Player {
     }
 
     /// `start`, with the output open on return.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new(repaint: Arc<dyn Fn() + Send + Sync>, device: Option<String>) -> Player {
         let mut p = Self::start(repaint, device);
         p.finish_opening();

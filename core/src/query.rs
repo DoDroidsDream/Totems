@@ -832,7 +832,7 @@ const CHUNK: usize = 1 << 14;
 /// (`bench_scatter`).
 const SCATTER_FROM: usize = 60;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn search(ix: &Index, q: &Query, sort: SortKey, ascending: bool) -> Vec<u32> {
     search_in(ix, q, sort, ascending, &Playlists::default()).ids
 }

@@ -56,7 +56,7 @@ change keeps growing), stop, revert it, and report it for the builder instead.
 Tools at hand: `ffmpeg` and Python (numpy) for generating media, including deliberately broken
 media (if they're missing, generate WAVs from Rust test code instead); Rust `#[ignore]` tests
 that drive `decode::Source`, `query::Query`, `Index`, `Indexer` and the player `Renderer`
-directly (see the tests in `src/player.rs` for a harness that runs the engine without a sound
+directly (see the tests in `core/src/player.rs` for a harness that runs the engine without a sound
 card). For the GUI: on Windows, run the real app, which is the only place to test drag-out and
 device changes; on Linux, Xvfb with openbox, xdotool and a PulseAudio null sink. If a long fuzz run is worthwhile, `cargo fuzz` on the query parser and `Source::open`.
 

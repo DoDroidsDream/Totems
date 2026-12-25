@@ -94,6 +94,10 @@ impl Index {
         self.dir.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     #[inline]
     pub fn name(&self, i: usize) -> &str {
         let a = self.name_off[i] as usize;
@@ -448,7 +452,7 @@ impl Index {
     }
 
     /// Decompose back into raw entries.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn to_raw(&self) -> (Vec<String>, Vec<RawEntry>) {
         let dirs = self.dirs.iter().map(|d| d.to_string()).collect();
         let entries = (0..self.len())
@@ -797,7 +801,7 @@ impl ScanSink {
 }
 
 /// Every file under `dir` (benchmarks and tools).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn files_under(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];

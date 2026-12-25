@@ -350,7 +350,7 @@ impl Playlist {
     }
 
     /// Remove `path` (any spelling). Returns where it was.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn remove(&mut self, path: &Path) -> Option<usize> {
         let k = key(path);
         let i = self.paths.iter().position(|p| key(p) == k)?;

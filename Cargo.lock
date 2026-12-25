@@ -3791,19 +3791,31 @@ name = "totems"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "cpal",
  "crossbeam-channel",
- "dirs",
  "drag",
  "eframe",
  "egui_extras",
+ "parking_lot 0.13.0",
+ "rfd",
+ "ron",
+ "serde",
+ "symphonia",
+ "totems-core",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "totems-core"
+version = "0.1.0"
+dependencies = [
+ "cpal",
+ "crossbeam-channel",
+ "dirs",
  "memchr",
  "notify",
  "parking_lot 0.13.0",
  "rayon",
  "regex",
- "rfd",
- "ron",
  "rtrb",
  "serde",
  "symphonia",

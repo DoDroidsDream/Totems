@@ -34,12 +34,12 @@ impl Fmt {
 }
 
 /// Tests that run the whole app sweep this folder: not the user's.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn regions_dir() -> PathBuf {
     std::env::temp_dir().join(format!("totems-own-{}", std::process::id())).join("Regions")
 }
 
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-support")))]
 pub fn regions_dir() -> PathBuf {
     dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("Totems").join("Regions")
 }
@@ -99,7 +99,7 @@ pub fn export(src: &Path, start: f64, end: f64) -> Result<PathBuf, String> {
     export_to(&regions_dir(), src, start, end)
 }
 
-pub(crate) fn export_to(base: &Path, src: &Path, start: f64, end: f64) -> Result<PathBuf, String> {
+pub fn export_to(base: &Path, src: &Path, start: f64, end: f64) -> Result<PathBuf, String> {
     let (start, end) = (start.max(0.0), end.max(start));
     if end <= start {
         return Err("The selection is empty".into());

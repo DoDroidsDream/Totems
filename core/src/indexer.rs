@@ -258,8 +258,8 @@ impl Inbox {
 }
 
 pub fn cache_path() -> PathBuf {
-    if cfg!(test) {
-        #[cfg(test)]
+    if cfg!(any(test, feature = "test-support")) {
+        #[cfg(any(test, feature = "test-support"))]
         sweep_test_temp();
         // Tests must never overwrite the user's real index (B11).
         return std::env::temp_dir().join(format!("totems-test-cache-{}", std::process::id())).join("index.bin");
@@ -271,7 +271,7 @@ pub fn cache_path() -> PathBuf {
 /// tidy a folder that parallel tests still use). Once per test process,
 /// remove ones older than an hour. Totems itself keeps nothing in the temp
 /// folder.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn sweep_test_temp() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
@@ -1590,7 +1590,7 @@ mod tests {
         }
         std::thread::sleep(Duration::from_millis(200));
         std::fs::remove_dir_all(&root).unwrap();
-        assert!(wait_for(&me, |ix| ix.len() == 0), "root deleted");
+        assert!(wait_for(&me, |ix| ix.is_empty()), "root deleted");
         put(&root.join("back.wav"), 1);
         let ok = wait_for(&me, |ix| ix.len() == 1 && ix.name(0) == "back.wav");
         let _ = std::fs::remove_dir_all(b);

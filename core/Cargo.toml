@@ -1,0 +1,28 @@
+[package]
+name = "totems-core"
+version = "0.1.0"
+edition = "2024"
+description = "Totems without a window: the index, search, decoding, playback engine and playlists."
+
+[features]
+# For the tests of an app built on this crate: the index cache and the region
+# exports go to the temp folder, never the user's, and the test helpers are
+# there. Only ever a dev-dependency feature.
+test-support = []
+
+[dependencies]
+cpal = "0.18.2"
+crossbeam-channel = "0.5.17"
+dirs = "7.0.0"
+memchr = "2.8.3"
+notify = "8.2.2"
+parking_lot = "0.13.0"
+rayon = "1.12.0"
+regex = "1.13.2"
+rtrb = "0.4.1"
+serde = { version = "1.0.229", features = ["derive"] }
+symphonia = { version = "0.6.1", features = ["all"] }
+
+# Reads old playlists in the Windows ANSI code page.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Globalization"] }

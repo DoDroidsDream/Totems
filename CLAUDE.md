@@ -4,6 +4,10 @@ Instant search and preview for every audio file on the machine (Rust, egui, symp
 Two features only: **search** and **playback**. Both must be as fast as possible. Windows is
 the shipping target.
 
+Two packages: `core/` (`totems-core`: index, search, decoding, playback engine, playlists; no
+UI dependency, so a phone can build it) and the desktop app at the root (`src/`). The commands
+below, run at the root, cover both.
+
 Read `docs/ARCHITECTURE.md` before changing anything. It has the module map, the thread model,
 the invariants that must never break (bit-exact playback at 0 dB, the click-free no-handshake
 switch, nothing in the audio callback that can cause a dropout, the cache format magic) and the

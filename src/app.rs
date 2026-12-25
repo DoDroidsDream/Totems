@@ -5072,6 +5072,16 @@ mod app_tests {
     use super::*;
     use std::time::Instant;
 
+    /// The core is another crate: its `cfg(test)` is off in these tests, and
+    /// only its `test-support` feature (a dev-dependency in `Cargo.toml`)
+    /// keeps them out of the user's index cache and region exports.
+    #[test]
+    fn these_tests_never_touch_the_users_files() {
+        let temp = std::env::temp_dir();
+        assert!(crate::indexer::cache_path().starts_with(&temp));
+        assert!(crate::region::regions_dir().starts_with(&temp));
+    }
+
     struct Settings(String);
 
     impl eframe::Storage for Settings {
