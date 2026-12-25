@@ -28,6 +28,12 @@ struct ContentView: View {
     @State private var room: CGFloat = 800
     private let settings: UserDefaults
     private static let waveHeights: ClosedRange<CGFloat> = 32...400
+    /// The section over the bottom of the list, if one is ticked, and its
+    /// height: its top edge is dragged too (90 at least, as the desktop's
+    /// analyser; the list keeps three rows).
+    @State private var panelHeight: CGFloat
+    @State private var panelHeightWas: CGFloat?
+    private static let panelLeast: CGFloat = 90
 
     private let searchHeight: CGFloat = 50
     private let transportHeight: CGFloat = 44
@@ -39,6 +45,51 @@ struct ContentView: View {
         self.settings = settings
         let kept = settings.double(forKey: "waveHeight")
         _waveHeight = State(initialValue: kept > 0 ? min(max(kept, Self.waveHeights.lowerBound), Self.waveHeights.upperBound) : 72)
+        let high = settings.double(forKey: "panelHeight")
+        _panelHeight = State(initialValue: high > 0 ? max(high, Self.panelLeast) : 200)
+    }
+
+    /// As high as the section may be here: the list keeps three rows above it.
+    private var panelHeightMost: CGFloat {
+        max(Self.panelLeast, room - searchHeight - transportHeight - statusHeight - min(waveHeight, waveHeightMost) - 3 * 65)
+    }
+
+    /// The section itself: a black line along its top (the line under the
+    /// list is between it and the waveform), and its top edge is dragged.
+    private func section(_ kind: PanelKind) -> some View {
+        VStack(spacing: 0) {
+            line
+            Group {
+                switch kind {
+                case .spectrum: SpectrumView(feed: engine.feed)
+                case .artwork: ArtworkView(picture: engine.artwork)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: min(panelHeight, panelHeightMost))
+            .clipped()
+            .contentShape(Rectangle())
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("panel-" + kind.rawValue)
+        }
+        .overlay(alignment: .top) {
+            Color.clear
+                .frame(height: 24)
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                    .onChanged { drag in
+                        let was = panelHeightWas ?? min(panelHeight, panelHeightMost)
+                        panelHeightWas = was
+                        panelHeight = min(max(was - drag.translation.height, Self.panelLeast), panelHeightMost)
+                    }
+                    .onEnded { _ in
+                        panelHeightWas = nil
+                        settings.set(Double(panelHeight), forKey: "panelHeight")
+                    })
+                .accessibilityElement()
+                .accessibilityIdentifier("panel-edge")
+                .offset(y: -14)
+        }
     }
 
     /// As tall as the waveform may be here: the list keeps three rows.
@@ -167,6 +218,13 @@ struct ContentView: View {
                 }
             }
             .scrollDismissesKeyboard(.immediately)
+            // Over the bottom of the list, which doesn't move: its last rows
+            // scroll up from behind the section.
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if let panel = engine.panel {
+                    section(panel)
+                }
+            }
             .background(Pal.listBg)
             // The list follows the file that plays next.
             .onChange(of: engine.currentRow) { _, row in
@@ -340,6 +398,13 @@ struct ContentView: View {
             ForEach([PlayOption.autoplayNext, .shufflePlaylist, .loopPlaylist], id: \.self, content: tick)
             line.padding(.vertical, 2)
             ForEach([PlayOption.loop, .crossfadeLoop], id: \.self, content: tick)
+            // The desktop's View › Spectrum, and the file's picture: one or the other.
+            line.padding(.vertical, 2)
+            ForEach(PanelKind.allCases, id: \.self) { kind in
+                PopRow(title: kind.title, ticked: engine.panel == kind) { engine.show(kind) }
+                    .accessibilityIdentifier(kind.rawValue)
+                    .accessibilityValue(engine.panel == kind ? "on" : "off")
+            }
         }
     }
 

@@ -176,6 +176,27 @@ char *totems_sync_place(TotemsSync *s, const char *id, const char *tmp);
 char *totems_sync_finish(TotemsSync *s, TotemsSyncDone *out);
 void totems_sync_free(TotemsSync *s);
 
+// The spectrum analyser (the desktop's View > Spectrum), worked out by
+// totems-core: the app only draws it.
+typedef struct {
+    uint32_t band;  // of 150, evenly spaced in pitch from 30 Hz to 16 kHz
+    float x;        // how far across the plot its box is, 0 to 1
+    float row;      // how many steps lower than the first box it hangs, 0 to 2
+    float hz;
+    char note[8];   // "A-4", "C#5"
+} TotemsCallout;
+
+// The tick. Off costs the audio callback nothing.
+void totems_spectrum_on(Totems *t, int32_t on);
+// One frame at `now` (seconds on a clock that only goes forward). `apart`:
+// the least bands between two callouts that the boxes need (0: the least
+// there is). `curves`: room for 4 * 150 heights, 0 to 1 of the plot: the
+// curve, the peak line, where the curve was a moment ago and a moment before
+// that. `callouts`: room for 3; `*count` how many there are. Returns 1 while
+// the next frame will look different, 0 when it won't (stop asking until
+// the state or the file changes), -1 while the tick is off.
+int32_t totems_spectrum(Totems *t, double now, uint32_t apart, float *curves, TotemsCallout *callouts, uint32_t *count);
+
 // Write four short test sounds into `dir`. Returns how many were written.
 int32_t totems_seed_demo(const char *dir);
 

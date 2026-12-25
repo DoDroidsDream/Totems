@@ -86,7 +86,7 @@ libraries and the Xcode project (full Xcode and XcodeGen needed). Test the inter
 `cargo test --release -p totems-ffi`. One file a job in `ios/ffi/src/`: `lib.rs` (the state, starting
 and stopping, what the app asks), `c.rs` (the C functions), `lookout.rs` (finding what was copied
 in), `playback.rs` (results, ticks, what plays next), `playlists.rs`, `sync.rs` (Phone Sync),
-`demo.rs` (the four test sounds), `tests.rs`. The formats are the core's, all of symphonia's:
+`panel.rs` (the section above the waveform), `demo.rs` (the four test sounds), `tests.rs`. The formats are the core's, all of symphonia's:
 `a_flac_plays` has macOS's encoder write a FLAC from a demo sound and finds the WAV's length and
 peaks in it.
 
@@ -114,6 +114,28 @@ peaks in it.
   to" or "Add 3 to", the playlists, "New…", "All N Results…", and in a playlist view Remove, Move
   Up, Move Down, Undo Remove); `≡` (the Playback menu's ticks, kept between runs); the status bar (counts,
   notices with Undo, and on the right the ticks that count for this list).
+- **The section above the waveform** (`Panel.swift`, `ios/ffi/src/panel.rs`). [Liam, 2026-12-26,
+  from mock-ups] Two ticks at the foot of `≡`, Spectrum and Album Artwork: one or the other, never
+  both, kept between runs. The ticked one is a section over the bottom of the list
+  (`safeAreaInset`: the list scrolls clear of it and neither the list nor the waveform moves),
+  from screen edge to screen edge, with a black line along its top and the waveform's own line
+  under it. Its top edge is dragged like the waveform's: 200 points to start with, 90 at least,
+  never so tall that the list has fewer than three rows.
+  - **Spectrum is the desktop's analyser, drawn again and worked out once.** `totems_spectrum`
+    is `spectrum::Spectrum::step` and what it holds (the curve, the peak line, the two traces, up
+    to three callouts with their notes); `SpectrumView` is the desktop's `paint` in a SwiftUI
+    `Canvas` with the same sizes, scaled by the same rule from the section's height. `apart` is
+    worked out from the section's width as on the desktop (30 bands at 390 points wide and 200
+    high, where the desktop's least is 20). The tick is `Tap::set_on`: unticked, the audio
+    callback pays nothing. A `CADisplayLink` asks for frames only while `step` says the next one
+    differs, so an idle analyser draws nothing; a change of state or file (`tick`) starts it
+    again, and the app leaving the front stops it. The frames are an object of their own
+    (`SpectrumFeed`), so the list and the waveform are not drawn again with each. Idle is the
+    line along the foot; the desktop's hint "Runs while a sound plays" is left out (Liam's rule
+    against explaining text; open to him).
+  - Measured on a Mac (M-series), `bench_spectrum_frame`: one frame through the C interface
+    while a sound plays, called 60 times a second, median 96 µs, p99 1.2 ms (the PC's figure for
+    `step` alone in a tight loop: 21 µs). Not measured: on a phone, and the drawing.
 - **Not the desktop's, decided here (2026-12-25) and open to Liam:** Next and Previous follow
   Loop Playlist round the ends and Shuffle Playlist's order (Previous goes back through what
   played); playlists are in `Documents/Playlists`; `UIBackgroundModes: audio`, so Autoplay Next
@@ -208,7 +230,7 @@ Not checked: whether a cable copy (Finder, Apple Devices) keeps the Unicode form
 accents; if it doesn't, a playlist's line no longer finds that file.
 The UI tests (`ios/TotemsProofUITests`: search and transport, Autoplay Next also from the home
 screen, playlists with Loop Playlist and Shuffle Playlist, ticking several files, the list
-scrolling, a long MP3, the waveform's height, a tree written by `export::run`, changing to another PC if two serve (`TEST_RUNNER_SYNC_PC`, `_SYNC_OTHER`, `_SYNC_OTHER_CODE`), pairing and a whole sync with a PC if one serves and
+scrolling, a long MP3, the waveform's height, the section above the waveform (one or the other, its height, a 440 Hz tone called out as A-4 over the curve), a tree written by `export::run`, changing to another PC if two serve (`TEST_RUNNER_SYNC_PC`, `_SYNC_OTHER`, `_SYNC_OTHER_CODE`), pairing and a whole sync with a PC if one serves and
 `TEST_RUNNER_SYNC_CODE` gives its code, with `TEST_RUNNER_SYNC_SLOW=1` also progress and Stop) run in a folder and with
 settings of their own: `xcodebuild test -project ios/TotemsProof.xcodeproj -scheme TotemsProof
 -destination 'platform=iOS Simulator,name=iPhone 17' CODE_SIGNING_ALLOWED=NO`.

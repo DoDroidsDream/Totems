@@ -13,11 +13,13 @@
 //! `c.rs` is the C interface to it; `lookout.rs` finds what was copied in;
 //! `playback.rs` is the results, the ticks and what plays next;
 //! `playlists.rs` the playlist commands; `sync.rs` Phone Sync's C interface;
+//! `panel.rs` the analyser's frames for the section above the waveform;
 //! `demo.rs` the four test sounds.
 
 mod c;
 mod demo;
 mod lookout;
+mod panel;
 mod playback;
 mod playlists;
 mod sync;
@@ -26,6 +28,7 @@ mod tests;
 
 pub use c::*;
 pub use demo::seed_demo;
+pub use panel::*;
 pub use sync::*;
 
 use lookout::*;
@@ -128,6 +131,8 @@ struct Inner {
     undo: Vec<Vec<Removed>>,
     /// For the status bar: (an error, the words).
     notice: Option<(bool, String)>,
+    /// The analyser, while its tick is on (`totems_spectrum_on`).
+    spectrum: Option<totems_core::spectrum::Spectrum>,
 }
 
 /// What `totems_wave` found.
@@ -235,6 +240,7 @@ pub fn start(root: &Path) -> Totems {
         pl_gen: 0,
         undo: Vec::new(),
         notice: None,
+        spectrum: None,
     };
     inner.reload_playlists();
     let lists = inner.pls.dir.clone();

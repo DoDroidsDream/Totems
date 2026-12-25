@@ -1,4 +1,5 @@
 import Foundation
+import QuartzCore
 #if os(iOS)
 import AVFAudio
 #endif
@@ -70,6 +71,14 @@ final class Engine: ObservableObject {
     @Published var waveFilled = 0
     @Published var waveFailed = false
     @Published var options: Set<PlayOption> = []
+    /// The selected file's picture, while Album Artwork is ticked and the
+    /// file has one.
+    @Published var artwork: CGImage?
+    /// The section over the bottom of the list, if one is ticked.
+    @Published private(set) var panel: PanelKind?
+    /// The analyser's frames, while Spectrum is ticked: its own object, so
+    /// that only the analyser is drawn again 60 times a second.
+    let feed = SpectrumFeed()
     /// The rows of `hits` that are ticked, to go into a playlist (or out of
     /// one) together. `status.selected` counts every ticked file, also ones
     /// of other searches.
@@ -96,6 +105,9 @@ final class Engine: ObservableObject {
     private var seq: UInt32 = 0
     private var waveDone = true
     private let searchQueue = DispatchQueue(label: "search")
+    private let frames = FrameLink()
+    private var curves = [Float](repeating: 0, count: 4 * SpectrumFrame.bands)
+    private var inFront = true
 
     /// `root`: the folder to index. On a phone: the app's Documents folder.
     /// `settings`: where the Playback ticks are kept between runs.
@@ -122,9 +134,15 @@ final class Engine: ObservableObject {
             options.insert(option)
             totems_set_option(core, option.rawValue, 1)
         }
+        panel = settings.string(forKey: "panel").flatMap(PanelKind.init)
+        frames.each = { [weak self] in self?.frame() }
+        if panel == .spectrum {
+            totems_spectrum_on(core, 1)
+        }
     }
 
     deinit {
+        frames.run(false)
         timer?.invalidate()
         totems_free(core)
     }
@@ -162,6 +180,10 @@ final class Engine: ObservableObject {
         }
         if s.shown != old.shown {
             readShown()
+        }
+        // The analyser stops asking when nothing moves: this starts it again.
+        if panel == .spectrum, s.state != old.state || s.loading != old.loading || s.shown != old.shown {
+            frames.run(inFront)
         }
         if s.selection != old.selection {
             readTicked()
@@ -392,5 +414,46 @@ final class Engine: ObservableObject {
     /// for files and playlists that were copied in.
     func front(_ on: Bool) {
         totems_front(core, on ? 1 : 0)
+        inFront = on
+        frames.run(on && panel == .spectrum)
+    }
+
+    // The section above the waveform.
+
+    /// Tick one and the other is unticked; tick it again and it is gone.
+    func show(_ kind: PanelKind) {
+        panel = panel == kind ? nil : kind
+        settings.set(panel?.rawValue, forKey: "panel")
+        totems_spectrum_on(core, panel == .spectrum ? 1 : 0)
+        feed.frame = nil
+        frames.run(inFront && panel == .spectrum)
+    }
+
+    /// One frame of the analyser, from totems-core. When it says the next
+    /// one would look the same, no more are asked for (`tick` starts them
+    /// again): idle costs nothing, as on the desktop.
+    private func frame() {
+        var callouts = [TotemsCallout](repeating: TotemsCallout(), count: 3)
+        var count: UInt32 = 0
+        let apart = UInt32(SpectrumView.apart(width: feed.size.width, height: feed.size.height))
+        let moving = totems_spectrum(core, CACurrentMediaTime(), apart, &curves, &callouts, &count)
+        guard moving >= 0 else { return frames.run(false) }
+        let n = SpectrumFrame.bands
+        func curve(_ i: Int) -> [CGFloat] { curves[i * n..<(i + 1) * n].map { CGFloat($0) } }
+        let live = curve(0)
+        // Nothing to show: the line along the foot.
+        let next: SpectrumFrame? = (live.max() ?? 0) <= 0 ? nil : SpectrumFrame(
+            live: live, held: curve(1), traces: [curve(2), curve(3)],
+            callouts: callouts.prefix(Int(count)).map { c in
+                let note = withUnsafeBytes(of: c.note) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+                let hz = c.hz < 999.5 ? String(format: "%.0f Hz", c.hz) : String(format: "%.1fk Hz", c.hz / 1000)
+                return SpectrumFrame.Callout(band: Int(c.band), x: CGFloat(c.x), row: CGFloat(c.row), hz: hz, note: note)
+            })
+        if next != nil || feed.frame != nil {
+            feed.frame = next
+        }
+        if moving == 0 {
+            frames.run(false)
+        }
     }
 }

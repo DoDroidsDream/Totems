@@ -433,6 +433,74 @@ final class TotemsProofUITests: XCTestCase {
         XCTAssertEqual(wave.frame.height, 32, accuracy: 1, "the height was not kept")
     }
 
+    /// Spectrum and Album Artwork: two ticks in the menu, one or the other.
+    /// The ticked one is a section over the bottom of the list, above the
+    /// waveform, which it leaves alone; its top edge is dragged, and both
+    /// the tick and the height are kept for the next launch.
+    func testTheSectionAboveTheWaveform() {
+        start()
+        let wave = app.otherElements["waveform"]
+        let (art, spectrum) = (app.otherElements["panel-artwork"], app.otherElements["panel-spectrum"])
+        let waveWas = wave.frame
+        let listWas = app.scrollViews.firstMatch.frame
+        XCTAssertFalse(art.exists || spectrum.exists, "a section with nothing ticked")
+        pick("playback", "Album Artwork")
+        XCTAssertEqual(app.buttons["artwork"].value as? String, "on")
+        closePopOut()
+        XCTAssert(art.waitForExistence(timeout: 3))
+        XCTAssertEqual(art.frame.height, 200, accuracy: 1)
+        XCTAssertEqual(art.frame.width, waveWas.width, accuracy: 1, "from edge to edge")
+        XCTAssertEqual(art.frame.maxY, waveWas.minY, accuracy: 2, "it stands on the waveform's top line")
+        XCTAssertEqual(wave.frame, waveWas, "the waveform moved")
+        XCTAssertEqual(app.scrollViews.firstMatch.frame, listWas, "the list moved")
+        // The demo sounds have no picture: the section is there, empty.
+        XCTAssertFalse(app.images["picture"].exists)
+        shot("36-artwork-none")
+        // One or the other.
+        pick("playback", "Spectrum")
+        XCTAssertEqual(app.buttons["spectrum"].value as? String, "on")
+        XCTAssertEqual(app.buttons["artwork"].value as? String, "off")
+        closePopOut()
+        XCTAssert(spectrum.waitForExistence(timeout: 3))
+        XCTAssertFalse(art.exists, "both at once")
+        let curve = app.otherElements["spectrum-curve"]
+        XCTAssertEqual(curve.value as? String, "idle")
+        shot("37-spectrum-idle")
+        // A 440 Hz tone that loops: its note is called out; stopped, the
+        // curve falls back to nothing.
+        app.buttons["playback"].tap()
+        app.buttons["loop"].tap()
+        closePopOut()
+        row("Tone 440.wav").tap()
+        wait("the tone's note over the curve", within: 10) { (curve.value as? String) == "live A-4" }
+        shot("38-spectrum-tone")
+        app.buttons["stop"].tap()
+        wait("idle again once stopped", within: 10) { (curve.value as? String) == "idle" }
+        app.buttons["playback"].tap()
+        app.buttons["loop"].tap()
+        closePopOut()
+        // Its top edge is dragged; the list under it still plays.
+        var grip = app.otherElements["panel-edge"].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        grip.press(forDuration: 0.1, thenDragTo: grip.withOffset(CGVector(dx: 0, dy: -100)))
+        wait("the section taller by the drag") { abs(spectrum.frame.height - 300) < 16 }
+        XCTAssertEqual(wave.frame, waveWas, "the waveform moved")
+        row("Sweep Up.wav").tap()
+        wait("playing above the section") { self.player.state == 1 }
+        app.buttons["stop"].tap()
+        grip = app.otherElements["panel-edge"].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        grip.press(forDuration: 0.1, thenDragTo: grip.withOffset(CGVector(dx: 0, dy: 700)))
+        wait("no lower than the desktop's least") { abs(spectrum.frame.height - 90) < 1 }
+        app.terminate()
+        app.launchEnvironment["TOTEMS_TEST_RESET"] = nil
+        app.launch()
+        XCTAssert(spectrum.waitForExistence(timeout: 15), "the tick was not kept")
+        XCTAssertEqual(spectrum.frame.height, 90, accuracy: 1, "the height was not kept")
+        // Unticked: gone.
+        pick("playback", "Spectrum")
+        closePopOut()
+        wait("the section gone") { !spectrum.exists }
+    }
+
     /// A tree written by the PC's exporter (File › Export for Phone), if one
     /// is in the app's tmp/PhoneExport/Documents: its playlists are listed
     /// and its files play, one after the other.

@@ -342,6 +342,79 @@ fn a_sync_through_the_c_interface() {
 
 /// The whole of the proof app, through the C interface: index a folder,
 /// search it, play a result. With no sound card the playing part is skipped.
+/// The Spectrum tick: off, there are no frames. On, a 440 Hz tone that plays
+/// is the curve's highest point, with a callout that names it; the peak
+/// line is never under the curve.
+#[test]
+fn the_analyser_through_the_c_interface() {
+    let (dir, t, sound) = rig("spectrum");
+    let (mut curves, mut callouts, mut count) = ([0f32; 600], [TotemsCallout::default(); 3], 0u32);
+    let since = Instant::now();
+    let frame = |curves: &mut [f32; 600], callouts: &mut [TotemsCallout; 3], count: &mut u32| unsafe {
+        totems_spectrum(t, since.elapsed().as_secs_f64(), 0, curves.as_mut_ptr(), callouts.as_mut_ptr(), count)
+    };
+    assert_eq!(frame(&mut curves, &mut callouts, &mut count), -1, "frames with the tick off");
+    unsafe { totems_spectrum_on(t, 1) };
+    assert_eq!(frame(&mut curves, &mut callouts, &mut count), 0, "nothing plays: nothing moves");
+    assert!(curves.iter().all(|v| *v == 0.0) && count == 0);
+    if !sound {
+        return done(&dir, t);
+    }
+    let (seq, _, _) = search(t, "tone");
+    unsafe { totems_set_option(t, 3, 1) };
+    assert_eq!(unsafe { totems_play(t, seq, 0) }, 1);
+    let band = (totems_core::spectrum::across(440.0) * 149.0).round() as usize;
+    wait("the tone in the curve, with its callout", Duration::from_secs(8), || {
+        poll(t);
+        let moving = frame(&mut curves, &mut callouts, &mut count);
+        let top = curves[..150].iter().copied().fold(0f32, f32::max);
+        moving == 1 && count == 1 && top > 0.2 && curves[..150].iter().position(|v| *v == top).is_some_and(|b| b.abs_diff(band) <= 2)
+    });
+    let note: String = callouts[0].note.iter().take_while(|c| **c != 0).map(|c| *c as u8 as char).collect();
+    assert_eq!(note, "A-4");
+    assert!((callouts[0].hz / 440.0 - 1.0).abs() < 0.01 && callouts[0].band.abs_diff(band as u32) <= 2, "{:?}", callouts[0]);
+    assert!((0..150).all(|b| curves[150 + b] >= curves[b] - 1e-4), "the peak line under the curve");
+    unsafe { totems_spectrum_on(t, 0) };
+    assert_eq!(frame(&mut curves, &mut callouts, &mut count), -1);
+    unsafe { totems_stop(t) };
+    done(&dir, t);
+}
+
+/// What one frame of the analyser costs through the C interface while a
+/// sound plays: `cargo test --release -p totems-ffi bench_spectrum_frame --
+/// --ignored --nocapture`.
+#[test]
+#[ignore]
+fn bench_spectrum_frame() {
+    let (dir, t, sound) = rig("spectrum-bench");
+    if !sound {
+        return done(&dir, t);
+    }
+    let (seq, _, _) = search(t, "sweep");
+    unsafe {
+        totems_set_option(t, 3, 1);
+        totems_spectrum_on(t, 1);
+        assert_eq!(totems_play(t, seq, 0), 1);
+    }
+    let (mut curves, mut callouts, mut count) = ([0f32; 600], [TotemsCallout::default(); 3], 0u32);
+    let since = Instant::now();
+    let mut took = Vec::new();
+    while took.len() < 600 {
+        std::thread::sleep(Duration::from_micros(16_667));
+        poll(t);
+        let a = Instant::now();
+        let moving = unsafe { totems_spectrum(t, since.elapsed().as_secs_f64(), 30, curves.as_mut_ptr(), callouts.as_mut_ptr(), &mut count) };
+        if moving == 1 {
+            took.push(a.elapsed().as_secs_f64() * 1e6);
+        }
+        assert!(since.elapsed() < Duration::from_secs(60), "the analyser never ran");
+    }
+    took.sort_by(f64::total_cmp);
+    println!("one frame at 60 a second, 600 frames: median {:.1} µs, p99 {:.1} µs, most {:.1} µs", took[300], took[594], took[599]);
+    unsafe { totems_stop(t) };
+    done(&dir, t);
+}
+
 /// FLAC goes through the same engine: macOS's encoder writes one from a
 /// demo sound, and it plays with the WAV's length and the WAV's peaks (it
 /// is lossless). Not checked where there is no `afconvert`.
