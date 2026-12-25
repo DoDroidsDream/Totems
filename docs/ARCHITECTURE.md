@@ -29,7 +29,8 @@ switches the feature on as a dev-dependency only, so the shipped build never has
 | `core/src/index.rs` | In-memory database: columnar, name-sorted entries; rank tables; cache file (`TOTEMIX7`); filesystem scan (parallel `std::fs::read_dir` walk on rayon; each folder listed once, size/mtime taken from the listing, free on Windows, never a per-file stat) |
 | `core/src/indexer.rs` | Index lifecycle: cache load → background rescan → live updates via `notify`, batched and debounced |
 | `core/src/query.rs` | Query language (lexer, parser, AST) and the parallel search engine |
-| `core/src/decode.rs` | `Source`: symphonia wrapper: open, decode to interleaved f32, sample-accurate seek (each buffer starts at `pts + trim_start`; audio is dropped up to the target across packets; see "Seeking" below). Files symphonia refuses or opens with no length get a second try: MP3 inside WAV (tag 0x55/0x50) through a window on the data chunk, and RF64/BW64, sizes of 0 / 0xFFFFFFFF or more than the file holds through a patched header (`wav_repair`). A header claiming over 256 channels or 2^20 frames a packet is refused before there's a decoder to make room for it |
+| `core/src/decode.rs` | `Source`: symphonia wrapper: open, decode to interleaved f32, sample-accurate seek (each buffer starts at `pts + trim_start`; audio is dropped up to the target across packets; see "Seeking" below). Files symphonia refuses or opens with no length get a second try: MP3 inside WAV (tag 0x55/0x50) through a window on the data chunk, and RF64/BW64, sizes of 0 / 0xFFFFFFFF or more than the file holds through a patched header (`wav_repair`). A header claiming over 256 channels or 2^20 frames a packet is refused before there's a decoder to make room for it. A cover in the file is kept out of the open (`artwork.rs`) |
+| `core/src/artwork.rs` | The cover inside an audio file: where it is (`walk`: ID3v2 tags, FLAC picture blocks, an MP4's `covr`), so that `decode` opens the file without symphonia reading it, and `artwork(path)`, the picture itself for whoever shows it. See "Covers in files" |
 | `core/src/dsp.rs` | Channel mapping/downmix and the streaming Kaiser-windowed sinc resampler |
 | `core/src/player.rs` | Preview engine: decoder thread, lock-free ring buffer, markers, audio callback, volume/clip |
 | `core/src/workers.rs` | Background header probes (Length column) and waveform peak computation |
@@ -738,6 +739,43 @@ has been new audio since the last one.
   that much shorter, on a whole row. Nothing is laid out behind the analyser, no click or wheel
   can reach a row there, and every row scrolls into view.
 
+## Covers in files (`core/src/artwork.rs`)
+
+symphonia 0.6.1 reads every picture it meets while it opens a file, and keeps it for as long as
+the file is open. `MetadataOptions::limit_visual_bytes` is declared and never looked at (its
+readers say "TODO: Apply a limit"), so the 0 that `decode::probe` sets does nothing. A cover of
+6.5 MB made an open take 2.4–3.9 ms instead of 0.1–0.25 ms and held 6.6 MB: paid by the player,
+by the waveform and by the header probe of every visible row.
+
+- **A cover is not read with the audio.** `Source::open_with` asks `artwork::walk` where the
+  pictures are and opens the file through `Window` with them out of sight: from behind the ID3v2
+  tags at the start if one of them holds a picture, with a FLAC picture block's type patched to
+  padding, and with an MP4's `covr` atom renamed to a name symphonia doesn't know (`xpic`; "free"
+  it would read as a tag). symphonia passes over those two with a seek when they are over 128 KB,
+  twice its buffer. If the file doesn't open that way, it is opened as it is.
+- **Only where a picture can be:** the walk runs for the extensions in `artwork::may_hold` (MP3,
+  AAC, FLAC and the MP4 kinds). Any other file is opened exactly as before, without a read more.
+  For those extensions it costs one read of 4 KB, and one more past each picture.
+- **Nothing else changes.** The same `Info` and the same samples, from the start and after a
+  seek, as with the cover read: `a_file_plays_the_same_with_its_cover_out_of_sight` (ffmpeg's
+  FLAC, MP3 with ID3v2.3 and with 2.4, M4A). Totems reads no tags, so a tag left out isn't missed.
+- **`decode::artwork(path)`** gives the front cover if the file says which picture is one, else
+  its first picture, as stored, with its kind told from the bytes (JPEG, PNG, GIF, WebP or BMP;
+  anything else is None) and 32 MiB at most. It reads the picture from its place, without
+  symphonia. It reads the file, so it isn't for a UI thread.
+- **Left to symphonia**, which reads them with the file as before and is asked by `artwork`: a
+  picture in Ogg or Opus (it is inside a comment packet), a Matroska attachment, an APE tag, and
+  an ID3v2 tag that is unsynchronised as a whole. An APIC frame that is compressed, encrypted or
+  unsynchronised is hidden from the open and read by symphonia for `artwork`.
+- **A file can lie.** Every size is checked against the file and against what it is in, every
+  list ends after 4,096 entries, and nothing is allocated from a claimed size but the picture
+  itself, under its cap. `a_broken_file_does_no_harm` cuts five files at every length and sets
+  each of their bytes to five values.
+- Not checked: a network drive; an MP3 with a cover and no Xing header (symphonia guesses its
+  length from the bytes it is given, which now leave the tag out).
+- The desktop shows no artwork. [Liam 2026-12-26] asked for it on the phone, in a section of its
+  own above the waveform, one or the other with the analyser; nothing is decided for the desktop.
+
 ## Performance budgets (measured; don't regress without a reason)
 
 Measured on 4 cores in Linux CI; Windows desktops are typically faster. Rows marked
@@ -764,6 +802,7 @@ Measured on 4 cores in Linux CI; Windows desktops are typically faster. Rows mar
 | Scan 200k files / 32k dirs (warm) | ≈ 100 ms | `TOTEMS_SCAN=/ cargo test --release scan_root -- --ignored --nocapture` |
 | Scan 79k audio files / 3.3k dirs (warm, Windows, SATA SSD) | ≈ 17 ms (was 45 ms with jwalk + re-list) | `TOTEMS_SCAN='F:\Samples' cargo test --release scan_root -- --ignored --nocapture` |
 | Open to first decoded audio | ≤ 3 ms (real files, warm: WAV 0.07 ms, FLAC 0.2 ms, MP3 0.09 ms median) | `TOTEMS_AUDIO_LIST=files.txt cargo test --release bench_open_first -- --ignored --nocapture` |
+| Open of a file with a cover inside (a 6.5 MB JPEG) | as without one: FLAC 0.14–0.20 ms, MP3 0.08–0.12, M4A 0.32 (with the cover read, as before 2026-12-26: 3.6–4.3, 4.6–6.1 and 3.0–4.2 ms, and 6.6 MB held while the file is open). `decode::artwork` gives that cover in 1.7–3.1 ms, and says there is none in 0.12–0.19 ms. Ryzen 9 5950X, files in the temp folder, 2026-12-26 | `cargo test --release bench_cover -- --ignored --nocapture` (needs ffmpeg) |
 | Keypress to sound | 1 device buffer (~10 ms); never a gap after a switch, rendered in real time | `switching_is_click_free_and_immediate`, `a_switch_never_starves_the_new_sound`, `rapid_switching_never_clicks` |
 | Seek to first audio, warm | WAV 0.01 ms, FLAC 0.07–0.12 ms, MP3 median 0.34 ms (0.05 with symphonia's own lead-in, too short to be right), 95 % below 0.9 ms; WebM / MKA 0.3–5 ms; one-hour files: MP3 0.3–4.5 ms, with no Xing header up to 7.6 ms, ADPCM up to 38 ms | `TOTEMS_AUDIO_LIST=files.txt cargo test --release bench_seek -- --ignored --nocapture` (also checks the samples) |
 | Zoomed waveform, long files, up to ≈ 35 times | no close-up needed (was 28–326 ms of decoding for each new view); the UI's share of a frame is the same at 2.5 times and up to 20 µs more at 5 | `cargo test --release bench_zoomed_frame -- --ignored --nocapture` |

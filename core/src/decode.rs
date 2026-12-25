@@ -1,6 +1,9 @@
 //! Thin wrapper over symphonia: open any supported file, decode packets to
 //! interleaved f32, seek sample-accurately.
 
+pub use crate::artwork::{Picture, artwork};
+use crate::artwork::{self, Walk};
+use std::io::Seek;
 use std::path::{Path, PathBuf};
 use symphonia::core::audio::Channels;
 use symphonia::core::codecs::audio::well_known::{CODEC_ID_PCM_ALAW, CODEC_ID_PCM_F32LE, CODEC_ID_PCM_F64LE, CODEC_ID_PCM_MULAW};
@@ -147,8 +150,10 @@ fn rate_ok(rate: u32) -> bool {
     (MIN_RATE..=MAX_RATE).contains(&rate)
 }
 
-fn probe(src: Box<dyn MediaSource>, hint: &Hint) -> Result<Box<dyn FormatReader>, OpenError> {
+pub(crate) fn probe(src: Box<dyn MediaSource>, hint: &Hint) -> Result<Box<dyn FormatReader>, OpenError> {
     let mss = MediaSourceStream::new(src, MediaSourceStreamOptions { buffer_len: 64 * 1024 });
+    // symphonia 0.6.1 doesn't look at either limit: a picture in the file is
+    // read with it unless `Source::open_with` keeps it out of sight.
     let mut meta = MetadataOptions::default();
     meta.limit_tag_bytes = Limit::Maximum(256 * 1024);
     meta.limit_visual_bytes = Limit::Maximum(0);
@@ -160,7 +165,7 @@ fn probe(src: Box<dyn MediaSource>, hint: &Hint) -> Result<Box<dyn FormatReader>
 }
 
 /// Read `buf.len()` bytes at `at` without moving a shared file cursor.
-fn read_at(file: &std::fs::File, buf: &mut [u8], at: u64) -> std::io::Result<usize> {
+pub(crate) fn read_at(file: &std::fs::File, buf: &mut [u8], at: u64) -> std::io::Result<usize> {
     #[cfg(windows)]
     return std::os::windows::fs::FileExt::seek_read(file, buf, at);
     #[cfg(unix)]
@@ -333,18 +338,51 @@ impl Source {
 
     /// `open`, saying whether another try could do better.
     pub fn try_open(path: &Path) -> Result<Source, OpenError> {
-        let file = std::fs::File::open(path)?;
+        Self::open_with(path, true)
+    }
+
+    /// `try_open`. `hide_pictures`: false lets symphonia read the file's
+    /// pictures with it, as it does by itself: for the tests of what hiding
+    /// them changes, which is nothing else.
+    pub(crate) fn open_with(path: &Path, hide_pictures: bool) -> Result<Source, OpenError> {
+        let mut file = std::fs::File::open(path)?;
         let file_len = file.metadata()?.len();
         let mut hint = Hint::new();
-        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        let ext = path.extension().and_then(|e| e.to_str());
+        if let Some(ext) = ext {
             hint.with_extension(ext);
         }
-        let first = probe(Box::new(file), &hint);
         // The checks below and their readers get handles of their own: on
         // Windows a cloned handle shares one file cursor, so their reads
         // would move the first reader's position (a lengthless FLAC then
         // repeated audio, a piped Matroska decoded to silence).
         let own = || std::fs::File::open(path);
+        // A cover in the file isn't read with it (`artwork.rs`): the file is
+        // read from behind an ID3v2 tag that holds one, and with a FLAC's or
+        // an MP4's marked as something to pass over. Should that not open,
+        // the file as it is. Only where a picture can be: any other kind of
+        // file is opened without a read more.
+        let walked = hide_pictures && ext.is_some_and(artwork::may_hold);
+        let pictures = walked.then(|| artwork::walk(&file, file_len)).filter(Walk::hides);
+        let mut window = None;
+        let first = match pictures {
+            Some(Walk { skip, patches, .. }) => {
+                let patches = patches.into_iter().map(|(at, bytes)| (at - skip, bytes)).collect();
+                match probe(Box::new(Window::new(file, skip, file_len - skip, patches)), &hint) {
+                    Ok(format) => {
+                        window = (skip > 0).then_some((skip, file_len - skip));
+                        Ok(format)
+                    }
+                    Err(_) => probe(Box::new(own()?), &hint),
+                }
+            }
+            None => {
+                if walked {
+                    file.rewind()?; // the walk's reads move the cursor on Windows
+                }
+                probe(Box::new(file), &hint)
+            }
+        };
         // Opened, but with no length (or none) it may be a WAV with an
         // unfinished header that `wav_repair` can fix.
         let lengthless = first.as_ref().is_ok_and(|f| {
@@ -368,7 +406,6 @@ impl Source {
             });
             f.format_info().short_name == "wave" && claimed.is_some_and(|c| c + 44 > file_len as u128)
         });
-        let mut window = None;
         let format = match first {
             Ok(f) if !lengthless && !overlong => f,
             first => {
@@ -472,6 +509,19 @@ impl Source {
             at: 0.0,
             link_start: 0.0,
         })
+    }
+
+    /// How many pictures symphonia read with the file and is keeping.
+    #[cfg(test)]
+    pub(crate) fn pictures_held(&mut self) -> usize {
+        let mut meta = self.format.metadata();
+        let mut held = 0;
+        loop {
+            held += meta.current().map_or(0, |r| r.media.visuals.len() + r.per_track.iter().map(|t| t.metadata.visuals.len()).sum::<usize>());
+            if meta.pop().is_none() {
+                return held;
+            }
+        }
     }
 
     /// Decode the next chunk into `out` (cleared first). Returns the channel
