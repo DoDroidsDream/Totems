@@ -180,12 +180,21 @@ in), `playback.rs` (results, ticks, what plays next), `playlists.rs`, `sync.rs` 
     rest at the next sync, and the proxy killed in the middle (`TEST_RUNNER_SYNC_GONE=1`). `a_sync_through_the_c_interface` (ffi) covers what a UI test can't
     reach: a file the PC can't read, a playlist changed on the phone, a file sync never wrote
     left alone, a file of the wrong size refused.
-  - Not checked: anything on a real phone (the local-network question and its refusal, the
-    Keychain, `Authorization` through `URLSession`, Wi-Fi speeds, whether the screen stays on),
-    a sync from the real Windows server, more files than a handful, a full disk. The
-    simulator's file system ignores case where the phone's doesn't.
+  - **On a real phone** (Liam's iPhone 12 Pro, which reports iOS 27.3.1; built with Xcode 26.6
+    and a free Personal Team, 2026-12-26): the app runs; of the UI tests the four that need no
+    files or server pass on the device (search and transport, Autoplay Next, playlists, ticking
+    several; 120 s); the layout is the simulator's at 1170×2532. Its first sync, by his own
+    hand over Wi-Fi against `sync_serve` on the Mac: iOS's local-network question answered
+    Allow, the server found by Bonjour, paired by code (so the Keychain and `Authorization`
+    through `URLSession` work), five files of 81,655,718 bytes fetched, and the server was told
+    new 5, removed 0, failed 0, all within 6 s of pairing.
+  - Not checked: the local-network question refused, whether the screen stays on through a long
+    sync, a sync from the real Windows server, more files than a handful, a full disk, a name
+    that differs by case alone (the simulator's file system ignores case, the phone's doesn't).
+    An app signed by a free team stops opening after 7 days and is installed again by cable.
 
-Found on 2026-12-25, on a Mac and in the iPhone simulator (iOS 26.5); nothing has run on a phone.
+Found on 2026-12-25, on a Mac and in the iPhone simulator (iOS 26.5); what has run on a phone
+since is said where it was checked.
 Not checked: whether a cable copy (Finder, Apple Devices) keeps the Unicode form of a name with
 accents; if it doesn't, a playlist's line no longer finds that file.
 The UI tests (`ios/TotemsProofUITests`: search and transport, Autoplay Next also from the home
