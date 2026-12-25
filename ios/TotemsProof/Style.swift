@@ -68,15 +68,17 @@ struct TransportIcon: Shape {
         case .loopPlaylist:
             // Round and round: a square-cornered ring, an arrowhead going
             // right on its top side and one going left on its bottom side.
-            let ring = CGRect(x: cx - 9, y: cy - 6, width: 18, height: 12)
+            let ring = CGRect(x: cx - 9, y: top, width: 18, height: h)
             p.addRect(CGRect(x: ring.minX, y: ring.minY, width: ring.width, height: 2))
             p.addRect(CGRect(x: ring.minX, y: ring.maxY - 2, width: ring.width, height: 2))
             p.addRect(CGRect(x: ring.minX, y: ring.minY, width: 2, height: ring.height))
             p.addRect(CGRect(x: ring.maxX - 2, y: ring.minY, width: 2, height: ring.height))
             for (side, way) in [(ring.minY + 1, CGFloat(1)), (ring.maxY - 1, CGFloat(-1))] {
-                p.move(to: CGPoint(x: cx - 1 * way, y: side - 3))
+                // Both drawn the same way round as the ring's sides: the other
+                // way round, the fill leaves a hole where the two overlap.
+                p.move(to: CGPoint(x: cx - 1 * way, y: side - 3 * way))
                 p.addLine(to: CGPoint(x: cx + 4 * way, y: side))
-                p.addLine(to: CGPoint(x: cx - 1 * way, y: side + 3))
+                p.addLine(to: CGPoint(x: cx - 1 * way, y: side + 3 * way))
                 p.closeSubpath()
             }
         case .add:
