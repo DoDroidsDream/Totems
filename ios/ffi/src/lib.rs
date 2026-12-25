@@ -14,7 +14,7 @@
 //! `playback.rs` is the results, the ticks and what plays next;
 //! `playlists.rs` the playlist commands; `sync.rs` Phone Sync's C interface;
 //! `panel.rs` the analyser's frames and the picture for the section above
-//! the waveform;
+//! the waveform; `watch.rs` naming a stall;
 //! `demo.rs` the four test sounds.
 
 mod c;
@@ -24,6 +24,7 @@ mod panel;
 mod playback;
 mod playlists;
 mod sync;
+mod watch;
 #[cfg(test)]
 mod tests;
 
@@ -31,6 +32,7 @@ pub use c::*;
 pub use demo::seed_demo;
 pub use panel::*;
 pub use sync::*;
+pub use watch::totems_watch;
 
 use lookout::*;
 use std::collections::HashSet;
@@ -61,6 +63,9 @@ pub struct Totems {
     inner: Mutex<Inner>,
     lookout: Arc<Lookout>,
     looking: Option<JoinHandle<()>>,
+    /// For `totems_watch`: where the engine is, and the thread that reads it.
+    watch: Arc<watch::Watch>,
+    watching: Mutex<Option<JoinHandle<()>>>,
 }
 
 /// The Playback menu's ticks (`totems_set_option`).
@@ -249,14 +254,16 @@ pub fn start(root: &Path) -> Totems {
     let lookout = Arc::new(Lookout { front: AtomicBool::new(true), stop: AtomicBool::new(false), playlists: AtomicBool::new(false) });
     let (root, ix, me) = (root.to_path_buf(), indexer.clone(), lookout.clone());
     let looking = std::thread::Builder::new().name("lookout".into()).spawn(move || look_out(root, lists, since, ix, me)).ok();
-    Totems { indexer, waves: Waves::new(quiet), inner: Mutex::new(inner), lookout, looking }
+    Totems { indexer, waves: Waves::new(quiet), inner: Mutex::new(inner), lookout, looking, watch: Arc::new(watch::Watch::new()), watching: Mutex::new(None) }
 }
 
 impl Drop for Totems {
     /// Wait for the playlists that are still to be saved, 3 s at most.
     fn drop(&mut self) {
         self.lookout.stop.store(true, SeqCst);
-        if let Some(t) = self.looking.take() {
+        self.watch.stop.store(true, SeqCst);
+        let watching = self.watching.lock().unwrap_or_else(|e| e.into_inner()).take();
+        for t in self.looking.take().into_iter().chain(watching) {
             t.thread().unpark();
             let _ = t.join();
         }
@@ -279,19 +286,29 @@ fn lines(ix: &Index, rows: &[u32]) -> String {
 }
 
 impl Totems {
+    /// The engine's lock; who took it last is kept for `totems_watch`.
+    #[track_caller]
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.watch.took(std::panic::Location::caller());
+        g
     }
 
     pub fn poll(&self) -> TotemsStatus {
+        self.watch.enter();
         let mut g = self.lock();
+        self.watch.stage(1);
         g.player.poll();
+        self.watch.stage(2);
         if self.lookout.playlists.swap(false, SeqCst) {
             g.reload_playlists();
         }
+        self.watch.stage(3);
         g.pump_playlists(&self.indexer);
+        self.watch.stage(4);
         g.autoplay_next();
-        TotemsStatus {
+        self.watch.stage(5);
+        let status = TotemsStatus {
             index_version: self.indexer.version.load(SeqCst),
             files: self.indexer.index().map_or(0, |ix| ix.len() as u32),
             scanning: self.indexer.scanning.load(SeqCst) as u8,
@@ -312,7 +329,9 @@ impl Totems {
             playlists_ready: (g.pl_read == PlRead::Done) as u8,
             selected: g.multi.len() as u32,
             selection: g.multi_gen,
-        }
+        };
+        self.watch.leave();
+        status
     }
 
     /// Search, and keep what was found: "ok\t<found>\t<microseconds>\t<seq>\t

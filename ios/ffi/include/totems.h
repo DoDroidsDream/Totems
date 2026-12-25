@@ -177,6 +177,12 @@ char *totems_sync_place(TotemsSync *s, const char *id, const char *tmp);
 char *totems_sync_finish(TotemsSync *s, TotemsSyncDone *out);
 void totems_sync_free(TotemsSync *s);
 
+// Watch for a stall from now on, for an app that polls 30 times a second:
+// when totems_poll has not returned, or has not been called, for 2 s, a line
+// in the file `report` (and on stderr) says which, where poll was and which
+// call took the engine's lock last; another line when it goes on.
+void totems_watch(Totems *t, const char *report);
+
 // The spectrum analyser (the desktop's View > Spectrum), worked out by
 // totems-core: the app only draws it.
 typedef struct {

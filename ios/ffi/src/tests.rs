@@ -485,6 +485,47 @@ fn the_selected_files_picture() {
     done(&dir, t);
 }
 
+/// `totems_watch`: a poll that can't get the lock is named with the line
+/// that holds it, and a thread that stops polling is named too; each is
+/// followed by "it went on".
+#[test]
+fn a_stall_is_named() {
+    let (dir, t, _) = rig("watch");
+    let report = dir.parent().unwrap().join("stall.txt");
+    unsafe { totems_watch(t, c(report.to_str().unwrap()).as_ptr()) };
+    let said = || std::fs::read_to_string(&report).unwrap_or_default();
+    let polling = |most: Duration, done: &dyn Fn() -> bool| {
+        let since = Instant::now();
+        while !done() {
+            assert!(since.elapsed() < most, "timed out: {:?}", said());
+            poll(t);
+            std::thread::sleep(Duration::from_millis(33));
+        }
+    };
+    // Polled as the app does: nothing to say.
+    let since = Instant::now();
+    polling(Duration::from_secs(10), &|| since.elapsed() > Duration::from_millis(2600));
+    assert_eq!(said(), "");
+    // Another call holds the lock: poll waits for it.
+    let me = unsafe { &*t };
+    let held = me.lock();
+    let line = line!() - 1;
+    let at = t as usize;
+    let waiting = std::thread::spawn(move || poll(at as *mut Totems));
+    wait("the held lock named", Duration::from_secs(10), || said().contains("has not returned"));
+    let first = said();
+    assert!(first.contains("waiting for the lock") && first.contains(&format!("tests.rs:{line}")), "{first}");
+    drop(held);
+    waiting.join().unwrap();
+    polling(Duration::from_secs(10), &|| said().lines().count() == 2);
+    assert!(said().ends_with("it went on\n"), "{:?}", said());
+    // No poll at all: the caller is busy somewhere else.
+    wait("the missing polls named", Duration::from_secs(10), || said().lines().count() == 3);
+    assert!(said().lines().nth(2).unwrap().contains("no totems_poll for"), "{:?}", said());
+    polling(Duration::from_secs(10), &|| said().lines().count() == 4);
+    done(&dir, t);
+}
+
 /// FLAC goes through the same engine: macOS's encoder writes one from a
 /// demo sound, and it plays with the WAV's length and the WAV's peaks (it
 /// is lossless). Not checked where there is no `afconvert`.

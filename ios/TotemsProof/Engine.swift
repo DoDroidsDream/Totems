@@ -128,6 +128,9 @@ final class Engine: ObservableObject {
             _ = totems_seed_demo(root.path)
         }
         core = totems_start(root.path)!
+        // If the app ever stops answering, tmp/totems-stall.txt says what
+        // the engine was doing.
+        totems_watch(core, FileManager.default.temporaryDirectory.appendingPathComponent("totems-stall.txt").path)
         // For the UI test, which plays through the Mac's speakers.
         if let db = ProcessInfo.processInfo.environment["TOTEMS_VOLUME_DB"].flatMap(Float.init) {
             setVolume(db: db)

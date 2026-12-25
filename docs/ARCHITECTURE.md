@@ -87,7 +87,7 @@ libraries and the Xcode project (full Xcode and XcodeGen needed). Test the inter
 `cargo test --release -p totems-ffi`. One file a job in `ios/ffi/src/`: `lib.rs` (the state, starting
 and stopping, what the app asks), `c.rs` (the C functions), `lookout.rs` (finding what was copied
 in), `playback.rs` (results, ticks, what plays next), `playlists.rs`, `sync.rs` (Phone Sync),
-`panel.rs` (the section above the waveform: the analyser's frames, the file's picture), `demo.rs` (the four test sounds), `tests.rs`. The formats are the core's, all of symphonia's:
+`panel.rs` (the section above the waveform: the analyser's frames, the file's picture), `watch.rs` (naming a stall), `demo.rs` (the four test sounds), `tests.rs`. The formats are the core's, all of symphonia's:
 `a_flac_plays` has macOS's encoder write a FLAC from a demo sound and finds the WAV's length and
 peaks in it.
 
@@ -242,7 +242,15 @@ peaks in it.
     simulator the app's main thread stopped for good the moment the panel was opened a second
     time (after a sync and a played file); no sample was taken. The keychain read, which waits
     on another process, was on the main thread there and is now off it (`ask`); that it was the
-    cause is not shown. The 12 other runs, 4 of them after the change, passed.
+    cause is not shown. The 12 other runs, 4 of them after the change, passed. So that the next
+    one names itself, `totems_watch` (`watch.rs`) has a thread write a line to
+    `tmp/totems-stall.txt` when `totems_poll` has not returned, or has not been called, for 2 s:
+    which of the two, where `poll` was (waiting for the lock, in `Player::poll`, reading
+    playlists...), and the line of the call that took the engine's lock last
+    (`#[track_caller]` on `Totems::lock`); and a line when it goes on. An app that was suspended
+    is not a stall (the watching thread slept as well). `a_stall_is_named` holds the lock and
+    stops polling. One candidate from the PC's reading of the core, not seen in a sample:
+    `Player::poll` reopens a dead output stream on the calling thread, here the main one.
 
 Found on 2026-12-25, on a Mac and in the iPhone simulator (iOS 26.5); what has run on a phone
 since is said where it was checked.
