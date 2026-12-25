@@ -1,0 +1,444 @@
+import SwiftUI
+
+struct ContentView: View {
+    @StateObject private var engine: Engine
+    @State private var query = ""
+    @FocusState private var focus: Field?
+    /// The pop-out that is open.
+    @State private var popOut: PopOutKind?
+    /// Add's "New…" row once it has become a name box: what is typed there.
+    @State private var newName: String?
+    @Environment(\.displayScale) private var scale
+    @Environment(\.scenePhase) private var phase
+
+    private enum Field { case search, name }
+
+    /// The desktop's Playback menu, File › Playlists, and Ctrl+P's menu.
+    private enum PopOutKind: Equatable {
+        case playback, playlists
+        case add(all: Bool)
+    }
+
+    private let searchHeight: CGFloat = 50
+    private let transportHeight: CGFloat = 44
+    private let statusHeight: CGFloat = 22
+
+    init(root: URL, settings: UserDefaults) {
+        _engine = StateObject(wrappedValue: Engine(root: root, settings: settings))
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            searchBox
+            line
+            list
+            line
+            WaveStrip(engine: engine).frame(height: 72)
+            line
+            transport
+            statusBar
+        }
+        .overlay { popOuts }
+        .background(Pal.frame.ignoresSafeArea())
+        .preferredColorScheme(.dark)
+        .onAppear {
+            engine.run()
+            engine.search("")
+        }
+        // Back in front: playlists may have been copied in meanwhile.
+        .onChange(of: phase) { _, now in
+            if now == .active {
+                engine.reloadPlaylists()
+            }
+        }
+    }
+
+    /// One physical pixel, black: every line there is.
+    private var line: some View {
+        Pal.line.frame(height: 1 / scale)
+    }
+
+    private var searchBox: some View {
+        HStack(spacing: 8) {
+            Text(">").foregroundColor(Pal.prompt)
+            TextField("", text: $query)
+                .focused($focus, equals: .search)
+                .foregroundColor(Pal.text)
+                .tint(Pal.text)
+                .autocorrectionDisabled()
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                #endif
+                .submitLabel(.done)
+                .accessibilityIdentifier("Search")
+                .onChange(of: query) { _, text in engine.search(text) }
+            // File › Playlists: named as a search for one starts.
+            Button {
+                open(.playlists)
+            } label: {
+                Text("pl:")
+                    .font(.system(size: 15, weight: .light))
+                    .foregroundColor(Pal.prompt)
+                    .frame(width: 36, height: 38)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("playlists")
+        }
+        .font(.system(size: 17))
+        .padding(.leading, 8)
+        .frame(height: 38)
+        .background(Pal.listBg)
+        .border(Pal.line, width: 1 / scale)
+        .padding(.horizontal, wavePad)
+        .padding(.vertical, 6)
+    }
+
+    private var list: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(0..<engine.hits.count, id: \.self) { i in
+                        // A touch plays; a long press ticks the row, and
+                        // while any is ticked a touch ticks too. One or the
+                        // other: with the two as separate gestures a long
+                        // press ended as a touch.
+                        row(i)
+                            .gesture(LongPressGesture(minimumDuration: 0.4).onEnded { _ in engine.tick(row: i) }
+                                .exclusively(before: TapGesture().onEnded { engine.touch(row: i) }))
+                            .accessibilityElement(children: .combine)
+                            .accessibilityAddTraits(.isButton)
+                            .accessibilityValue(engine.ticked.contains(i) ? "ticked" : "")
+                        .onAppear {
+                            if i == engine.hits.count - 1 {
+                                engine.loadMore()
+                            }
+                        }
+                    }
+                }
+            }
+            .scrollDismissesKeyboard(.immediately)
+            .background(Pal.listBg)
+            // The list follows the file that plays next.
+            .onChange(of: engine.currentRow) { _, row in
+                if let row {
+                    proxy.scrollTo(row)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func row(_ i: Int) -> some View {
+        if i < engine.hits.count {
+            let (hit, current, ticked) = (engine.hits[i], engine.isCurrent(i), engine.ticked.contains(i))
+            HStack(spacing: 0) {
+                // The gutter: every name starts at the same x. The playing
+                // marker, or while files are ticked each row's tick box.
+                ZStack {
+                    if engine.ticking {
+                        TickSquare(on: ticked)
+                    } else {
+                        TransportIcon(kind: .play)
+                            .fill(Pal.accent)
+                            .scaleEffect(0.7)
+                            // Shown as playing only once the audio has started, as on the desktop.
+                            .opacity(current && engine.status.state == 1 && engine.status.loading == 0 ? 1 : 0)
+                    }
+                }
+                .frame(width: 28, height: 44)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(hit.name).font(.system(size: 16)).foregroundColor(Pal.text).lineLimit(1)
+                    Text(place(hit.folder)).font(.system(size: 12)).foregroundColor(Pal.dim).lineLimit(1).truncationMode(.head)
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(height: 44)
+            // The selection: the ticked rows, or else the file last played.
+            .background((engine.ticking ? ticked : current) ? Pal.sel : Pal.listBg)
+            .contentShape(Rectangle())
+        }
+    }
+
+    private var transport: some View {
+        HStack(spacing: 0) {
+            key(.previous, "previous") { engine.step(forward: false) }
+            key(engine.status.state == 1 ? .pause : .play, "playpause") { engine.togglePause() }
+            key(.stop, "stop") { engine.stop() }
+            key(.next, "next") { engine.step(forward: true) }
+            Spacer(minLength: 4)
+            Text(times)
+                .font(.system(size: 13).monospacedDigit())
+                .foregroundColor(Pal.text)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .accessibilityIdentifier("time")
+                .accessibilityValue(probe)
+            // Ctrl+P and the other playlist keys; the Playback menu.
+            key(.add, "add", width: 40) { open(.add(all: false)) }
+            key(.menu, "playback", width: 40) { open(.playback) }
+        }
+        .frame(height: transportHeight)
+        .padding(.leading, wavePad)
+        .padding(.trailing, wavePad - 8)
+    }
+
+    private func key(_ kind: TransportIcon.Kind, _ name: String, width: CGFloat = 46, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            TransportIcon(kind: kind).fill(Pal.text).frame(width: width, height: transportHeight).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(name)
+    }
+
+    private var statusBar: some View {
+        HStack(spacing: 10) {
+            Text(statusText.0)
+                .foregroundColor(statusText.1 ? Pal.error : Pal.dim)
+                .lineLimit(1)
+                .accessibilityIdentifier("status")
+            if engine.notice?.undoes == true, engine.status.undo != 0 {
+                Button("Undo") { engine.undoRemove() }
+                    .buttonStyle(.plain)
+                    .foregroundColor(Pal.prompt)
+                    .accessibilityIdentifier("undo")
+            } else if engine.ticking, engine.message.isEmpty, engine.notice == nil {
+                Button("Clear") { engine.clearTicks() }
+                    .buttonStyle(.plain)
+                    .foregroundColor(Pal.prompt)
+                    .accessibilityIdentifier("clear")
+            }
+            Spacer(minLength: 0)
+            Text(modes)
+                .foregroundColor(Pal.dim)
+                .lineLimit(1)
+                .layoutPriority(1)
+                .accessibilityIdentifier("modes")
+        }
+        .font(.system(size: 12).monospacedDigit())
+        .frame(height: statusHeight, alignment: .top)
+        .padding(.horizontal, wavePad)
+    }
+
+    // ------------------------------------------------------------ pop-outs
+
+    private func open(_ kind: PopOutKind) {
+        focus = nil
+        (popOut, newName) = (kind, nil)
+    }
+
+    private func close() {
+        (popOut, newName) = (nil, nil)
+    }
+
+    /// The open pop-out, hung where its button is, over a sheet that closes
+    /// it at a touch anywhere else.
+    @ViewBuilder
+    private var popOuts: some View {
+        if let popOut {
+            ZStack {
+                Color.black.opacity(0.001)
+                    .onTapGesture { close() }
+                    .accessibilityElement()
+                    .accessibilityIdentifier("close")
+                Group {
+                    switch popOut {
+                    case .playlists:
+                        playlistsPopOut
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                            .padding(.top, searchHeight - 6)
+                    case .playback:
+                        playbackPopOut
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                            .padding(.bottom, transportHeight + statusHeight)
+                    case .add(let all):
+                        addPopOut(all: all)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                            .padding(.bottom, transportHeight + statusHeight)
+                    }
+                }
+                .padding(.horizontal, wavePad)
+            }
+        }
+    }
+
+    /// The desktop's Playback menu, ticks and all.
+    private var playbackPopOut: some View {
+        PopOut {
+            ForEach([PlayOption.autoplayNext, .shufflePlaylist, .loopPlaylist], id: \.self, content: tick)
+            line.padding(.vertical, 2)
+            ForEach([PlayOption.loop, .crossfadeLoop], id: \.self, content: tick)
+        }
+    }
+
+    private func tick(_ option: PlayOption) -> some View {
+        PopRow(title: option.title, ticked: engine.options.contains(option)) { engine.toggle(option) }
+            .accessibilityIdentifier(option.key)
+            .accessibilityValue(engine.options.contains(option) ? "on" : "off")
+    }
+
+    /// File › Playlists: a touch searches one.
+    private var playlistsPopOut: some View {
+        PopOut {
+            PopLabel(text: engine.playlists.isEmpty ? "No playlists  ·  + adds a file" : "Tap to search  ·  + adds a file")
+            playlistRows { list in
+                query = list.query
+                close()
+            }
+            PopLabel(text: "Folder")
+            Text(place(engine.playlistFolder))
+                .font(.system(size: 12))
+                .foregroundColor(Pal.text)
+                .lineLimit(1)
+                .padding(.horizontal, 10)
+                .padding(.bottom, 6)
+        }
+    }
+
+    /// Ctrl+P's menu ("Add to", the playlists, "New…"), and under a line the
+    /// other playlist keys: Delete, Alt+↑ ↓ and Ctrl+Z.
+    private func addPopOut(all: Bool) -> some View {
+        let (row, inPlaylist, ticks) = (engine.currentRow, !engine.lists.isEmpty, Int(engine.status.selected))
+        return PopOut {
+            PopLabel(text: all ? "Add \(engine.found) to" : ticks > 0 ? "Add \(ticks) to" : "Add to  ·  hold a row to pick several")
+            playlistRows { list in
+                engine.add(to: list.name, all: all)
+                close()
+            }
+            if newName == nil {
+                PopRow(title: "New…") { newName = "" }
+            } else {
+                nameBox(all: all)
+            }
+            if !all {
+                if engine.found > 0 {
+                    PopRow(title: engine.found == 1 ? "The 1 Result…" : "All \(engine.found) Results…") { open(.add(all: true)) }
+                }
+                if inPlaylist || engine.status.undo != 0 {
+                    line.padding(.vertical, 2)
+                }
+                if inPlaylist {
+                    let from = engine.lists.joined(separator: ", ")
+                    PopRow(title: ticks > 0 ? "Remove \(ticks) from \(from)" : "Remove from \(from)", faint: ticks == 0 && row == nil) {
+                        engine.removeFromPlaylist()
+                        close()
+                    }
+                    // One file at a time.
+                    PopRow(title: "Move Up", faint: ticks > 0 || row == nil || row == 0) { engine.moveInPlaylist(up: true) }
+                    PopRow(title: "Move Down", faint: ticks > 0 || row == nil || row == engine.found - 1) { engine.moveInPlaylist(up: false) }
+                }
+                if engine.status.undo != 0 {
+                    PopRow(title: "Undo Remove") {
+                        engine.undoRemove()
+                        close()
+                    }
+                }
+            }
+        }
+    }
+
+    /// A row a playlist: its name, and how many files. Past six they scroll.
+    @ViewBuilder
+    private func playlistRows(_ pick: @escaping (Playlist) -> Void) -> some View {
+        let rows = ForEach(engine.playlists) { list in
+            PopRow(title: list.name, detail: "\(list.files)") { pick(list) }
+        }
+        if engine.playlists.count > 6 {
+            ScrollView { VStack(spacing: 0) { rows } }.frame(height: 34 * 6)
+        } else {
+            rows
+        }
+    }
+
+    /// "New…" turned into an entry box: a name, then Return.
+    private func nameBox(all: Bool) -> some View {
+        TextField("Name, then Return", text: Binding(get: { newName ?? "" }, set: { newName = $0 }))
+            .focused($focus, equals: .name)
+            .font(.system(size: 15, weight: .light))
+            .foregroundColor(Pal.text)
+            .tint(Pal.text)
+            .autocorrectionDisabled()
+            .submitLabel(.done)
+            .onSubmit {
+                if engine.add(to: newName ?? "", all: all) {
+                    close()
+                }
+            }
+            .padding(.horizontal, 6)
+            .frame(width: 190, height: 30)
+            .background(Pal.entry)
+            .border(Pal.selBorder, width: 1)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .accessibilityIdentifier("playlist-name")
+            .onAppear {
+                DispatchQueue.main.async { focus = .name }
+            }
+    }
+
+    // ---------------------------------------------------------------- text
+
+    /// A folder from the indexed one down: "Documents/Drums".
+    private func place(_ folder: String) -> String {
+        let root = engine.root.path
+        guard folder.hasPrefix(root) else { return folder }
+        return engine.root.lastPathComponent + folder.dropFirst(root.count)
+    }
+
+    /// The status bar's words, and whether they are an error: why the file
+    /// won't play, else what the last command said, else the counts.
+    private var statusText: (String, Bool) {
+        if !engine.message.isEmpty {
+            return (engine.message, true)
+        }
+        if let n = engine.notice {
+            return (n.text, n.isError)
+        }
+        if engine.ticking {
+            return ("\(engine.status.selected) selected", false)
+        }
+        var parts = ["\(engine.found) of \(engine.status.files) files", String(format: "%.2f ms", Double(engine.searchMicros) / 1000)]
+        if engine.missing > 0 {
+            parts.append("\(engine.missing) missing")
+        }
+        if engine.status.scanning != 0 {
+            parts.append("indexing…")
+        }
+        return (parts.joined(separator: "  ·  "), false)
+    }
+
+    /// What happens when this file ends, if anything but stopping: the
+    /// Playback ticks that count here. Loop wins; the playlist ones count in
+    /// a playlist view only.
+    private var modes: String {
+        let on = engine.options
+        if on.contains(.loop) {
+            return "Loop"
+        }
+        var parts: [String] = []
+        if on.contains(.autoplayNext) {
+            parts.append("Autoplay Next")
+        }
+        if !engine.lists.isEmpty {
+            if on.contains(.shufflePlaylist) {
+                parts.append("Shuffle")
+            }
+            if on.contains(.loopPlaylist) {
+                parts.append("Loop Playlist")
+            }
+        }
+        return parts.joined(separator: "  ·  ")
+    }
+
+    private var times: String {
+        guard engine.current != nil else { return "" }
+        let s = engine.status
+        return clock(s.state == 0 ? 0 : s.position) + " / " + clock(engine.length)
+    }
+
+    /// For the UI test: the state, the position, the length and the file.
+    private var probe: String {
+        let s = engine.status
+        return String(format: "%d %.2f %.2f %@", Int(s.state), s.state == 0 ? 0 : s.position, engine.length, engine.current?.name ?? "")
+    }
+}

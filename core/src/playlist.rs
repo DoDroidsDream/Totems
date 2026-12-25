@@ -98,6 +98,25 @@ pub fn to_m3u(paths: &[PathBuf]) -> String {
     s
 }
 
+/// `to_m3u` for a playlist in `dir` whose files move with it (a phone: the
+/// app's folder is somewhere else after every install): a file in `dir`, or
+/// in the folder `dir` is in, is written from `dir` (`../Kicks/a.wav`),
+/// which is how `parse_m3u` reads it back. Any other file keeps its full path.
+pub fn to_m3u_relative(paths: &[PathBuf], dir: &Path) -> String {
+    let mut s = String::from("#EXTM3U\r\n");
+    for p in paths {
+        let from = |base: &Path, up: &str| {
+            let rest: Vec<_> = p.strip_prefix(base).ok()?.components().map(|c| c.as_os_str().to_string_lossy()).collect();
+            // A name `parse_m3u` would take for a comment or a full path stays as it is.
+            (!rest.is_empty() && (!up.is_empty() || !rest[0].starts_with('#'))).then(|| format!("{up}{}", rest.join("/")))
+        };
+        let line = from(dir, "").or_else(|| from(dir.parent()?, "../")).unwrap_or_else(|| p.to_string_lossy().into_owned());
+        s += &line;
+        s += "\r\n";
+    }
+    s
+}
+
 const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
 
 /// A playlist file's text, and whether all of it could be read: UTF-8,
@@ -407,6 +426,40 @@ impl Playlist {
     }
 }
 
+// ------------------------------------------------------ what plays next
+
+/// The row Autoplay Next plays: `after`, the one following the file that
+/// just ended. Past the last row: none, or with `looping` the first.
+pub fn next_row(after: usize, looping: bool, len: usize) -> Option<usize> {
+    if after < len { Some(after) } else { (looping && len > 0).then_some(0) }
+}
+
+/// Shuffle Playlist: the row to play after `row` (None: that file has been
+/// taken out of the list), picked by `rnd` from the rows that haven't
+/// `played`. When every row has: none, or with `looping` any row but this
+/// one (the only row, if there is one), and true: a new round starts.
+pub fn shuffled_row(row: Option<usize>, len: usize, looping: bool, played: impl Fn(usize) -> bool, rnd: u64) -> (Option<usize>, bool) {
+    let pick = |rows: Vec<usize>| (!rows.is_empty()).then(|| rows[(rnd % rows.len() as u64) as usize]);
+    if let Some(r) = pick((0..len).filter(|&r| Some(r) != row && !played(r)).collect()) {
+        return (Some(r), false);
+    }
+    if !looping || len == 0 {
+        return (None, false);
+    }
+    (pick((0..len).filter(|&r| Some(r) != row).collect()).or(Some(0)), true)
+}
+
+/// The search for playlists `names`: `pl:A;B `, quoted if a name has a
+/// space or search syntax in it.
+pub fn playlist_query(names: &[&str]) -> String {
+    let body = names.join(";");
+    if body.contains(|c: char| c.is_whitespace() || "|<>!\"".contains(c)) {
+        format!("pl:\"{body}\" ")
+    } else {
+        format!("pl:{body} ")
+    }
+}
+
 // ------------------------------------------------------------------ I/O
 
 enum Job {
@@ -561,6 +614,13 @@ impl Io {
         let _ = self.tx.send(Job::Save(list.file.clone(), to_m3u(&list.paths)));
     }
 
+    /// `save`, with the files beside the playlists' folder written from it
+    /// (`to_m3u_relative`).
+    pub fn save_relative(&self, list: &Playlist) {
+        let dir = list.file.parent().unwrap_or(Path::new(""));
+        let _ = self.tx.send(Job::Save(list.file.clone(), to_m3u_relative(&list.paths, dir)));
+    }
+
     /// Totems is closing: wait for the queued saves, `most` at most (a
     /// folder that has gone away can take a minute to say so).
     pub fn finish(&mut self, most: Duration) {
@@ -614,6 +674,63 @@ mod tests {
         let got = parse_m3u(&text, base);
         assert_eq!(got, [PathBuf::from(abs), base.join("sub/kick.wav")]);
         assert_eq!(parse_m3u(&to_m3u(&got), base), got);
+    }
+
+    /// Written from the playlists' folder, a playlist finds its files again
+    /// when both have moved (an iPhone app's folder after an install).
+    #[test]
+    fn relative_playlists_move_with_their_files() {
+        let home = Path::new(if cfg!(windows) { r"C:\app 1\Documents" } else { "/app 1/Documents" });
+        let dir = home.join("Playlists");
+        let outside = PathBuf::from(if cfg!(windows) { r"F:\sfx\Door.wav" } else { "/sfx/Door.wav" });
+        let paths = vec![home.join("Kicks").join("a b.wav"), dir.join("in.wav"), home.join("#1.wav"), dir.join("#2.wav"), outside.clone()];
+        let text = to_m3u_relative(&paths, &dir);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[..4], ["#EXTM3U", "../Kicks/a b.wav", "in.wav", "../#1.wav"]);
+        assert_eq!(lines[5], outside.to_string_lossy());
+        assert_eq!(parse_m3u(&text, &dir), paths);
+        // The same text, read in another place.
+        let moved = Path::new(if cfg!(windows) { r"C:\app 2\Documents" } else { "/app 2/Documents" });
+        let there = parse_m3u(&text, &moved.join("Playlists"));
+        assert_eq!(there[0], moved.join("Kicks").join("a b.wav"));
+        assert_eq!(there[1], moved.join("Playlists").join("in.wav"));
+        assert_eq!(there[4], outside);
+    }
+
+    #[test]
+    fn shuffle_plays_every_file_once_then_stops_or_starts_over() {
+        for looping in [false, true] {
+            let (n, mut row, mut x) = (7usize, 2usize, 0x9E37_79B9_7F4A_7C15u64);
+            let mut played = std::collections::HashSet::from([row]);
+            let mut order = vec![row];
+            for _ in 0..n - 1 {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let (next, again) = shuffled_row(Some(row), n, looping, |r| played.contains(&r), x >> 33);
+                assert!(!again);
+                row = next.expect("files left");
+                assert!(played.insert(row), "row {row} played twice: {order:?}");
+                order.push(row);
+            }
+            assert_eq!(played.len(), n);
+            assert_ne!(order, [2, 3, 4, 5, 6, 0, 1], "not just the list's order");
+            // Every file has had its turn.
+            let (next, again) = shuffled_row(Some(row), n, looping, |r| played.contains(&r), 5);
+            assert_eq!(again, looping);
+            assert_eq!(next.is_some(), looping);
+            assert_ne!(next, Some(row), "a new round doesn't start with the file that just ended");
+        }
+        assert_eq!(shuffled_row(Some(0), 1, true, |_| true, 9), (Some(0), true), "one file: it again");
+        assert_eq!(shuffled_row(None, 2, true, |_| true, 9), (Some(1), true), "it was taken out of the list");
+        assert_eq!(shuffled_row(Some(0), 1, false, |_| true, 9), (None, false));
+        assert_eq!(shuffled_row(Some(0), 0, true, |_| true, 9), (None, false));
+    }
+
+    #[test]
+    fn autoplay_next_moves_on_one_row() {
+        assert_eq!(next_row(4, false, 10), Some(4));
+        assert_eq!(next_row(10, false, 10), None, "the last row is the end");
+        assert_eq!(next_row(10, true, 10), Some(0), "or goes on from the first");
+        assert_eq!(next_row(0, true, 0), None, "nothing left");
     }
 
     #[test]

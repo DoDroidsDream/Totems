@@ -1,0 +1,395 @@
+import Foundation
+#if os(iOS)
+import AVFAudio
+#endif
+
+/// One row of a search.
+struct Hit: Equatable {
+    let name: String
+    let folder: String
+
+    /// "<name>\t<folder>", as ios/ffi gives a file.
+    init?(line: Substring) {
+        let f = line.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
+        guard f.count == 2 else { return nil }
+        (name, folder) = (String(f[0]), String(f[1]))
+    }
+}
+
+struct Playlist: Identifiable, Equatable {
+    let name: String
+    let files: Int
+    /// The search that shows it: `pl:Name `.
+    let query: String
+    var id: String { name }
+}
+
+/// The desktop's Playback menu, numbered as totems_set_option takes them.
+enum PlayOption: UInt32, CaseIterable {
+    case autoplayNext, shufflePlaylist, loopPlaylist, loop, crossfadeLoop
+
+    var title: String {
+        ["Autoplay Next", "Shuffle Playlist", "Loop Playlist", "Loop", "Crossfade Loop"][Int(rawValue)]
+    }
+
+    /// Kept under this name between runs.
+    var key: String {
+        ["autoplayNext", "shufflePlaylist", "loopPlaylist", "loop", "crossfadeLoop"][Int(rawValue)]
+    }
+}
+
+/// A line for the status bar, as the desktop's: gone after 2 s, an error after 5.
+struct Notice: Equatable {
+    let text: String
+    let isError: Bool
+    let until: Date
+    /// A row was taken out of a playlist: Undo puts it back.
+    var undoes: Bool { text.hasPrefix("Removed ") }
+}
+
+/// totems-core behind its C interface (ios/ffi): no UI code here.
+final class Engine: ObservableObject {
+    /// The rows read so far of the `found` there are (`loadMore`).
+    @Published var hits: [Hit] = []
+    @Published var found = 0
+    /// Files of the playlists shown that aren't there.
+    @Published var missing = 0
+    /// The playlists every result comes from: not empty in a playlist view (a `pl:` search).
+    @Published var lists: [String] = []
+    @Published var searchMicros = 0
+    /// Why the search or the file failed.
+    @Published var message = ""
+    @Published var notice: Notice?
+    @Published var status = TotemsStatus()
+    /// The selected file, the one last played: the waveform shows it, also once stopped.
+    @Published var current: Hit?
+    /// Its length in seconds; 0 until known.
+    @Published var length = 0.0
+    /// (min, max) for each of the strip's columns; the first `waveFilled` are read.
+    @Published var wave: [Float] = []
+    @Published var waveFilled = 0
+    @Published var waveFailed = false
+    @Published var options: Set<PlayOption> = []
+    /// The rows of `hits` that are ticked, to go into a playlist (or out of
+    /// one) together. `status.selected` counts every ticked file, also ones
+    /// of other searches.
+    @Published var ticked: Set<Int> = []
+    @Published var playlists: [Playlist] = []
+    @Published var playlistFolder = ""
+
+    /// The strip's width in points: one column each.
+    var waveColumns = 0 {
+        didSet {
+            if waveColumns != oldValue {
+                waveDone = false
+            }
+        }
+    }
+
+    let root: URL
+    private let settings: UserDefaults
+    private let core: OpaquePointer
+    private var timer: Timer?
+    private var query = ""
+    private var asked = 0
+    /// The number of the search `hits` are of.
+    private var seq: UInt32 = 0
+    private var waveDone = true
+    private let searchQueue = DispatchQueue(label: "search")
+
+    /// `root`: the folder to index. On a phone: the app's Documents folder.
+    /// `settings`: where the Playback ticks are kept between runs.
+    init(root: URL, settings: UserDefaults) {
+        (self.root, self.settings) = (root, settings)
+        #if os(iOS)
+        // cpal opens the output but never sets the session up: without this
+        // the mute switch silences playback.
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback)
+        try? session.setActive(true)
+        #endif
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let listed = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
+        if listed.isEmpty {
+            _ = totems_seed_demo(root.path)
+        }
+        core = totems_start(root.path)!
+        // For the UI test, which plays through the Mac's speakers.
+        if let db = ProcessInfo.processInfo.environment["TOTEMS_VOLUME_DB"].flatMap(Float.init) {
+            setVolume(db: db)
+        }
+        for option in PlayOption.allCases where settings.bool(forKey: option.key) {
+            options.insert(option)
+            totems_set_option(core, option.rawValue, 1)
+        }
+    }
+
+    deinit {
+        timer?.invalidate()
+        totems_free(core)
+    }
+
+    /// Start looking at the index and the player, 30 times a second: the
+    /// playhead moves that often, and the next file starts from here when
+    /// one ends. Also while the list is being scrolled (`.common`).
+    func run() {
+        let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.tick() }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    /// The selected file's row in `hits`, if it is in the list.
+    var currentRow: Int? {
+        status.seq == seq && status.row >= 0 ? Int(status.row) : nil
+    }
+
+    /// Whether row `row` is the selected file. Between a new search and the
+    /// player's word on it, by name.
+    func isCurrent(_ row: Int) -> Bool {
+        status.seq == seq ? Int(status.row) == row : row < hits.count && hits[row] == current
+    }
+
+    func tick() {
+        var s = TotemsStatus()
+        totems_poll(core, &s)
+        let old = status
+        if s.index_version != old.index_version || s.files != old.files || s.scanning != old.scanning
+            || s.state != old.state || s.loading != old.loading || s.position != old.position
+            || s.duration != old.duration || s.undo != old.undo || s.seq != old.seq || s.row != old.row
+            || s.shown != old.shown || s.playlists != old.playlists || s.playlists_ready != old.playlists_ready
+            || s.selected != old.selected || s.selection != old.selection {
+            status = s
+        }
+        if s.shown != old.shown {
+            readShown()
+        }
+        if s.selection != old.selection {
+            readTicked()
+        }
+        if s.duration > 0, s.duration != length {
+            length = s.duration
+        }
+        let newLists = s.playlists != old.playlists || s.playlists_ready != old.playlists_ready
+        if newLists {
+            readPlaylists()
+        }
+        if newLists || s.index_version != old.index_version {
+            search(query)
+        }
+        // Autoplay Next has gone past the rows read so far.
+        if let row = currentRow, row >= hits.count {
+            loadMore(row - hits.count + 100)
+        }
+        readWave()
+        if let e = totems_error(core) {
+            let text = String(cString: e)
+            totems_string_free(e)
+            if text != message {
+                message = text
+            }
+        }
+        if let n = totems_notice(core) {
+            let f = String(cString: n).split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
+            totems_string_free(n)
+            if f.count == 2 {
+                let (isError, text) = (f[0] == "error", String(f[1]))
+                // Long enough to reach Undo.
+                let said = Notice(text: text, isError: isError, until: Date())
+                notice = Notice(text: text, isError: isError, until: Date().addingTimeInterval(isError || said.undoes ? 5 : 2))
+            }
+        }
+        if let n = notice, n.until < Date() {
+            notice = nil
+        }
+    }
+
+    /// Another file is selected: by a tap, or because the one before it ended.
+    private func readShown() {
+        guard let raw = totems_shown(core) else { return }
+        let hit = Hit(line: Substring(String(cString: raw)))
+        totems_string_free(raw)
+        guard let hit, hit != current else { return }
+        (wave, waveFilled, waveFailed, length) = ([], 0, false, 0)
+        (current, waveDone) = (hit, false)
+        message = ""
+    }
+
+    /// Which of the rows shown are ticked. After a search that is not shown
+    /// yet, its answer asks again.
+    private func readTicked() {
+        guard let raw = totems_selected(core, seq) else { return }
+        let rows = Set(String(cString: raw).split(separator: "\n").compactMap { Int($0) })
+        totems_string_free(raw)
+        if rows != ticked {
+            ticked = rows
+        }
+    }
+
+    private func readPlaylists() {
+        guard let raw = totems_playlists(core) else { return }
+        let lines = String(cString: raw).split(separator: "\n", omittingEmptySubsequences: false)
+        totems_string_free(raw)
+        let head = lines[0].split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
+        playlistFolder = head.count > 1 ? String(head[1]) : ""
+        playlists = lines.dropFirst().compactMap { line in
+            let f = line.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false)
+            guard f.count == 3 else { return nil }
+            return Playlist(name: String(f[0]), files: Int(f[1]) ?? 0, query: String(f[2]))
+        }
+    }
+
+    /// Take in what the waveform thread has read so far, until it is done.
+    private func readWave() {
+        guard !waveDone, current != nil, waveColumns > 0 else { return }
+        var columns = [Float](repeating: 0, count: waveColumns * 2)
+        var w = TotemsWave()
+        totems_wave(core, &columns, UInt32(waveColumns), &w)
+        if Int(w.filled) != waveFilled || columns.count != wave.count || w.done != 0 {
+            (wave, waveFilled) = (columns, Int(w.filled))
+        }
+        (waveDone, waveFailed) = (w.done != 0, w.failed != 0)
+        if w.duration > 0, w.duration != length {
+            length = w.duration
+        }
+    }
+
+    /// Latest wins: an answer to an older query is dropped.
+    func search(_ text: String) {
+        query = text
+        asked += 1
+        let (mine, core) = (asked, self.core)
+        searchQueue.async {
+            let raw = totems_search(core, text, 500)!
+            let lines = String(cString: raw).split(separator: "\n", omittingEmptySubsequences: false)
+            totems_string_free(raw)
+            let head = lines[0].split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+            let rows = lines.dropFirst().compactMap(Hit.init(line:))
+            DispatchQueue.main.async {
+                guard mine == self.asked else { return }
+                if head[0] == "ok", head.count >= 5 {
+                    (self.hits, self.found, self.searchMicros) = (rows, Int(head[1]) ?? 0, Int(head[2]) ?? 0)
+                    (self.seq, self.missing, self.lists) = (UInt32(head[3]) ?? 0, Int(head[4]) ?? 0, Array(head[5...]))
+                    self.message = ""
+                    self.readTicked()
+                } else {
+                    self.message = head.count > 1 ? head[1] : "Search failed"
+                }
+            }
+        }
+    }
+
+    /// Read `count` more of the rows found (the list has been scrolled to its end).
+    func loadMore(_ count: Int = 500) {
+        guard hits.count < found, let raw = totems_rows(core, seq, UInt32(hits.count), UInt32(count)) else { return }
+        hits += String(cString: raw).split(separator: "\n").compactMap(Hit.init(line:))
+        totems_string_free(raw)
+    }
+
+    func play(row: Int) {
+        message = ""
+        if totems_play(core, seq, UInt32(row)) != 0 {
+            tick()
+        }
+    }
+
+    /// Files are being ticked: a touch on a row ticks it, or unticks it.
+    var ticking: Bool {
+        status.selected > 0
+    }
+
+    /// A touch on row `row`: play it; while files are ticked, tick it instead.
+    func touch(row: Int) {
+        if ticking {
+            tick(row: row)
+        } else {
+            play(row: row)
+        }
+    }
+
+    /// Tick row `row` and play it, as the desktop's Ctrl+click does, or
+    /// untick it. The first tick is a long press.
+    func tick(row: Int) {
+        message = ""
+        _ = totems_select(core, seq, UInt32(row))
+        tick()
+    }
+
+    func clearTicks() {
+        totems_select_clear(core)
+        tick()
+    }
+
+    /// The row below the selected one (`forward` false: above); in a
+    /// playlist view as Shuffle Playlist and Loop Playlist have it.
+    func step(forward: Bool) {
+        totems_step(core, forward ? 1 : 0)
+        tick()
+    }
+
+    /// Pause or go on; stopped or at the end, play the current file again.
+    func togglePause() {
+        totems_toggle_pause(core)
+    }
+
+    /// Go to `fraction` (0 to 1) of the current file. Stopped, it plays from there.
+    func seek(fraction: Double) {
+        guard current != nil, length > 0 else { return }
+        totems_seek(core, min(max(fraction, 0), 1) * length)
+    }
+
+    /// A finger is on the waveform: the next file waits until it is lifted.
+    func hold(_ on: Bool) {
+        totems_hold(core, on ? 1 : 0)
+    }
+
+    func setVolume(db: Float) {
+        totems_set_volume_db(core, db)
+    }
+
+    func stop() {
+        totems_stop(core)
+    }
+
+    func toggle(_ option: PlayOption) {
+        let on = !options.contains(option)
+        if on {
+            options.insert(option)
+        } else {
+            options.remove(option)
+        }
+        settings.set(on, forKey: option.key)
+        totems_set_option(core, option.rawValue, on ? 1 : 0)
+    }
+
+    // Playlists. They act on the selected file, as the desktop's keys do.
+
+    /// Add the ticked files (none ticked: the selected file; `all`: every
+    /// result) to playlist `name`, made if new.
+    @discardableResult
+    func add(to name: String, all: Bool) -> Bool {
+        defer { tick() }
+        return totems_playlist_add(core, name, all ? 1 : 0) != 0
+    }
+
+    /// In a playlist view: take the ticked files, or the selected one, out of it.
+    func removeFromPlaylist() {
+        totems_playlist_remove(core)
+        tick()
+    }
+
+    func undoRemove() {
+        totems_playlist_undo(core)
+        tick()
+    }
+
+    /// In a playlist view: move the selected file one row up or down.
+    func moveInPlaylist(up: Bool) {
+        totems_playlist_move(core, up ? 1 : 0)
+        tick()
+    }
+
+    /// The app is in front again: playlists may have been copied in or changed.
+    func reloadPlaylists() {
+        totems_playlists_reload(core)
+    }
+}

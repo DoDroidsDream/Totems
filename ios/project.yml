@@ -1,0 +1,53 @@
+# XcodeGen spec for the iPhone proof app. ios/build.sh builds the Rust
+# library and turns this into TotemsProof.xcodeproj.
+name: TotemsProof
+options:
+  bundleIdPrefix: app.totems
+  deploymentTarget:
+    iOS: "17.0"
+schemes:
+  TotemsProof:
+    build:
+      targets:
+        TotemsProof: all
+    test:
+      targets: [TotemsProofUITests]
+targets:
+  # Types a search, taps a result and waits for the playhead to move:
+  # xcodebuild test -project ios/TotemsProof.xcodeproj -scheme TotemsProof
+  #   -destination 'platform=iOS Simulator,name=iPhone 17 Pro Max'
+  TotemsProofUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [TotemsProofUITests]
+    dependencies:
+      - target: TotemsProof
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: "YES"
+  TotemsProof:
+    type: application
+    platform: iOS
+    sources: [TotemsProof]
+    info:
+      path: TotemsProof/Info.plist
+      properties:
+        CFBundleDisplayName: Totems
+        UILaunchScreen: {}
+        # The Documents folder shows in the Files app and in Finder: audio
+        # copied there is indexed.
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        # Autoplay Next goes on with the screen locked or another app in
+        # front, as the desktop's does while minimised.
+        UIBackgroundModes: [audio]
+    settings:
+      base:
+        SWIFT_OBJC_BRIDGING_HEADER: ffi/include/totems.h
+        "LIBRARY_SEARCH_PATHS[sdk=iphoneos*]": $(PROJECT_DIR)/../target/aarch64-apple-ios/release
+        "LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]": $(PROJECT_DIR)/../target/aarch64-apple-ios-sim/release
+        # Only an Apple-silicon simulator library is built.
+        "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+        # What rustc lists for the static library (--print native-static-libs).
+        OTHER_LDFLAGS: -ltotems_ffi -framework AVFAudio -framework AudioToolbox -framework CoreAudio -framework Foundation -framework CoreFoundation -lobjc -liconv
+        ENABLE_BITCODE: "NO"

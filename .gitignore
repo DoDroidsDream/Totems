@@ -1,1 +1,4 @@
 /target
+# Made by ios/build.sh (XcodeGen).
+/ios/TotemsProof.xcodeproj
+/ios/TotemsProof/Info.plist

@@ -1,0 +1,18 @@
+[package]
+name = "totems-ffi"
+version = "0.1.0"
+edition = "2024"
+description = "C interface to totems-core for the iPhone proof app: search and play."
+
+[lib]
+# A static library and nothing else: as an rlib too, under the release
+# profile's LTO, the archive was 64 MB of LLVM bitcode that Apple's tools
+# can't read (rustc's LLVM is newer than Xcode's), against 14 MB of code.
+crate-type = ["staticlib"]
+
+[dependencies]
+totems-core = { path = "../../core" }
+
+# The tests' index cache goes to the temp folder, never the user's.
+[dev-dependencies]
+totems-core = { path = "../../core", features = ["test-support"] }

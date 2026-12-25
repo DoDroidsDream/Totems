@@ -405,6 +405,7 @@ fn a_bad_regex_stops_the_parse() {
 }
 
 /// Windows drops the ending: `foo.` listed the files of `foo` again.
+#[cfg(windows)]
 #[test]
 fn a_folder_name_ending_in_a_dot_is_left_out() {
     let b = tmpdir("traildot");
@@ -420,6 +421,7 @@ fn a_folder_name_ending_in_a_dot_is_left_out() {
 }
 
 /// Its files were indexed under a path that doesn't exist.
+#[cfg(windows)]
 #[test]
 fn a_folder_name_that_is_not_unicode_is_left_out() {
     use std::os::windows::ffi::OsStringExt;

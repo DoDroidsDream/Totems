@@ -34,7 +34,7 @@ switches the feature on as a dev-dependency only, so the shipped build never has
 | `core/src/player.rs` | Preview engine: decoder thread, lock-free ring buffer, markers, audio callback, volume/clip |
 | `core/src/workers.rs` | Background header probes (Length column) and waveform peak computation |
 | `core/src/region.rs` | Export a waveform selection to WAV; cleanup of exported files |
-| `core/src/playlist.rs` | Playlists: `.m3u8` files in one folder, parsed and written; the `playlists` I/O thread |
+| `core/src/playlist.rs` | Playlists: `.m3u8` files in one folder, parsed and written; the `playlists` I/O thread. Also which row plays when a file ends (`next_row`, `shuffled_row`) and a playlist's search (`playlist_query`): the desktop and the phone share them |
 | `core/src/selection.rs` | Several selected rows as sorted ranges (`Multi`), kept across new results; the text Ctrl+C copies |
 | `core/src/tap.rs` | The spectrum analyser's tap: the ring the audio callback copies its output into while the analyser is on |
 | `src/spectrum.rs` | Spectrum analyser (View › Spectrum, off by default): the FFT, the curve's motion, the drawing |
@@ -69,6 +69,82 @@ numbers go stale.
 | Number, size, date, time text | `fn fmt_size`, `fn fmt_date`, `fn fmt_len`, `fn fmt_time` |
 | Playback going on with no frame drawn (minimised) | `fn logic`, `fn next_look` |
 | Tests | `mod tests`; `mod app_tests`, at the end of the file, runs the whole app without a window |
+
+## iPhone proof (`ios/`)
+
+`ios/ffi` (`totems-ffi`, a workspace member that the root's build, test and clippy leave out) is a
+C interface to the core (`ios/ffi/include/totems.h`): index one folder, search, play, pause, seek,
+the waveform's peaks (`workers::Waves`, folded to one (min, max) a column as the desktop draws it
+unzoomed), what plays when a file ends, and playlists. `ios/TotemsProof` is a one-screen SwiftUI
+app on it, in the dark theme's colours (`Style.swift`). `ios/build.sh` builds both static
+libraries and the Xcode project (full Xcode and XcodeGen needed). Test the interface on a Mac with
+`cargo test --release -p totems-ffi`.
+
+- **The rules are the desktop's, kept in `ios/ffi/src/lib.rs`, not in Swift:** `autoplay_next`,
+  `add_to_playlist`, `remove_from_playlist`, `undo_remove`, `move_in_playlist` and
+  `pump_playlists` follow `App`'s of the same names. `totems_poll` (30 times a second, also while
+  the list is scrolled and while the app is in the background) is what `App::logic` is there: it
+  starts the next file. The search's rows stay in Rust (`totems_rows` hands them out 500 at a
+  time), so the next file is found in all of them.
+- **One file is selected: the one last played.** The playlist commands act on it, as the
+  desktop's keys act on the selection. There is no selecting without playing (no Autoplay on
+  Select tick).
+- **Several files are ticked** (`Inner::multi`, the desktop's `Multi`): a long press ticks a row
+  and plays it (Ctrl+click), and while any is ticked a touch ticks or unticks. Add then adds them
+  all and unticks them; in a playlist view Remove takes them all out, one Undo putting them back.
+  Unlike the desktop's, the ticks are kept by path through other searches, so files of several
+  searches go in together, in the order ticked (the desktop: list order). While any is ticked
+  nothing moves on when a file ends, as on the desktop with several rows selected.
+- **The screen:** search box with a `pl:` button (File › Playlists as a pop-out: a touch searches
+  one); the list; the waveform strip (a touch seeks, a drag scrubs, and a file that ends under the
+  finger waits for it to lift); previous / play or pause / stop / next; `+` (Ctrl+P's menu: "Add
+  to" or "Add 3 to", the playlists, "New…", "All N Results…", and in a playlist view Remove, Move
+  Up, Move Down, Undo Remove); `≡` (the Playback menu's ticks, kept between runs); the status bar (counts,
+  notices with Undo, and on the right the ticks that count for this list).
+- **Not the desktop's, decided here (2026-12-25) and open to Liam:** Next and Previous follow
+  Loop Playlist round the ends and Shuffle Playlist's order (Previous goes back through what
+  played); playlists are in `Documents/Playlists`; `UIBackgroundModes: audio`, so Autoplay Next
+  goes on with the screen locked.
+- **Playlists hold relative paths** (`Io::save_relative`): an iPhone app's folder has another
+  path after an install, and a playlist of full paths would lose every file
+  (`playlists_through_the_c_interface` moves the folder). A playlist made on the PC holds
+  `F:\…` paths, which name nothing on a phone: how those map to the phone's copies is not decided.
+
+Found on 2026-12-25, on a Mac and in the iPhone simulator (iOS 26.5); nothing has run on a phone.
+The UI tests (`ios/TotemsProofUITests`: search and transport, Autoplay Next also from the home
+screen, playlists with Loop Playlist and Shuffle Playlist, ticking several files, the list
+scrolling, a long MP3) run in a folder and with
+settings of their own: `xcodebuild test -project ios/TotemsProof.xcodeproj -scheme TotemsProof
+-destination 'platform=iOS Simulator,name=iPhone 17' CODE_SIGNING_ALLOWED=NO`.
+
+- **Not measured: the cost of the background mode.** The engine keeps its output stream running
+  while nothing plays (the desktop's design: a sound starts on the next buffer). With the
+  background mode on, iOS may then never suspend the app. To be looked at on a phone.
+- **Paths are compared as on Windows** (`playlist::key`: case folded). An iPhone's disk tells
+  `Kick.wav` from `kick.wav`; a playlist can't hold both.
+- **The core builds for `aarch64-apple-ios` and `-sim` as it is.**
+- **cpal never sets up the audio session.** The app must set the category (`.playback`) and
+  activate it before `Player::start`, or the mute switch silences Totems.
+- **Something must call `Player::poll`**: a route change (headphones out) kills the stream, and
+  only `poll` opens it again.
+- **The watcher (`notify`'s kqueue on iOS) holds every file and folder open**, one descriptor
+  each (553 open for 517 files in the simulator), and the entries of the folder the root is in
+  too. With 256 to a process (macOS's start value, taken to be iOS's; not measured on a phone), a
+  folder of 400 files was never indexed at all: the scan had none left. `totems-ffi` raises the
+  limit to 10,240 at start, room for some 10,000 files.
+- **It also loses changes.** In the simulator, 2,000 files written by 8 writers into a watched
+  folder left the index at 1,481 of 2,517, for good; 13 tracks and 500 files copied into new
+  folders were all found. On a Mac with the same watcher: 281 of 2,001
+  (`a_big_copy_into_a_watched_folder_is_fully_indexed`), and
+  `random_changes_through_the_watcher_match_a_scan` fails. Run the core's tests with it:
+  `cargo test --release -p totems-core --features notify/macos_kqueue`.
+- **On a Mac (FSEvents) live updates stop under a root whose path goes through a link**
+  (`/var` → `/private/var`, which the temp folder's does): events come with the resolved path.
+- **The core's tests don't all pass off Windows:** 14 need `mklink`, drive letters, the ANSI code
+  page, a case-sensitive disk or a path over 1,024 bytes. Two more only compiled on Windows and
+  are now `#[cfg(windows)]`.
+- **Speed is no problem on ARM without the AVX2 path** (Apple M-series): resampler 44.1→48 kHz
+  stereo 0.70 ms per second of audio, callback 94 ns for a 480-frame buffer at 0 dB.
 
 ## Threads
 
@@ -227,6 +303,10 @@ numbers go stale.
 - **A failed save is kept by the thread** and tried again every 2 s, before a reload and at exit;
   until it succeeds a reload returns the unsaved text, not the file. At exit `on_exit` waits for
   the queue, 3 s at most.
+- **The desktop writes full paths** (`Io::save`). `Io::save_relative` writes a file in the
+  playlists' folder, or in the folder that one is in, from there (`../Kicks/a.wav`), which
+  `parse_m3u` has always read: for a phone, where the app's folder is another one after an
+  install. Only `ios/ffi` uses it.
 - Files are UTF-8. UTF-16 with its mark is read too, and saved as UTF-8 with a mark. Anything else is
   read in the Windows ANSI code page, and written back in it if every character survives, else in
   UTF-8. A file that couldn't be read in full is shown but never saved (`Loaded::unclear`).
@@ -365,7 +445,8 @@ plays what is there; it is past the end only when the seek fails.
   `Player::played_nothing` tells a file with no audio in it from one that played: twenty in a
   row that fail or play nothing stop Autoplay Next, also with Loop Playlist on. Nothing moves on
   while the waveform is being dragged. After the playing file is taken out of its playlist, the
-  files that followed it are remembered by path (`FOLLOWERS`): rows move. Delete with several
+  files that followed it are remembered by path (`FOLLOWERS`): rows move. The pick itself is in
+  the core (`playlist::next_row`, `shuffled_row`), where the phone (`ios/ffi`) takes it from too. Delete with several
   rows selected takes them all out in one pass per playlist (`Playlist::remove_all`, undone by
   `put_back`: one save, one undo step); a drag from a selected row carries them all (`MAX_DRAG`).
 

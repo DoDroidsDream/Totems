@@ -1,0 +1,366 @@
+import XCTest
+
+/// The proof, on a simulator or a phone: type a search, tap a result, and
+/// the engine's playhead moves; then the transport and the waveform.
+/// Screenshots go to SHOT_DIR if it is set (pass it to xcodebuild as
+/// TEST_RUNNER_SHOT_DIR).
+final class TotemsProofUITests: XCTestCase {
+    private let app = XCUIApplication()
+
+    private func row(_ name: String) -> XCUIElement {
+        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", name)).firstMatch
+    }
+
+    private func shot(_ name: String) {
+        let png = XCUIScreen.main.screenshot().pngRepresentation
+        let keep = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+        keep.name = name
+        keep.lifetime = .keepAlways
+        add(keep)
+        if let dir = ProcessInfo.processInfo.environment["SHOT_DIR"] {
+            try? png.write(to: URL(fileURLWithPath: dir).appendingPathComponent(name + ".png"))
+        }
+    }
+
+    /// The player as the app reports it: state (0 idle, 1 playing, 2 paused,
+    /// 3 ended), position, length, file.
+    private var player: (state: Int, position: Double, length: Double, file: String) {
+        let parts = ((app.staticTexts["time"].value as? String) ?? "").split(separator: " ", maxSplits: 3).map(String.init)
+        guard parts.count >= 3 else { return (0, 0, 0, "") }
+        return (Int(parts[0]) ?? 0, Double(parts[1]) ?? 0, Double(parts[2]) ?? 0, parts.count > 3 ? parts[3] : "")
+    }
+
+    /// Start on a folder of the test's own with the four demo sounds (Kick
+    /// 808 0.6 s, Snare Noise 0.4 s, Sweep Up 2 s, Tone 440 1.5 s), quietly,
+    /// with nothing ticked under Playback and no playlists.
+    private func start() {
+        app.launchEnvironment["TOTEMS_VOLUME_DB"] = "-40"
+        app.launchEnvironment["TOTEMS_TEST_ROOT"] = "TotemsUITest"
+        app.launchEnvironment["TOTEMS_TEST_RESET"] = "1"
+        app.launch()
+        XCTAssert(row("Kick 808.wav").waitForExistence(timeout: 15), "the demo sounds were not indexed")
+    }
+
+    private var status: String {
+        app.staticTexts["status"].label
+    }
+
+    private func type(_ text: String) {
+        let field = app.textFields["Search"]
+        field.tap()
+        if let old = field.value as? String, !old.isEmpty {
+            field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: old.count))
+        }
+        field.typeText(text + "\n")
+    }
+
+    /// Open a pop-out by its button and touch one of its rows.
+    private func pick(_ button: String, _ item: String) {
+        app.buttons[button].tap()
+        let entry = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", item)).firstMatch
+        XCTAssert(entry.waitForExistence(timeout: 3), "no '\(item)' under \(button)")
+        entry.tap()
+    }
+
+    /// Close the open pop-out: a touch outside it.
+    private func closePopOut() {
+        app.otherElements["close"].coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.3)).tap()
+    }
+
+    /// The names in the list, top to bottom.
+    private var names: [String] {
+        app.scrollViews.firstMatch.buttons.allElementsBoundByIndex.map { $0.label.components(separatedBy: ".wav").first ?? "" }
+    }
+
+    /// Looks as often as it can: a sound of 0.4 s is over between two
+    /// looks a second apart.
+    private func wait(_ what: String, within: TimeInterval = 6, _ test: () -> Bool) {
+        let end = Date().addingTimeInterval(within)
+        while !test() {
+            if Date() > end {
+                XCTFail("\(what): player was \(player), status '\(status)', list \(names)")
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.03)
+        }
+    }
+
+    func testSearchPlayAndTransport() {
+        start()
+        shot("1-start")
+
+        // Type a search: three of the demo sounds, in name order.
+        let field = app.textFields["Search"]
+        field.tap()
+        field.typeText("kick | sweep | tone")
+        wait("three files found") { self.app.staticTexts["status"].label.hasPrefix("3 of ") }
+        XCTAssertFalse(row("Snare Noise.wav").exists)
+        field.typeText("\n")
+
+        // Tap a result: it plays, and the playhead moves.
+        row("Sweep Up.wav").tap()
+        wait("the sweep playing") { self.player.state == 1 && self.player.position > 0.3 && self.player.file == "Sweep Up.wav" }
+        XCTAssertEqual(player.length, 2.0, accuracy: 0.01)
+        shot("2-playing")
+
+        // Pause holds the position.
+        app.buttons["playpause"].tap()
+        wait("paused") { self.player.state == 2 }
+        let held = player.position
+        Thread.sleep(forTimeInterval: 0.4)
+        XCTAssertEqual(player.position, held, accuracy: 0.03)
+        shot("3-paused")
+
+        // A touch on the waveform seeks: three quarters along is 1.5 s of 2.
+        let strip = app.otherElements["waveform"]
+        strip.coordinate(withNormalizedOffset: CGVector(dx: 0.75, dy: 0.5)).tap()
+        wait("the seek") { abs(self.player.position - 1.5) < 0.12 }
+        XCTAssertEqual(player.state, 2, "a seek while paused stays paused")
+        shot("4-seeked")
+
+        // Next and previous go by the list.
+        app.buttons["next"].tap()
+        wait("next: the tone") { self.player.file == "Tone 440.wav" && self.player.state == 1 && self.player.position > 0.2 }
+        shot("5-next")
+        app.buttons["previous"].tap()
+        wait("previous: the sweep") { self.player.file == "Sweep Up.wav" && self.player.state == 1 }
+        app.buttons["previous"].tap()
+        wait("previous: the kick") { self.player.file == "Kick 808.wav" }
+        app.buttons["previous"].tap() // the first row: nothing before it
+        XCTAssertEqual(player.file, "Kick 808.wav")
+
+        // At the end, play starts it again; stop stops; play after stop too.
+        app.buttons["next"].tap()
+        wait("the sweep ending") { self.player.file == "Sweep Up.wav" && self.player.state == 3 }
+        app.buttons["playpause"].tap()
+        wait("played again") { self.player.state == 1 }
+        app.buttons["stop"].tap()
+        wait("stopped") { self.player.state == 0 }
+        shot("6-stopped")
+        app.buttons["playpause"].tap()
+        wait("play after stop") { self.player.state == 1 && self.player.position > 0.2 }
+
+        // A drag along the waveform scrubs.
+        strip.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.5))
+            .press(forDuration: 0.1, thenDragTo: strip.coordinate(withNormalizedOffset: CGVector(dx: 0.6, dy: 0.5)))
+        XCTAssertGreaterThan(player.position, 1.0, "\(player)")
+        wait("the sound ending") { self.player.state == 3 }
+        shot("7-ended")
+    }
+
+    /// Autoplay Next: when a file ends the next row plays, down to the last,
+    /// also with the app out of sight; the tick is kept between runs.
+    func testAutoplayNext() {
+        start()
+        XCTAssertEqual(app.staticTexts["modes"].label, "")
+        pick("playback", "Autoplay Next")
+        XCTAssertEqual(app.buttons["autoplayNext"].value as? String, "on")
+        shot("9-playback-menu")
+        closePopOut()
+        XCTAssertEqual(app.staticTexts["modes"].label, "Autoplay Next")
+
+        row("Kick 808.wav").tap()
+        wait("the kick") { self.player.file == "Kick 808.wav" && self.player.state == 1 }
+        wait("on to the snare") { self.player.file == "Snare Noise.wav" }
+        wait("on to the sweep") { self.player.file == "Sweep Up.wav" && self.player.state == 1 }
+        shot("10-autoplay-next")
+        // Out of sight (the home screen): it still moves on.
+        XCUIDevice.shared.press(.home)
+        Thread.sleep(forTimeInterval: 2.5)
+        app.activate()
+        XCTAssertEqual(player.file, "Tone 440.wav", "the next file didn't start while the app was out of sight")
+        wait("the end of the list") { self.player.state == 3 }
+        Thread.sleep(forTimeInterval: 0.5)
+        XCTAssertEqual(player.file, "Tone 440.wav")
+
+        // Stop is the end of it; the tick is still there after a restart.
+        row("Kick 808.wav").tap()
+        app.buttons["stop"].tap()
+        Thread.sleep(forTimeInterval: 1)
+        XCTAssertEqual(player.file, "Kick 808.wav")
+        app.terminate()
+        app.launchEnvironment["TOTEMS_TEST_RESET"] = nil
+        app.launch()
+        XCTAssert(row("Kick 808.wav").waitForExistence(timeout: 15))
+        XCTAssertEqual(app.staticTexts["modes"].label, "Autoplay Next")
+        pick("playback", "Autoplay Next")
+        closePopOut()
+        XCTAssertEqual(app.staticTexts["modes"].label, "")
+    }
+
+    /// Playlists: add files, search one, move and remove a row and put it
+    /// back, add every result, and Loop Playlist and Shuffle Playlist.
+    func testPlaylists() {
+        start()
+        // No playlists yet.
+        app.buttons["playlists"].tap()
+        XCTAssert(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'No playlists'")).firstMatch.waitForExistence(timeout: 3))
+        closePopOut()
+
+        // The + adds the selected file: to a new playlist, then to that one.
+        row("Tone 440.wav").tap()
+        app.buttons["stop"].tap()
+        app.buttons["add"].tap()
+        app.buttons["New…"].tap()
+        let name = app.textFields["playlist-name"]
+        XCTAssert(name.waitForExistence(timeout: 3))
+        name.typeText("Mix\n")
+        wait("added") { self.status == "Added to Mix" }
+        row("Kick 808.wav").tap()
+        app.buttons["stop"].tap()
+        pick("add", "Mix")
+        wait("added") { self.status == "Added to Mix" }
+        pick("add", "Mix")
+        wait("there already") { self.status == "Already in Mix" }
+
+        // The playlists' pop-out searches one: its own order, not by name.
+        app.buttons["playlists"].tap()
+        shot("11-playlists")
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Mix'")).firstMatch.tap()
+        wait("the playlist") { self.status.hasPrefix("2 of 4 files") }
+        XCTAssertEqual(app.textFields["Search"].value as? String, "pl:Mix ")
+        XCTAssertEqual(names, ["Tone 440", "Kick 808"])
+
+        // Move the kick (selected) up, take it out, put it back.
+        app.buttons["add"].tap()
+        shot("12-playlist-keys")
+        app.buttons["Move Up"].tap()
+        wait("moved up") { self.names == ["Kick 808", "Tone 440"] }
+        app.buttons["Move Down"].tap()
+        wait("moved down") { self.names == ["Tone 440", "Kick 808"] }
+        app.buttons["Move Up"].tap()
+        wait("moved up again") { self.names == ["Kick 808", "Tone 440"] }
+        app.buttons["Remove from Mix"].tap()
+        wait("taken out") { self.names == ["Tone 440"] && self.status == "Removed from Mix" }
+        shot("13-removed")
+        app.buttons["undo"].tap()
+        wait("put back") { self.names == ["Kick 808", "Tone 440"] }
+
+        // Every result at once, into another playlist.
+        type("snare | kick")
+        wait("two found") { self.status.hasPrefix("2 of 4 files") }
+        pick("add", "All 2 Results")
+        app.buttons["New…"].tap()
+        XCTAssert(name.waitForExistence(timeout: 3))
+        name.typeText("Short\n")
+        wait("both added") { self.status == "Added 2 to Short" }
+        type("pl:Short")
+        wait("the short ones") { self.names == ["Kick 808", "Snare Noise"] }
+
+        // Loop Playlist: from the last file round to the first.
+        pick("playback", "Loop Playlist")
+        closePopOut()
+        XCTAssertEqual(app.staticTexts["modes"].label, "Loop Playlist")
+        row("Snare Noise.wav").tap()
+        wait("the snare") { self.player.file == "Snare Noise.wav" }
+        wait("round to the kick") { self.player.file == "Kick 808.wav" }
+        wait("and the snare again") { self.player.file == "Snare Noise.wav" }
+        app.buttons["stop"].tap()
+
+        // Shuffle Playlist: each file once, then it stops; the list keeps its order.
+        pick("playback", "Loop Playlist")
+        app.buttons["shufflePlaylist"].tap()
+        closePopOut()
+        XCTAssertEqual(app.staticTexts["modes"].label, "Shuffle")
+        row("Kick 808.wav").tap()
+        wait("the kick") { self.player.file == "Kick 808.wav" }
+        wait("the other one, and no more") { self.player.file == "Snare Noise.wav" && self.player.state == 3 }
+        Thread.sleep(forTimeInterval: 1)
+        XCTAssertEqual(player.file, "Snare Noise.wav")
+        XCTAssertEqual(names, ["Kick 808", "Snare Noise"])
+        shot("14-shuffle")
+    }
+
+    /// Several files at once: a long press ticks the first, a touch the
+    /// rest (through another search too), and + adds them all, or in a
+    /// playlist view takes them all out.
+    func testSelectSeveral() {
+        start()
+        row("Kick 808.wav").press(forDuration: 0.7)
+        wait("one ticked, and playing") { self.status == "1 selected" && self.player.file == "Kick 808.wav" }
+        row("Tone 440.wav").tap()
+        row("Sweep Up.wav").tap()
+        wait("three ticked") { self.status == "3 selected" }
+        row("Sweep Up.wav").tap()
+        wait("a second touch unticks") { self.status == "2 selected" }
+        XCTAssertEqual(row("Tone 440.wav").value as? String, "ticked")
+        XCTAssertEqual(row("Sweep Up.wav").value as? String, "")
+        // The ticks stay through another search.
+        type("snare")
+        wait("the snare alone") { self.names == ["Snare Noise"] }
+        XCTAssertEqual(status, "2 selected")
+        row("Snare Noise.wav").tap()
+        wait("three ticked") { self.status == "3 selected" }
+        shot("15-ticked")
+        app.buttons["add"].tap()
+        XCTAssert(app.staticTexts["Add 3 to"].waitForExistence(timeout: 3))
+        shot("16-add-several")
+        app.buttons["New…"].tap()
+        let name = app.textFields["playlist-name"]
+        XCTAssert(name.waitForExistence(timeout: 3))
+        name.typeText("Three\n")
+        wait("all three added") { self.status == "Added 3 to Three" }
+        // In the order ticked, and no ticks left: a touch plays again.
+        type("pl:Three")
+        wait("the playlist") { self.names == ["Kick 808", "Tone 440", "Snare Noise"] }
+        row("Tone 440.wav").tap()
+        wait("a touch plays") { self.player.file == "Tone 440.wav" && self.player.state == 1 }
+        XCTAssertFalse(app.buttons["clear"].exists)
+
+        // Two of them out in one go, and back with one Undo.
+        row("Kick 808.wav").press(forDuration: 0.7)
+        row("Snare Noise.wav").tap()
+        wait("two ticked") { self.status == "2 selected" }
+        pick("add", "Remove 2 from Three")
+        wait("both out") { self.names == ["Tone 440"] && self.status == "Removed 2 from Three" }
+        app.buttons["undo"].tap()
+        wait("both back") { self.names == ["Kick 808", "Tone 440", "Snare Noise"] }
+
+        // Clear unticks everything.
+        row("Kick 808.wav").press(forDuration: 0.7)
+        wait("one ticked") { self.status == "1 selected" }
+        app.buttons["clear"].tap()
+        wait("none ticked") { self.status.hasPrefix("3 of 4 files") }
+        app.buttons["stop"].tap()
+    }
+
+    /// With more files in Documents than fit on the screen: the list scrolls
+    /// under a finger, though its rows take touches and long presses.
+    func testTheListScrolls() throws {
+        app.launchEnvironment["TOTEMS_VOLUME_DB"] = "-40"
+        app.launch()
+        XCTAssert(row("Kick 808.wav").waitForExistence(timeout: 15), "the demo sounds were not indexed")
+        let list = app.scrollViews.firstMatch
+        let top = list.buttons.firstMatch.label
+        try XCTSkipUnless(app.staticTexts["status"].label.hasPrefix("17 of "), "not the 17 files this was written for")
+        XCTAssertFalse(row("Tone 440.wav").isHittable)
+        list.swipeUp()
+        wait("the last row in view") { self.row("Tone 440.wav").isHittable }
+        XCTAssertEqual(player.file, "", "a swipe is not a touch on a row")
+        list.swipeDown()
+        wait("the first row back") { list.buttons.firstMatch.label == top && list.buttons.firstMatch.isHittable }
+    }
+
+    /// A long MP3, if one has been copied into Documents: it plays, its
+    /// waveform is drawn, and a touch half way along goes half way in.
+    func testALongTrack() throws {
+        app.launchEnvironment["TOTEMS_VOLUME_DB"] = "-40"
+        app.launch()
+        XCTAssert(row("Kick 808.wav").waitForExistence(timeout: 15), "the demo sounds were not indexed")
+        let field = app.textFields["Search"]
+        field.tap()
+        field.typeText(".mp3\n")
+        wait("the search") { self.app.staticTexts["status"].label.contains(" of ") && !self.row("Kick 808.wav").exists }
+        let track = app.buttons.matching(NSPredicate(format: "label CONTAINS '.mp3'")).firstMatch
+        try XCTSkipUnless(track.exists, "no MP3 in Documents")
+        track.tap()
+        wait("the track playing") { self.player.state == 1 && self.player.position > 1.0 && self.player.length > 30 }
+        let length = player.length
+        app.otherElements["waveform"].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        wait("the seek to the middle") { abs(self.player.position - length / 2) < length * 0.03 + 2 }
+        XCTAssertEqual(player.state, 1)
+        shot("8-long-track")
+        app.buttons["stop"].tap()
+        wait("stopped") { self.player.state == 0 }
+    }
+}

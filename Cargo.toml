@@ -5,7 +5,7 @@ edition = "2024"
 description = "Instant search and preview for every audio file on your machine."
 
 [workspace]
-members = ["core"]
+members = ["core", "ios/ffi"]
 # So that build, test and clippy at the root cover both packages.
 default-members = [".", "core"]
 

@@ -6,7 +6,7 @@ use crate::decode::Info;
 use crate::index::{Index, default_roots};
 use crate::indexer::Indexer;
 use crate::player::{MAX_DB, MIN_DB, Player, State};
-use crate::playlist::{Playlist, Playlists};
+use crate::playlist::{Playlist, Playlists, next_row, playlist_query, shuffled_row};
 use crate::query::{Options, Query, SortKey, mentions_playlist, search_in};
 use crate::selection::{MAX_COPY, Multi, clipboard_text};
 use crate::spectrum::{self, Spectrum};
@@ -3695,27 +3695,6 @@ const FOLLOWERS: usize = 100;
 /// Autoplay Next gives up after this many files in a row fail to play.
 const MAX_NEXT_FAILS: u32 = 20;
 
-/// The row Autoplay Next plays: `after`, the one following the file that
-/// just ended. Past the last row: none, or with `looping` the first.
-fn next_row(after: usize, looping: bool, len: usize) -> Option<usize> {
-    if after < len { Some(after) } else { (looping && len > 0).then_some(0) }
-}
-
-/// Shuffle Playlist: the row to play after `row` (None: that file has been
-/// taken out of the list), picked by `rnd` from the rows that haven't
-/// `played`. When every row has: none, or with `looping` any row but this
-/// one (the only row, if there is one), and true: a new round starts.
-fn shuffled_row(row: Option<usize>, len: usize, looping: bool, played: impl Fn(usize) -> bool, rnd: u64) -> (Option<usize>, bool) {
-    let pick = |rows: Vec<usize>| (!rows.is_empty()).then(|| rows[(rnd % rows.len() as u64) as usize]);
-    if let Some(r) = pick((0..len).filter(|&r| Some(r) != row && !played(r)).collect()) {
-        return (Some(r), false);
-    }
-    if !looping || len == 0 {
-        return (None, false);
-    }
-    (pick((0..len).filter(|&r| Some(r) != row).collect()).or(Some(0)), true)
-}
-
 /// Player state icon in the status bar.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Transport {
@@ -4012,17 +3991,6 @@ const NEW_NAME_W: f32 = 140.0;
 
 /// Most files Ctrl+Shift+P adds at once (an empty search is everything).
 const MAX_PLAYLIST_ADD: usize = 100_000;
-
-/// The search for playlists `names`: `pl:A;B `, quoted if a name has a
-/// space or search syntax in it.
-fn playlist_query(names: &[&str]) -> String {
-    let body = names.join(";");
-    if body.contains(|c: char| c.is_whitespace() || "|<>!\"".contains(c)) {
-        format!("pl:\"{body}\" ")
-    } else {
-        format!("pl:{body} ")
-    }
-}
 
 /// Tab after a `pl:` word at the end of the query: fill in the playlists
 /// whose names start with what's typed after the last `;` (all of them
@@ -4797,34 +4765,6 @@ mod tests {
     }
 
     #[test]
-    fn shuffle_plays_every_file_once_then_stops_or_starts_over() {
-        for looping in [false, true] {
-            let (n, mut row, mut x) = (7usize, 2usize, 0x9E37_79B9_7F4A_7C15u64);
-            let mut played = std::collections::HashSet::from([row]);
-            let mut order = vec![row];
-            for _ in 0..n - 1 {
-                x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
-                let (next, again) = shuffled_row(Some(row), n, looping, |r| played.contains(&r), x >> 33);
-                assert!(!again);
-                row = next.expect("files left");
-                assert!(played.insert(row), "row {row} played twice: {order:?}");
-                order.push(row);
-            }
-            assert_eq!(played.len(), n);
-            assert_ne!(order, [2, 3, 4, 5, 6, 0, 1], "not just the list's order");
-            // Every file has had its turn.
-            let (next, again) = shuffled_row(Some(row), n, looping, |r| played.contains(&r), 5);
-            assert_eq!(again, looping);
-            assert_eq!(next.is_some(), looping);
-            assert_ne!(next, Some(row), "a new round doesn't start with the file that just ended");
-        }
-        assert_eq!(shuffled_row(Some(0), 1, true, |_| true, 9), (Some(0), true), "one file: it again");
-        assert_eq!(shuffled_row(None, 2, true, |_| true, 9), (Some(1), true), "it was taken out of the list");
-        assert_eq!(shuffled_row(Some(0), 1, false, |_| true, 9), (None, false));
-        assert_eq!(shuffled_row(Some(0), 0, true, |_| true, 9), (None, false));
-    }
-
-    #[test]
     fn playlist_options_survive_a_save() {
         let c = Config { shuffle_playlist: true, loop_playlist: true, ..Config::without_roots() };
         let back = load_config(&ron::to_string(&c).unwrap());
@@ -4906,14 +4846,6 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_file(p);
-    }
-
-    #[test]
-    fn autoplay_next_moves_on_one_row() {
-        assert_eq!(next_row(4, false, 10), Some(4));
-        assert_eq!(next_row(10, false, 10), None, "the last row is the end");
-        assert_eq!(next_row(10, true, 10), Some(0), "or goes on from the first");
-        assert_eq!(next_row(0, true, 0), None, "nothing left");
     }
 
     #[test]

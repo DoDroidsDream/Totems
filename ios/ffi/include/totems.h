@@ -1,0 +1,125 @@
+// C interface to totems-core (ios/ffi/src/lib.rs). Strings are UTF-8; text
+// that is returned is freed with totems_string_free.
+#ifndef TOTEMS_H
+#define TOTEMS_H
+#include <stdint.h>
+
+typedef struct Totems Totems;
+
+typedef struct {
+    uint64_t index_version; // goes up with every new index: search again
+    uint32_t files;         // files in the index
+    uint8_t scanning;       // 1 while a scan runs
+    uint8_t state;          // 0 idle, 1 playing, 2 paused, 3 ended
+    uint8_t loading;        // 1 until the audio asked for has started
+    uint8_t undo;           // 1: a removal from a playlist can be undone
+    double position;        // seconds
+    double duration;        // seconds; 0 if not known
+    uint32_t seq;           // the number of the search that `row` is a row of
+    int32_t row;            // the selected file's row; -1 if it isn't in those results
+    uint32_t shown;         // goes up when another file is selected: totems_shown
+    uint32_t playlists;     // goes up when the playlists change: search again
+    uint8_t playlists_ready; // 1 once the playlist folder has been read
+    uint32_t selected;      // how many files are ticked
+    uint32_t selection;     // goes up when the ticks change: totems_selected
+} TotemsStatus;
+
+// Index `root`, keep playlists in its "Playlists" folder, and open the audio
+// output. On iOS, set the AVAudioSession category and make it active first.
+// NULL if `root` isn't UTF-8.
+Totems *totems_start(const char *root);
+void totems_free(Totems *t);
+
+// Call from the main thread, 10 times a second or more: reopens the output
+// after a route change, plays the next file when one ends (Autoplay Next,
+// Shuffle Playlist, Loop Playlist), takes in playlists read in the
+// background, and fills `out`.
+void totems_poll(Totems *t, TotemsStatus *out);
+
+// Totems' query language. "error\t<why>", or
+// "ok\t<found>\t<microseconds>\t<seq>\t<missing>" followed by a field for each
+// playlist all the results come from (a pl: search; they are in playlist
+// order then), and one line a file for the first `limit`: "<name>\t<folder>".
+// `missing`: files of those playlists that aren't there. May be called off
+// the main thread.
+char *totems_search(Totems *t, const char *query, uint32_t limit);
+// More rows of search `seq`, the same lines; NULL after another search.
+char *totems_rows(Totems *t, uint32_t seq, uint32_t from, uint32_t count);
+
+// Play row `row` of search `seq` and select it. 0 if there is no such row,
+// or there has been another search since.
+int32_t totems_play(Totems *t, uint32_t seq, uint32_t row);
+// Several files at once, for the playlist commands. Tick row `row` of search
+// `seq` and play it (the desktop's Ctrl+click), or untick it if it is
+// ticked. 1: ticked now, 0: not, -1: no such row, or another search since.
+// Files stay ticked through other searches, in the order they were ticked.
+// While any is ticked, a file that ends is not followed by the next.
+int32_t totems_select(Totems *t, uint32_t seq, uint32_t row);
+void totems_select_clear(Totems *t);
+// The ticked rows of search `seq`, a line each; NULL after another search.
+char *totems_selected(Totems *t, uint32_t seq);
+
+// The row below (`forward` 0: above) the selected file; with none in the
+// list, the first. In a playlist view it follows Loop Playlist round the
+// ends and Shuffle Playlist's order.
+void totems_step(Totems *t, int32_t forward);
+void totems_stop(Totems *t);
+// Pause, or go on. At the end, or stopped: play the selected file from its start.
+void totems_toggle_pause(Totems *t);
+// Go to `secs` in the selected file. Stopped or at its end, it plays from there.
+void totems_seek(Totems *t, double secs);
+// 1 while a finger is on the waveform: a file that ends then waits for 0
+// before the next one plays.
+void totems_hold(Totems *t, int32_t on);
+// "<name>\t<folder>" of the selected file (the one last played); NULL if none.
+char *totems_shown(Totems *t);
+
+// The desktop's Playback menu: 0 Autoplay Next, 1 Shuffle Playlist, 2 Loop
+// Playlist (both in playlist views only), 3 Loop, 4 Crossfade Loop. All off
+// at the start.
+void totems_set_option(Totems *t, uint32_t option, int32_t on);
+
+typedef struct {
+    uint32_t filled; // columns filled so far, from the left
+    uint8_t done;    // the whole file has been read
+    uint8_t failed;  // no preview
+    double duration; // seconds, as read (the header's until done); 0 if not known
+} TotemsWave;
+
+// The waveform of the selected file, the whole file across `columns`:
+// `minmax` takes a (min, max) pair of -1..1 for each. Ask again until `done`.
+void totems_wave(Totems *t, float *minmax, uint32_t columns, TotemsWave *out);
+
+// 0 is full level, as the file is (the start-up level).
+void totems_set_volume_db(Totems *t, float db);
+
+// Playlists: .m3u8 files in <root>/Playlists, as the desktop's, but with the
+// files written from that folder ("../Kicks/a.wav"), since an app's folder
+// moves. "ok\t<folder>" ("waiting", "failed": not read yet, nothing can be
+// edited), then a line a playlist: "<name>\t<files>\t<its search>".
+char *totems_playlists(Totems *t);
+// Read the folder again (the app is back in front: files may have changed).
+void totems_playlists_reload(Totems *t);
+// Add the ticked files, in the order ticked, and untick them (none ticked:
+// the selected file; `all` 1: every result of the latest search) to the
+// playlist called `name`, made if there is none. 0: nothing was done.
+int32_t totems_playlist_add(Totems *t, const char *name, int32_t all);
+// In a playlist view: take the ticked files (none ticked: the selected
+// file, if it is in the list) out of the playlists shown; one undo puts
+// them all back. Move swaps the selected file with the row above (`up` 1)
+// or below.
+void totems_playlist_remove(Totems *t);
+void totems_playlist_undo(Totems *t);
+void totems_playlist_move(Totems *t, int32_t up);
+
+// What the last command has to say, once: "info\t<words>" or
+// "error\t<words>"; NULL if nothing.
+char *totems_notice(Totems *t);
+// Why the current file or the output failed; NULL if nothing did.
+char *totems_error(Totems *t);
+void totems_string_free(char *s);
+
+// Write four short test sounds into `dir`. Returns how many were written.
+int32_t totems_seed_demo(const char *dir);
+
+#endif
