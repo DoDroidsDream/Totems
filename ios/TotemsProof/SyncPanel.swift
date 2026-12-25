@@ -25,6 +25,13 @@ struct SyncPanel: View {
                     note("A sync is running")
                 } else {
                     offer(pc)
+                    // Another Totems on this network: a touch pairs with it instead.
+                    if !sync.others.isEmpty {
+                        line
+                        ForEach(sync.others) { other in
+                            dimRow(other.name) { sync.change(to: other) }
+                        }
+                    }
                 }
             } else {
                 pairing

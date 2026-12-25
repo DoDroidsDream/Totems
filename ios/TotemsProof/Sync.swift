@@ -164,6 +164,20 @@ final class Sync: ObservableObject {
         }
     }
 
+    /// The other copies of Totems on this network, while one is paired.
+    var others: [Found] {
+        guard let pc = paired else { return [] }
+        return found.filter { $0.id != pc.id }
+    }
+
+    /// Another PC than the paired one. A phone has one hub: the old one is
+    /// let go (what it sent stays until the new one's first sync).
+    func change(to pc: Found) {
+        guard progress == nil else { return }
+        forget()
+        choose(pc)
+    }
+
     /// Back to the list of PCs.
     func unchoose() {
         (chosen, problem) = (nil, "")

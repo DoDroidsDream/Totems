@@ -60,6 +60,13 @@ fn rig(tag: &str) -> (PathBuf, *mut Totems, bool) {
         std::fs::copy(dir.join("Snare Noise.wav"), dir.join("Drums").join("Hat.wav")).unwrap();
         files = 5;
     }
+    if tag == "flac" {
+        // macOS's own encoder; where there is none the test has nothing to play.
+        let (wav, flac) = (dir.join("Tone 440.wav"), dir.join("Tone 440.flac"));
+        if std::process::Command::new("afconvert").args(["-f", "flac", "-d", "flac"]).arg(wav).arg(flac).status().is_ok_and(|s| s.success()) {
+            files = 5;
+        }
+    }
     let t = unsafe { totems_start(c(dir.to_str().unwrap()).as_ptr()) };
     wait("the index", Duration::from_secs(10), || {
         let st = poll(t);
@@ -335,6 +342,41 @@ fn a_sync_through_the_c_interface() {
 
 /// The whole of the proof app, through the C interface: index a folder,
 /// search it, play a result. With no sound card the playing part is skipped.
+/// FLAC goes through the same engine: macOS's encoder writes one from a
+/// demo sound, and it plays with the WAV's length and the WAV's peaks (it
+/// is lossless). Not checked where there is no `afconvert`.
+#[test]
+fn a_flac_plays() {
+    let (dir, t, sound) = rig("flac");
+    if !dir.join("Tone 440.flac").is_file() {
+        eprintln!("no afconvert: FLAC not checked");
+        return done(&dir, t);
+    }
+    let (seq, _, names) = search(t, "tone .flac");
+    assert_eq!(names, ["Tone 440.flac"]);
+    if !sound {
+        return done(&dir, t);
+    }
+    assert_eq!(unsafe { totems_play(t, seq, 0) }, 1);
+    let mut st = poll(t);
+    wait("the FLAC to start", Duration::from_secs(5), || {
+        st = poll(t);
+        st.state == 1 && st.loading == 0 && st.position > 0.2
+    });
+    assert!((st.duration - 1.5).abs() < 0.01, "{st:?}");
+    assert!(unsafe { totems_error(t) }.is_null());
+    let mut cols = [0f32; 200];
+    let mut w = TotemsWave::default();
+    wait("the FLAC's waveform", Duration::from_secs(5), || {
+        unsafe { totems_wave(t, cols.as_mut_ptr(), 100, &mut w) };
+        w.done == 1
+    });
+    assert_eq!((w.filled, w.failed), (100, 0), "{w:?}");
+    assert!(cols[..196].chunks(2).all(|c| (c[0] + 0.4).abs() < 0.01 && (c[1] - 0.4).abs() < 0.01), "{cols:?}");
+    unsafe { totems_stop(t) };
+    done(&dir, t);
+}
+
 #[test]
 fn search_then_play_through_the_c_interface() {
     let (dir, t, sound) = rig("play");

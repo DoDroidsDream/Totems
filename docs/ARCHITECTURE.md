@@ -85,7 +85,9 @@ libraries and the Xcode project (full Xcode and XcodeGen needed). Test the inter
 `cargo test --release -p totems-ffi`. One file a job in `ios/ffi/src/`: `lib.rs` (the state, starting
 and stopping, what the app asks), `c.rs` (the C functions), `lookout.rs` (finding what was copied
 in), `playback.rs` (results, ticks, what plays next), `playlists.rs`, `sync.rs` (Phone Sync),
-`demo.rs` (the four test sounds), `tests.rs`.
+`demo.rs` (the four test sounds), `tests.rs`. The formats are the core's, all of symphonia's:
+`a_flac_plays` has macOS's encoder write a FLAC from a demo sound and finds the WAV's length and
+peaks in it.
 
 - **The rules are the desktop's, kept in `ios/ffi/src/` (`playback.rs`, `playlists.rs`), not in Swift:** `autoplay_next`,
   `add_to_playlist`, `remove_from_playlist`, `undo_remove`, `move_in_playlist` and
@@ -153,7 +155,10 @@ in), `playback.rs` (results, ticks, what plays next), `playlists.rs`, `sync.rs` 
     refused without it). The PC's token is in the Keychain by the PC's id (readable after the
     first unlock), the PC's id, name and last address in the settings; a 401, also in the middle
     of a sync, means the PC has taken this phone off its list: the phone forgets it and asks for
-    a code again.
+    a code again. A phone has one hub: any other Totems found on the network is listed dim under
+    the paired one, and a touch lets the old one go and asks for the new one's code (without
+    this a phone whose PC is gone for good could never pair again). What the old PC sent stays
+    until the new one's first sync.
   - **Swift moves bytes and decides nothing.** The manifest goes to `totems_sync_plan` as it
     came (off the main thread: the core looks at every file); the panel shows its `Todo`.
     `Fetcher` runs four `URLSession` download tasks at a time on one serial queue of its own and
@@ -201,7 +206,7 @@ Not checked: whether a cable copy (Finder, Apple Devices) keeps the Unicode form
 accents; if it doesn't, a playlist's line no longer finds that file.
 The UI tests (`ios/TotemsProofUITests`: search and transport, Autoplay Next also from the home
 screen, playlists with Loop Playlist and Shuffle Playlist, ticking several files, the list
-scrolling, a long MP3, the waveform's height, a tree written by `export::run`, pairing and a whole sync with a PC if one serves and
+scrolling, a long MP3, the waveform's height, a tree written by `export::run`, changing to another PC if two serve (`TEST_RUNNER_SYNC_PC`, `_SYNC_OTHER`, `_SYNC_OTHER_CODE`), pairing and a whole sync with a PC if one serves and
 `TEST_RUNNER_SYNC_CODE` gives its code, with `TEST_RUNNER_SYNC_SLOW=1` also progress and Stop) run in a folder and with
 settings of their own: `xcodebuild test -project ios/TotemsProof.xcodeproj -scheme TotemsProof
 -destination 'platform=iOS Simulator,name=iPhone 17' CODE_SIGNING_ALLOWED=NO`.

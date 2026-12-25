@@ -364,6 +364,37 @@ final class TotemsProofUITests: XCTestCase {
         wait("stopped") { self.player.state == 0 }
     }
 
+    /// Two PCs on the network (SYNC_PC with SYNC_CODE, SYNC_OTHER with
+    /// SYNC_OTHER_CODE): the one touched is paired, and a touch on the other
+    /// under it lets the first go and pairs with that one.
+    func testAnotherPC() throws {
+        let env = ProcessInfo.processInfo.environment
+        let (pc, code, other, otherCode) = (env["SYNC_PC"] ?? "", env["SYNC_CODE"] ?? "", env["SYNC_OTHER"] ?? "", env["SYNC_OTHER_CODE"] ?? "")
+        try XCTSkipUnless(code.count == 6 && otherCode.count == 6 && !pc.isEmpty && !other.isEmpty, "no two PCs to pair with")
+        start()
+        app.buttons["playlists"].tap()
+        app.buttons["sync"].tap()
+        let first = app.buttons.matching(NSPredicate(format: "label == %@", pc)).firstMatch
+        XCTAssert(first.waitForExistence(timeout: 15), "\(pc) not found on the network")
+        first.tap()
+        let name = app.staticTexts["sync-pc"]
+        wait("the PC touched, asked", within: 15) { name.exists && name.label == pc && self.app.buttons["pair"].exists }
+        app.typeText(code)
+        app.buttons["pair"].tap()
+        let ticked = app.staticTexts["Ticked on the PC"]
+        XCTAssert(ticked.waitForExistence(timeout: 10))
+        shot("34-another-pc")
+        let second = app.buttons.matching(NSPredicate(format: "label == %@", other)).firstMatch
+        XCTAssert(second.waitForExistence(timeout: 10), "\(other) is not offered under the paired PC")
+        second.tap()
+        wait("the other PC asks for its code", within: 15) { name.exists && name.label == other && self.app.buttons["pair"].exists }
+        app.typeText(otherCode)
+        app.buttons["pair"].tap()
+        wait("paired with the other PC", within: 10) { ticked.exists && name.label == other }
+        // The first is now the one offered under it.
+        XCTAssert(first.waitForExistence(timeout: 10))
+    }
+
     /// The waveform's top edge is dragged, as on the desktop: taller, no
     /// smaller than the desktop's least, and kept for the next launch.
     func testTheWaveformResizes() {
