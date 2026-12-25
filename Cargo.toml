@@ -26,8 +26,9 @@ symphonia = { version = "0.6.1", features = ["all"] }
 # Native drag-and-drop of files out of the window (Windows only).
 [target.'cfg(windows)'.dependencies]
 drag = "2.1.1"
-# Lets Explorer come to the front when Ctrl+click opens a folder.
-windows-sys = { version = "0.61.2", features = ["Win32_UI_WindowsAndMessaging"] }
+# Lets Explorer come to the front when Ctrl+click opens a folder; announces
+# Phone Sync on the home network (`src/advert.rs`).
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_Dns", "Win32_UI_WindowsAndMessaging"] }
 
 # The core's test helpers, and its temp-folder paths in place of the user's.
 [dev-dependencies]

@@ -12,5 +12,6 @@ pub mod playlist;
 pub mod query;
 pub mod region;
 pub mod selection;
+pub mod sync;
 pub mod tap;
 pub mod workers;

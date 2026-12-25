@@ -22,6 +22,7 @@ use std::sync::atomic::Ordering::*;
 use std::time::Duration;
 
 mod export_ui;
+mod sync_ui;
 
 pub const APP_NAME: &str = "Totems";
 const ROW_H: f32 = 19.0;
@@ -73,8 +74,17 @@ pub struct Config {
     pub spectrum_h: Option<f32>,
     /// File › Export for Phone: the folder the copies go to.
     pub export_dir: Option<PathBuf>,
-    /// Playlists (by name) whose tick is cleared there: not copied.
+    /// Playlists (by name) whose tick is cleared there: not copied, and not
+    /// offered to a phone by Phone Sync.
     pub export_off: Vec<String>,
+    /// Phone Sync: paired phones may fetch the ticked playlists and their
+    /// files over the home network while Totems runs.
+    pub sync_on: bool,
+    /// This copy of Totems, as phones know it. Made the first time Phone Sync
+    /// is switched on.
+    pub sync_id: String,
+    /// The paired phones.
+    pub sync_phones: Vec<crate::sync::server::Phone>,
 }
 
 /// A bookmarked folder and its key: 1–9, or 10 for Ctrl+0.
@@ -114,6 +124,9 @@ impl Config {
             spectrum_h: None,
             export_dir: None,
             export_off: Vec::new(),
+            sync_on: false,
+            sync_id: String::new(),
+            sync_phones: Vec::new(),
         }
     }
 }
@@ -152,6 +165,9 @@ pub(crate) fn load_config(text: &str) -> Config {
             spectrum_h: field(&fields, "spectrum_h").unwrap_or_default(),
             export_dir: field(&fields, "export_dir").unwrap_or_default(),
             export_off: field(&fields, "export_off").unwrap_or_default(),
+            sync_on: field(&fields, "sync_on").unwrap_or_default(),
+            sync_id: field(&fields, "sync_id").unwrap_or_default(),
+            sync_phones: field(&fields, "sync_phones").unwrap_or_default(),
         }
     });
     // B42: a NaN volume stuck in the playback glide; a huge one clipped.
@@ -1026,6 +1042,8 @@ pub struct App {
     show_playlists: bool,
     /// File › Export for Phone… (`app/export_ui.rs`).
     export: export_ui::ExportUi,
+    /// Phone Sync's server (`app/sync_ui.rs`).
+    sync: sync_ui::SyncUi,
     /// Playback › Output: the devices listed when the submenu last opened,
     /// and the frame it was last drawn in.
     out_devices: Vec<crate::player::OutDevice>,
@@ -1180,7 +1198,8 @@ impl App {
             pl_undo: Vec::new(),
             pl_menu: None,
             show_playlists: false,
-            export: export_ui::ExportUi::new(repaint),
+            export: export_ui::ExportUi::new(repaint.clone()),
+            sync: sync_ui::SyncUi::new(repaint),
             out_devices: Vec::new(),
             out_devices_frame: 0,
             playlist_input: String::new(),
@@ -4148,6 +4167,7 @@ impl eframe::App for App {
         self.window_focused = focused;
         self.pump_playlists();
         self.pump_export();
+        self.pump_sync();
         if self.pl_menu.is_some() {
             self.playlist_menu_keys(&ctx);
         } else {
@@ -4384,6 +4404,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.export.stop();
+        self.sync.stop();
         self.pl_io.finish(Duration::from_secs(3));
         // eframe has just called `save`.
         self.backup.finish(Duration::from_secs(3));

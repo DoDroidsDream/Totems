@@ -745,7 +745,7 @@ mod tests {
         assert_eq!(pick(&live, &[], 25), [30, 70]);
         // One that's called out keeps its place against a slightly taller one.
         assert_eq!(pick(&live, &[11], APART), [10, 30, 70]);
-        assert_eq!(pick(&[0.0; BANDS], &[], APART), []);
+        assert!(pick(&[0.0; BANDS], &[], APART).is_empty());
     }
 
     #[test]

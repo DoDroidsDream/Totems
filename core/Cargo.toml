@@ -14,6 +14,8 @@ test-support = []
 cpal = "0.18.2"
 crossbeam-channel = "0.5.17"
 dirs = "7.0.0"
+# Phone Sync: pairing codes and tokens. Already in the build (two versions of it).
+getrandom = "0.3.4"
 memchr = "2.8.3"
 notify = "8.2.2"
 parking_lot = "0.13.0"
@@ -21,6 +23,8 @@ rayon = "1.12.0"
 regex = "1.13.2"
 rtrb = "0.4.1"
 serde = { version = "1.0.229", features = ["derive"] }
+# Phone Sync: the manifest, and the few small messages beside it.
+serde_json = "1.0.154"
 symphonia = { version = "0.6.1", features = ["all"] }
 
 # Reads old playlists in the Windows ANSI code page.

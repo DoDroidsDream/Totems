@@ -166,6 +166,9 @@ mod tests {
             spectrum_h: Some(123.0),
             export_dir: Some("D:/Phone".into()),
             export_off: vec!["test, (old)".into()],
+            sync_on: true,
+            sync_id: "0123456789abcdef0123456789abcdef".into(),
+            sync_phones: vec![totems_core::sync::server::Phone { name: "iPhone (2)".into(), token: "ab".repeat(32), device: "d-1".into(), paired: 1_766_700_000, synced: 1_766_700_100, files: 9, bytes: 222_298_112 }],
         }
     }
 

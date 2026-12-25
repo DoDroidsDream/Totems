@@ -62,6 +62,28 @@ pub fn mirror(path: &str) -> Option<Vec<String>> {
     (parts.len() >= if unc { 4 } else { 2 }).then_some(parts)
 }
 
+/// Where files go below an export folder: `mirror`, with every folder in the
+/// spelling it was first seen with. Windows takes `Kicks` and `kicks` for one
+/// folder; the phone doesn't.
+#[derive(Default)]
+pub struct Tree {
+    folders: HashMap<String, String>,
+}
+
+impl Tree {
+    /// The folder names and then the file's. None as for `mirror`.
+    pub fn place(&mut self, path: &str) -> Option<Vec<String>> {
+        let mut parts = mirror(path)?;
+        let (mut folder, last) = (String::new(), parts.len() - 1);
+        for part in &mut parts[..last] {
+            folder.push('/');
+            folder += &norm_lower(part);
+            *part = self.folders.entry(folder.clone()).or_insert_with(|| part.clone()).clone();
+        }
+        Some(parts)
+    }
+}
+
 /// One file to copy.
 #[derive(Debug)]
 pub struct Item {
@@ -89,25 +111,14 @@ pub fn plan(lists: &[Playlist]) -> Plan {
     let mut plan = Plan::default();
     // A file under any spelling → its item; None: missing, counted already.
     let mut seen: HashMap<String, Option<usize>> = HashMap::new();
-    // Windows takes `Kicks` and `kicks` for one folder; the phone doesn't.
-    // Each folder gets the spelling it was first seen with.
-    let mut folders: HashMap<String, String> = HashMap::new();
+    let mut tree = Tree::default();
     for list in lists {
         let mut ids = Vec::with_capacity(list.paths.len());
         for path in &list.paths {
             let item = *seen.entry(key(path)).or_insert_with(|| {
-                let parts = mirror(&path.to_string_lossy())?;
+                // Placed whether or not it is there: `sync` gives a file the same place.
+                let rel: PathBuf = tree.place(&path.to_string_lossy())?.iter().collect();
                 let meta = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
-                let (mut rel, mut folder) = (PathBuf::new(), String::new());
-                for (i, part) in parts.iter().enumerate() {
-                    if i + 1 < parts.len() {
-                        folder.push('/');
-                        folder += &norm_lower(part);
-                        rel.push(folders.entry(folder.clone()).or_insert_with(|| part.clone()));
-                    } else {
-                        rel.push(part);
-                    }
-                }
                 plan.bytes += meta.len();
                 plan.items.push(Item { src: path.clone(), rel, size: meta.len(), modified: meta.modified().ok() });
                 Some(plan.items.len() - 1)

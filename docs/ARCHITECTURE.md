@@ -35,6 +35,7 @@ switches the feature on as a dev-dependency only, so the shipped build never has
 | `core/src/workers.rs` | Background header probes (Length column) and waveform peak computation |
 | `core/src/region.rs` | Export a waveform selection to WAV; cleanup of exported files |
 | `core/src/export.rs` | File › Export for Phone: where each file goes in the export folder (`mirror`), counting (`plan`), copying and writing the playlists (`run`), each on an `export` thread. See "Export for Phone" |
+| `core/src/sync/` | Phone Sync, both ends but the phone's transport: `manifest.rs` (what is on offer, as JSON), `server.rs` (the PC's read-only server, pairing, tokens), `http.rs` (as much HTTP/1.1 as that needs), `phone.rs` (what a phone removes, fetches and writes; the list of what sync wrote), `round_trip_tests.rs`. See "Phone Sync" |
 | `core/src/playlist.rs` | Playlists: `.m3u8` files in one folder, parsed and written; the `playlists` I/O thread. Also which row plays when a file ends (`next_row`, `shuffled_row`) and a playlist's search (`playlist_query`): the desktop and the phone share them |
 | `core/src/selection.rs` | Several selected rows as sorted ranges (`Multi`), kept across new results; the text Ctrl+C copies |
 | `core/src/tap.rs` | The spectrum analyser's tap: the ring the audio callback copies its output into while the analyser is on |
@@ -59,6 +60,7 @@ numbers go stale.
 | Playlists | `fn pump_playlists`, `fn edit_playlist`, `fn playlist_menu`, `fn playlist_keys`, `fn playlists_window`, `fn complete_playlists` |
 | Keyboard shortcuts | `fn handle_keys`, `fn raw_input_hook`, `fn keyboard_is_ours` |
 | Menu bar, output device menu | `fn menu`, `fn output_menu` |
+| Phone Sync: the server's life in the app | not in `app.rs`: `src/app/sync_ui.rs` (`fn pump_sync`); announcing the PC on the network is `src/advert.rs` |
 | File › Export for Phone… | not in `app.rs`: `src/app/export_ui.rs` (a child module, so it uses `folder_entry_row`, `tick_square`, `Notice`) |
 | Results list: headings, rows, clicks, scrolling | `fn header_cell`, `fn table`, `fn name_job`, `fn list_top_row`, `fn bar_handle`, `struct ScrollIntent` |
 | Waveform strip, time selection, scrub, wheel zoom | `fn waveform`, `fn wave_frame`, `fn selection_for`, `fn consume_seek`, `struct WaveView` (wheel events are taken in `raw_input_hook`, as the list's are) |
@@ -186,6 +188,7 @@ settings of their own: `xcodebuild test -project ios/TotemsProof.xcodeproj -sche
 | `wavezoom` | close-up peaks for a zoomed waveform (`workers::Details`): seek, then decode only the part in view into one (min, max) per strip column | Latest wins; cancels when a newer request arrives. Only asked for once the stored peaks have fewer than one block a column (about 2.2 times zoom for a short file, 35 for one with `Wave::fine`), or haven't been read as far as the view; until it arrives they are drawn in its place. A file that can't be read (locked, unplugged) gives no close-up, not a flat one: the overview stays, and it is tried again after 1 s, 2, 4… up to 32 s apart |
 | `config-backup` | writes the safety copy of the settings | Asleep but for a save (every 30 s at most, and at exit, which waits for it 3 s at most); latest wins |
 | `export` | File › Export for Phone: one thread for each count and each export (`export::spawn_plan`, `spawn_run`) | Started by a tick, the window opening or the Export button, never per frame. Latest wins by tag: what an older one reports is dropped. A copy checks `Progress::stop` every megabyte (Stop, or the app closing) |
+| `sync`, `sync-conn` | Phone Sync, while it is switched on: `sync` takes connections, each connection has a `sync-conn` of its own (32 at most; one idle for 30 s is closed) | Asleep in the system until a phone connects. The stats and the placing of files for a manifest are done here, never on the UI thread. The UI thread only takes short locks (`Server::status`, the setters). See "Phone Sync" |
 | `playlists` | every playlist read and write | One thread, jobs in order, so a reload always sees the saves queued before it. The UI edits its in-memory copy at once and queues the save (temp file + rename); a reload asked for before the latest edit is dropped (`pl_edits` tag). See "Playlist files" |
 
 ## Data layout (index)
@@ -476,10 +479,94 @@ plays what is there; it is past the end only when the seek fails.
   rows selected takes them all out in one pass per playlist (`Playlist::remove_all`, undone by
   `put_back`: one save, one undo step); a drag from a selected row carries them all (`MAX_DRAG`).
 
+## Phone Sync
+
+The same tree as an export, over the home network: Totems on the PC answers paired phones, and a
+phone makes itself match. **[Liam 2026-12-26] "The PC should be the master hub. Everything should
+be directed from there so that it's easy to maintain sync."** What goes to a phone (the ticked
+playlists, shared with Export for Phone) and which phones are paired is chosen on the PC; the
+phone has no choices of its own. The code is in `core/src/sync/`; the phone's screens and its
+transport (URLSession) are in `ios/`.
+
+His three decisions (2026-12-26), each a test in `sync/phone.rs`:
+
+- **Only what sync itself wrote is ever removed from a phone.** `phone::Kept` is that list: a
+  text file of the app's own, a line added as each file is placed (before the rename, so a crash
+  can't leave a file no sync ever removes). A file that was on the phone already (cable, the
+  Files app) is never put in it, even when the PC offers the same file.
+- **The PC's playlists win**, and the phone says so before it runs (`Todo::replaced`,
+  `dropped_changed`). A playlist made on the phone is never touched. Nothing goes from the phone
+  to the PC.
+- Synced sounds are left out of the phone's iCloud backup, playlists stay in it (`ios/`).
+
+The protocol, version 1 (**change neither side alone**; `sync/round_trip_tests.rs` runs both
+over a socket):
+
+- HTTP/1.1 on IPv4, port 47816 (`sync::PORT`; a free one if that is taken), connections kept
+  open. Every request but the first two carries the token: `Authorization: Bearer <token>`, or
+  `X-Totems-Token` (iOS may keep the first for itself). No token, or an unknown one: 401
+  **without** `WWW-Authenticate`, which would start iOS's own sign-in.
+- `GET /v1/hello` → `{"v":1,"name":"<PC>","id":"<this copy of Totems>"}`.
+- `POST /v1/pair` `{"code":"418207","name":"iPhone","device":"<the phone's id for its app>"}` →
+  `{"token":…,"name":…,"id":…}`, or 403. Pairing the same `device` again replaces its line.
+- `GET /v1/manifest` → every file of the ticked playlists once (`id`, `rel`, `size`, `mtime` in
+  whole seconds UTC) and the playlists as lists of ids. An `ETag`; `If-None-Match` → 304, so a
+  phone that asks often costs nothing. `id` is FNV-1a 64 of `rel`: the same in every manifest.
+- `GET /v1/file/<id>` → the bytes: `Content-Length` always, `Accept-Ranges`, an `ETag`
+  (`"<size>-<mtime>"`, of the file as it is now), `Range` and `If-Range` (a download that broke
+  off carries on, or starts over if the file changed), 416 past the end.
+- `POST /v1/report` `{"state":"start"|"done"|"stopped",…}`: where the phone's sync is, for the
+  PC's window. A phone that says nothing for 15 s has stopped (iOS suspends without a word).
+
+What must stay true:
+
+- **Read-only, and only what is on offer.** A request never names a path: a file is looked up
+  by id in the manifest's own table (`Built::src`). A playlist un-ticked on the PC is no longer
+  sent from that moment (`Server::set_playlists` starts a new manifest).
+- **A file the PC can't read now is marked `missing`, not left out** (a drive that is unplugged,
+  a NAS that is off): the phone keeps its copy and the playlist line. Left out, an unplugged
+  drive would empty the phone at its next sync.
+- **Pairing can't be guessed.** Six digits, shown only while the PC's window asks for them, good
+  once; five wrong ones close pairing until Pair… is pressed again (not a new code each time:
+  every guess at a fresh code is as good as the last). The token is 32 random bytes from the
+  system.
+- **Home networks only:** a peer whose address is not private, link-local or loopback is not
+  answered. Plain HTTP: someone on the same network who listens in can read the token and with it
+  fetch the ticked playlists' files, and nothing else. The token is kept as it is in the
+  settings: whoever can read those can read the sounds.
+- **The phone's order is remove, fetch, playlists** (`phone::Sync`: `plan`, `clear`, `place`,
+  `finish`). Removing first frees the space, and on a disk that ignores case a folder the PC now
+  spells another way can't take its new file with it; a file whose place changed by case alone
+  is moved, not fetched again. Playlists come last and name only files that are there, also
+  after a sync that was stopped.
+- **`place` refuses a file that isn't the size the manifest says** (changed on the PC meanwhile,
+  or cut short): it is fetched again next time.
+- **Nothing on the UI thread.** `App::pump_sync` looks at one setting a frame while Phone Sync
+  is off; on, it compares three values and hands the playlists over as the `Arc` they are in.
+  Placing the files (`manifest::serve`) and the stat of each (`manifest::build`) happen on the
+  connection's thread, at most every 10 s for a phone that keeps asking.
+- **Stopping never hangs:** `Server::stop` wakes the listener with a connection of its own, shuts
+  every open connection, and joins only a thread it woke.
+
+Finding the PC: `src/advert.rs` announces `_totems._tcp` through Windows' own DNS-SD
+(`DnsServiceRegister`: asked in 85 µs, done by Windows about 0.8 s later, taken back by Windows
+when Totems ends), with `v`, `name` and `id` as its text. Seen from another machine on
+2026-12-26: a Mac's `dns-sd -B` and `-L` showed the instance, its port and text, and the phone
+app's own browser (in the simulator) found it. The server works without it: the window shows
+the address for a phone to be given by hand.
+
+To try a phone's side without the desktop app:
+`cargo run --release -p totems-core --example sync_serve -- <an exported folder>`.
+
+Not checked by anyone yet: a sync with a real iPhone, a request from another machine to the
+server (the Windows Firewall asks at the first listen), and a network that Windows has set to
+Public (it blocks both the port and the announcement).
+
 ## Export for Phone
 
 File › Export for Phone… copies the ticked playlists' files into one folder `X`, which becomes
-the contents of the phone app's Documents folder (by cable now, by a sync button later).
+the contents of the phone app's Documents folder, by cable. Phone Sync (above) writes the same
+tree over the network.
 **[Liam 2026-12-25]** The PC does the path mapping; the phone reads the tree as it is.
 
 - **The format:** `X\Playlists\Mix.m3u8`, and `X\F\Samples\Kicks\a.wav` for
