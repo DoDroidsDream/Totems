@@ -7,7 +7,7 @@ mod spectrum;
 
 // Everything but the window is the core (`core/`): the rest of the app says
 // `crate::player`, `crate::index`… as if it were here.
-use totems_core::{decode, index, indexer, player, playlist, query, region, selection, tap, workers};
+use totems_core::{decode, export, index, indexer, player, playlist, query, region, selection, tap, workers};
 
 use eframe::egui;
 

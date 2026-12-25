@@ -501,6 +501,14 @@ last row, `folder_entry_row`). Each row has a second 13 px square after the ×: 
 key digit (1–9, 0 for Ctrl+0; "·" in `dim` for none). Clicking it opens a snug menu of
 Ctrl+1 … Ctrl+0 and None.
 
+**[Liam 2026-12-25, from a mock-up]** Export for Phone is the Playlists window's twin: header
+line "Ticked playlists are copied", a tick square in front of each playlist (its name `dim`
+when unticked), "Folder" and the same last row, then 6 px, one `dim` line ("15 files · 518 MB ·
+1 missing"; "Copying 4 of 9 · 96 of 212 MB" while it copies; how it went afterwards) and one
+text button, "Export", which reads "Stop" while it copies. It is the one dialog with an action
+button: a copy of that size needs a start. The status bar says "Exported 9 files, 212 MB" when
+it is done.
+
 Playlists is their twin too: header line "Click to search · Ctrl+P adds", then one 12 px row
 per playlist (its name, clickable, then its file count in `dim`), then a `dim` "Folder" line,
 the folder, and the same last row (`folder_entry_row`) to move it.

@@ -4,6 +4,7 @@
 
 pub mod decode;
 pub mod dsp;
+pub mod export;
 pub mod index;
 pub mod indexer;
 pub mod player;

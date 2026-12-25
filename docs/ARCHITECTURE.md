@@ -34,6 +34,7 @@ switches the feature on as a dev-dependency only, so the shipped build never has
 | `core/src/player.rs` | Preview engine: decoder thread, lock-free ring buffer, markers, audio callback, volume/clip |
 | `core/src/workers.rs` | Background header probes (Length column) and waveform peak computation |
 | `core/src/region.rs` | Export a waveform selection to WAV; cleanup of exported files |
+| `core/src/export.rs` | File › Export for Phone: where each file goes in the export folder (`mirror`), counting (`plan`), copying and writing the playlists (`run`), each on an `export` thread. See "Export for Phone" |
 | `core/src/playlist.rs` | Playlists: `.m3u8` files in one folder, parsed and written; the `playlists` I/O thread. Also which row plays when a file ends (`next_row`, `shuffled_row`) and a playlist's search (`playlist_query`): the desktop and the phone share them |
 | `core/src/selection.rs` | Several selected rows as sorted ranges (`Multi`), kept across new results; the text Ctrl+C copies |
 | `core/src/tap.rs` | The spectrum analyser's tap: the ring the audio callback copies its output into while the analyser is on |
@@ -58,6 +59,7 @@ numbers go stale.
 | Playlists | `fn pump_playlists`, `fn edit_playlist`, `fn playlist_menu`, `fn playlist_keys`, `fn playlists_window`, `fn complete_playlists` |
 | Keyboard shortcuts | `fn handle_keys`, `fn raw_input_hook`, `fn keyboard_is_ours` |
 | Menu bar, output device menu | `fn menu`, `fn output_menu` |
+| File › Export for Phone… | not in `app.rs`: `src/app/export_ui.rs` (a child module, so it uses `folder_entry_row`, `tick_square`, `Notice`) |
 | Results list: headings, rows, clicks, scrolling | `fn header_cell`, `fn table`, `fn name_job`, `fn list_top_row`, `fn bar_handle`, `struct ScrollIntent` |
 | Waveform strip, time selection, scrub, wheel zoom | `fn waveform`, `fn wave_frame`, `fn selection_for`, `fn consume_seek`, `struct WaveView` (wheel events are taken in `raw_input_hook`, as the list's are) |
 | Spectrum analyser: its place, on and off | `fn spectrum_ui`, `above` in `fn table`, `cfg.spectrum` in `App::ui`; the rest is `src/spectrum.rs` and `core/src/tap.rs` |
@@ -183,6 +185,7 @@ settings of their own: `xcodebuild test -project ios/TotemsProof.xcodeproj -sche
 | `waveform` | full decode to min/max peaks: about 4,096 blocks a file, and for a file of about 95 s and up (blocks of 1,024 frames or more) also 16 times as many (`Wave::fine`) in the same pass | Latest wins; cancels mid-file when a newer request arrives. The finer peaks take ≈ 0.5 MB a file, 1 MB at most (a header that undercounts), 64 files kept: ≈ 34 MB, 67 at most |
 | `wavezoom` | close-up peaks for a zoomed waveform (`workers::Details`): seek, then decode only the part in view into one (min, max) per strip column | Latest wins; cancels when a newer request arrives. Only asked for once the stored peaks have fewer than one block a column (about 2.2 times zoom for a short file, 35 for one with `Wave::fine`), or haven't been read as far as the view; until it arrives they are drawn in its place. A file that can't be read (locked, unplugged) gives no close-up, not a flat one: the overview stays, and it is tried again after 1 s, 2, 4… up to 32 s apart |
 | `config-backup` | writes the safety copy of the settings | Asleep but for a save (every 30 s at most, and at exit, which waits for it 3 s at most); latest wins |
+| `export` | File › Export for Phone: one thread for each count and each export (`export::spawn_plan`, `spawn_run`) | Started by a tick, the window opening or the Export button, never per frame. Latest wins by tag: what an older one reports is dropped. A copy checks `Progress::stop` every megabyte (Stop, or the app closing) |
 | `playlists` | every playlist read and write | One thread, jobs in order, so a reload always sees the saves queued before it. The UI edits its in-memory copy at once and queues the save (temp file + rename); a reload asked for before the latest edit is dropped (`pl_edits` tag). See "Playlist files" |
 
 ## Data layout (index)
@@ -472,6 +475,38 @@ plays what is there; it is past the end only when the seek fails.
   the core (`playlist::next_row`, `shuffled_row`), where the phone (`ios/ffi`) takes it from too. Delete with several
   rows selected takes them all out in one pass per playlist (`Playlist::remove_all`, undone by
   `put_back`: one save, one undo step); a drag from a selected row carries them all (`MAX_DRAG`).
+
+## Export for Phone
+
+File › Export for Phone… copies the ticked playlists' files into one folder `X`, which becomes
+the contents of the phone app's Documents folder (by cable now, by a sync button later).
+**[Liam 2026-12-25]** The PC does the path mapping; the phone reads the tree as it is.
+
+- **The format:** `X\Playlists\Mix.m3u8`, and `X\F\Samples\Kicks\a.wav` for
+  `F:\Samples\Kicks\a.wav` (the drive letter, upper case, as a folder). The playlist's line for
+  it is `../F/Samples/Kicks/a.wav`: forward slashes, `#EXTM3U` first, CRLF, UTF-8 with no mark
+  (`playlist::to_m3u_relative`). The phone's test of this format is in `ios/`: **change neither
+  side alone.**
+- **Network files** go under `X\UNC\server\share\…` (Liam raised no objection, 2026-12-25):
+  `\\F\share\a.wav` and `F:\share\a.wav` would otherwise land in one place, and the mapping
+  could not be turned round. No drive is called UNC.
+- **Each file once**, however many playlists name it or in what spelling (`playlist::key`). Each
+  folder is made in the spelling it was first seen with: Windows takes `Kicks` and `kicks` for
+  one folder, the phone doesn't.
+- **A second export is quick:** a file already there with the same size and a date within 2 s
+  (what FAT and exFAT keep) is not copied again. Nothing is ever removed from `X`: files and
+  playlists of an earlier export stay.
+- **A copy is written under another name** (`.totems-part`) and renamed, with the source's date:
+  one that was stopped or failed never looks like the file.
+- **Missing files** (and paths with no place in the tree) are counted and left out of the
+  exported playlist, as a `pl:` search counts them. A file that can't be copied is counted and
+  left out too; the rest goes on. Stopped, no playlist is written.
+- **Totems' own playlists are never written over:** an export folder whose `Playlists` is the
+  folder Totems keeps its playlists in is refused (`export::clashes`). Those keep full paths.
+- The size is counted before anything is copied (one stat a file, off the UI thread): `X` is a
+  second copy on the PC, and the phone holds a third.
+- Not checked by anyone: how the tree gets from `X` into the phone app's Documents on Windows
+  (Apple Devices or iTunes file sharing), and paths too long for those tools.
 
 ## Region export invariants
 

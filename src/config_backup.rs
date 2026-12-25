@@ -164,6 +164,8 @@ mod tests {
             classic_dark: true,
             spectrum: true,
             spectrum_h: Some(123.0),
+            export_dir: Some("D:/Phone".into()),
+            export_off: vec!["test, (old)".into()],
         }
     }
 

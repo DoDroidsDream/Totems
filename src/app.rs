@@ -21,6 +21,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
 use std::time::Duration;
 
+mod export_ui;
+
 pub const APP_NAME: &str = "Totems";
 const ROW_H: f32 = 19.0;
 /// The headings above the rows.
@@ -69,6 +71,10 @@ pub struct Config {
     /// [Liam] How high the analyser was dragged to, in points (its top edge
     /// is a handle). None: 4:1 like the reference (`spectrum::rows_above`).
     pub spectrum_h: Option<f32>,
+    /// File › Export for Phone: the folder the copies go to.
+    pub export_dir: Option<PathBuf>,
+    /// Playlists (by name) whose tick is cleared there: not copied.
+    pub export_off: Vec<String>,
 }
 
 /// A bookmarked folder and its key: 1–9, or 10 for Ctrl+0.
@@ -106,6 +112,8 @@ impl Config {
             classic_dark: false,
             spectrum: false,
             spectrum_h: None,
+            export_dir: None,
+            export_off: Vec::new(),
         }
     }
 }
@@ -142,6 +150,8 @@ pub(crate) fn load_config(text: &str) -> Config {
             classic_dark: field(&fields, "classic_dark").unwrap_or_default(),
             spectrum: field(&fields, "spectrum").unwrap_or_default(),
             spectrum_h: field(&fields, "spectrum_h").unwrap_or_default(),
+            export_dir: field(&fields, "export_dir").unwrap_or_default(),
+            export_off: field(&fields, "export_off").unwrap_or_default(),
         }
     });
     // B42: a NaN volume stuck in the playback glide; a huge one clipped.
@@ -1014,6 +1024,8 @@ pub struct App {
     pl_undo: Vec<Vec<Removed>>,
     pl_menu: Option<PlMenu>,
     show_playlists: bool,
+    /// File › Export for Phone… (`app/export_ui.rs`).
+    export: export_ui::ExportUi,
     /// Playback › Output: the devices listed when the submenu last opened,
     /// and the frame it was last drawn in.
     out_devices: Vec<crate::player::OutDevice>,
@@ -1110,7 +1122,7 @@ impl App {
             player,
             infos: InfoCache::new(threads, repaint.clone()),
             waves: Waves::new(repaint.clone()),
-            details: Details::new(repaint),
+            details: Details::new(repaint.clone()),
             show_folders: false,
             folder_input: String::new(),
             show_bookmarks: false,
@@ -1168,6 +1180,7 @@ impl App {
             pl_undo: Vec::new(),
             pl_menu: None,
             show_playlists: false,
+            export: export_ui::ExportUi::new(repaint),
             out_devices: Vec::new(),
             out_devices_frame: 0,
             playlist_input: String::new(),
@@ -2117,6 +2130,11 @@ impl App {
                 }
                 if ui.button("Playlists…").clicked() {
                     self.show_playlists = true;
+                    self.reload_playlists();
+                    ui.close();
+                }
+                if ui.button("Export for Phone…").clicked() {
+                    self.export.show();
                     self.reload_playlists();
                     ui.close();
                 }
@@ -4129,6 +4147,7 @@ impl eframe::App for App {
         }
         self.window_focused = focused;
         self.pump_playlists();
+        self.pump_export();
         if self.pl_menu.is_some() {
             self.playlist_menu_keys(&ctx);
         } else {
@@ -4253,6 +4272,7 @@ impl eframe::App for App {
                     && !self.show_folders
                     && !self.show_bookmarks
                     && !self.show_playlists
+                    && !self.export.open
                     && self.pl_menu.is_none()
                     && !egui::Popup::is_any_open(&ctx)
                 {
@@ -4308,6 +4328,9 @@ impl eframe::App for App {
         if self.show_playlists {
             self.playlists_window(&ctx);
         }
+        if self.export.open {
+            self.export_window(&ctx);
+        }
         if self.pl_menu.is_some() {
             self.playlist_menu(&ctx);
         }
@@ -4360,6 +4383,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.export.stop();
         self.pl_io.finish(Duration::from_secs(3));
         // eframe has just called `save`.
         self.backup.finish(Duration::from_secs(3));
@@ -5025,11 +5049,11 @@ mod app_tests {
         fn flush(&mut self) {}
     }
 
-    struct Rig {
-        app: App,
+    pub(super) struct Rig {
+        pub app: App,
         ctx: egui::Context,
         frame: eframe::Frame,
-        dir: PathBuf,
+        pub dir: PathBuf,
         /// When eframe would next wake a minimised window.
         due: Arc<parking_lot::Mutex<Option<Instant>>>,
     }
@@ -5037,7 +5061,7 @@ mod app_tests {
     impl Rig {
         /// Files `0.wav`, `1.wav`... of these lengths (seconds) in a playlist
         /// that's the search. None without an output device.
-        fn new(name: &str, secs: &[f64], set: impl FnOnce(&mut Config)) -> Option<Rig> {
+        pub fn new(name: &str, secs: &[f64], set: impl FnOnce(&mut Config)) -> Option<Rig> {
             crate::indexer::sweep_test_temp();
             let dir = std::env::temp_dir().join(format!("totems-app-{name}-{}", std::process::id()));
             std::fs::create_dir_all(dir.join("lists")).unwrap();
@@ -5088,7 +5112,7 @@ mod app_tests {
         }
 
         /// Draw frames until `done`.
-        fn frames_until(&mut self, done: impl Fn(&App) -> bool) {
+        pub fn frames_until(&mut self, done: impl Fn(&App) -> bool) {
             let t = Instant::now();
             while !done(&self.app) {
                 assert!(t.elapsed() < Duration::from_secs(10), "never happened: {} results", self.app.results.len());
