@@ -45,11 +45,9 @@ struct ContentView: View {
             engine.run()
             engine.search("")
         }
-        // Back in front: playlists may have been copied in meanwhile.
+        // Back in front: files and playlists may have been copied in meanwhile.
         .onChange(of: phase) { _, now in
-            if now == .active {
-                engine.reloadPlaylists()
-            }
+            engine.front(now == .active)
         }
     }
 

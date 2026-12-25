@@ -11,9 +11,11 @@
 use std::collections::HashSet;
 use std::ffi::{CStr, CString, c_char};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime};
 use totems_core::index::Index;
 use totems_core::indexer::Indexer;
 use totems_core::player::{Player, State};
@@ -32,6 +34,99 @@ pub struct Totems {
     indexer: Arc<Indexer>,
     waves: Arc<Waves>,
     inner: Mutex<Inner>,
+    lookout: Arc<Lookout>,
+    looking: Option<JoinHandle<()>>,
+}
+
+/// What the thread that looks for changed folders (`look_out`) is told, and tells.
+struct Lookout {
+    /// The app is in front (`totems_front`): only then is anything looked at.
+    front: AtomicBool,
+    stop: AtomicBool,
+    /// The playlist folder's files have changed: `poll` reads them again.
+    playlists: AtomicBool,
+}
+
+/// How often the folders are looked at, and how long copying that never
+/// pauses goes without a scan.
+const LOOK_EVERY: Duration = Duration::from_millis(500);
+const LOOK_OVERDUE: Duration = Duration::from_secs(10);
+
+fn modified(p: &Path) -> Option<SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+/// Every folder in `root` (and `root`) but `skip`, with its date: a folder's
+/// date moves when a file or folder in it comes, goes or is renamed.
+fn folder_dates(root: &Path, skip: &Path) -> Vec<(PathBuf, Option<SystemTime>)> {
+    let mut out = Vec::new();
+    let mut todo = vec![root.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        // The date before the listing: what comes after it shows next time.
+        let at = modified(&dir);
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) && e.path() != skip {
+                todo.push(e.path());
+            }
+        }
+        out.push((dir, at));
+    }
+    out
+}
+
+/// The playlist folder's files: name, size and date.
+fn list_dates(dir: &Path) -> Vec<(std::ffi::OsString, u64, Option<SystemTime>)> {
+    let mut out: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.metadata().ok().map(|m| (e.file_name(), m.len(), m.modified().ok())))
+        .collect();
+    out.sort();
+    out
+}
+
+/// In place of the core's watcher, which on an iPhone (kqueue) keeps every
+/// file open and loses changes in a burst (docs/ARCHITECTURE.md). While the
+/// app is in front the folders' dates are looked at twice a second, one
+/// descriptor at a time, and when one has moved the index is scanned again
+/// as soon as the copying pauses: a scan loses nothing. The playlist folder
+/// is looked at file by file, and read again when it has changed.
+fn look_out(root: PathBuf, lists: PathBuf, since: SystemTime, indexer: Arc<Indexer>, me: Arc<Lookout>) {
+    let mut folders = folder_dates(&root, &lists);
+    let mut files = list_dates(&lists);
+    // Since when the folders have been other than the index has them. A
+    // folder that changed after the first scan had listed it and before
+    // this first look is in neither: its date tells.
+    let mut changed = folders.iter().any(|(_, at)| at.is_some_and(|t| t >= since)).then(Instant::now);
+    let mut every = LOOK_EVERY;
+    loop {
+        let front = me.front.load(SeqCst);
+        std::thread::park_timeout(if front { every } else { Duration::from_secs(3600) });
+        if me.stop.load(SeqCst) {
+            return;
+        }
+        if !me.front.load(SeqCst) {
+            continue;
+        }
+        let began = Instant::now();
+        let now = list_dates(&lists);
+        if now != files {
+            files = now;
+            me.playlists.store(true, SeqCst);
+        }
+        let quiet = folders.iter().all(|(dir, at)| modified(dir) == *at);
+        if !quiet {
+            folders = folder_dates(&root, &lists);
+            changed.get_or_insert(began);
+        }
+        if changed.is_some_and(|c| quiet || c.elapsed() >= LOOK_OVERDUE) && !indexer.scanning.load(SeqCst) {
+            changed = None;
+            indexer.rescan();
+        }
+        // Never more than a fiftieth of one core.
+        every = LOOK_EVERY.max(began.elapsed() * 50);
+    }
 }
 
 /// The Playback menu's ticks (`totems_set_option`).
@@ -176,32 +271,8 @@ fn fmt_int(n: usize) -> String {
     s
 }
 
-/// The watcher of an iPhone (kqueue) keeps every file and folder it watches
-/// open, and a process starts with room for 256 open files: a folder of 400
-/// files was never indexed at all, the scan having none left to list it with.
-/// This buys room for a few thousand files; the cure is in the core.
-#[cfg(target_vendor = "apple")]
-pub fn raise_open_files() {
-    const RLIMIT_NOFILE: i32 = 8;
-    unsafe extern "C" {
-        fn getrlimit(resource: i32, limit: *mut [u64; 2]) -> i32;
-        fn setrlimit(resource: i32, limit: *const [u64; 2]) -> i32;
-    }
-    let mut l = [0u64; 2]; // soft, hard
-    // SAFETY: `l` is a struct rlimit: two 64-bit numbers.
-    unsafe {
-        if getrlimit(RLIMIT_NOFILE, &mut l) == 0 && l[0] < 10240 {
-            l[0] = l[1].min(10240); // OPEN_MAX: the most a soft limit may be
-            setrlimit(RLIMIT_NOFILE, &l);
-        }
-    }
-}
-
-#[cfg(not(target_vendor = "apple"))]
-pub fn raise_open_files() {}
-
 pub fn start(root: &Path) -> Totems {
-    raise_open_files();
+    let since = SystemTime::now();
     let quiet: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
     let dir = root.join("Playlists");
     let mut inner = Inner {
@@ -236,16 +307,22 @@ pub fn start(root: &Path) -> Totems {
         notice: None,
     };
     inner.reload_playlists();
-    Totems {
-        indexer: Indexer::start(vec![root.to_path_buf()], Vec::new(), quiet.clone()),
-        waves: Waves::new(quiet),
-        inner: Mutex::new(inner),
-    }
+    let lists = inner.pls.dir.clone();
+    let indexer = Indexer::start_unwatched(vec![root.to_path_buf()], Vec::new(), quiet.clone());
+    let lookout = Arc::new(Lookout { front: AtomicBool::new(true), stop: AtomicBool::new(false), playlists: AtomicBool::new(false) });
+    let (root, ix, me) = (root.to_path_buf(), indexer.clone(), lookout.clone());
+    let looking = std::thread::Builder::new().name("lookout".into()).spawn(move || look_out(root, lists, since, ix, me)).ok();
+    Totems { indexer, waves: Waves::new(quiet), inner: Mutex::new(inner), lookout, looking }
 }
 
 impl Drop for Totems {
     /// Wait for the playlists that are still to be saved, 3 s at most.
     fn drop(&mut self) {
+        self.lookout.stop.store(true, SeqCst);
+        if let Some(t) = self.looking.take() {
+            t.thread().unpark();
+            let _ = t.join();
+        }
         self.lock().io.finish(Duration::from_secs(3));
     }
 }
@@ -715,6 +792,9 @@ impl Totems {
     pub fn poll(&self) -> TotemsStatus {
         let mut g = self.lock();
         g.player.poll();
+        if self.lookout.playlists.swap(false, SeqCst) {
+            g.reload_playlists();
+        }
         g.pump_playlists(&self.indexer);
         g.autoplay_next();
         TotemsStatus {
@@ -896,6 +976,19 @@ pub unsafe extern "C" fn totems_free(t: *mut Totems) {
     if !t.is_null() {
         // SAFETY: see above.
         drop(unsafe { Box::from_raw(t) });
+    }
+}
+
+/// # Safety
+/// `t` came from `totems_start`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn totems_front(t: *mut Totems, on: i32) {
+    // SAFETY: see above.
+    if let Some(t) = unsafe { t.as_ref() } {
+        t.lookout.front.store(on != 0, SeqCst);
+        if let Some(l) = &t.looking {
+            l.thread().unpark();
+        }
     }
 }
 
@@ -1284,6 +1377,80 @@ mod tests {
         unsafe { totems_stop(t) };
         unsafe { totems_free(t) };
         let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    /// Files and playlists copied in while the app runs (a cable, the Files
+    /// app) are found without a watcher, a burst of them too, and a tree
+    /// exported by the PC (docs: Export for Phone) reads as it was written.
+    #[test]
+    fn what_is_copied_in_is_found() {
+        let (dir, t, _) = rig("copy");
+        let files = |n: u32, what: &str| wait(what, Duration::from_secs(30), || poll(t).files == n && poll(t).scanning == 0);
+        let put = |rel: &str| {
+            let p = dir.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, [0u8; 64]).unwrap();
+        };
+        // The PC's export: files where they were on the PC, drive letter
+        // first, and a playlist that names them from its own folder.
+        put("F/Samples/Kicks/a.wav");
+        put("F/Samples/100% #1 Ünï kick.wav");
+        put("UNC/server/share/b.flac");
+        // A file the export is still copying has this name: not a sound yet.
+        put("F/Samples/Kicks/c.wav.totems-part");
+        files(7, "three files in new folders");
+        // One file named twice has two lines; here a third names a file
+        // that isn't there (the export leaves such a line out).
+        let list = "#EXTM3U\r\n../F/Samples/Kicks/a.wav\r\n../F/Samples/100% #1 Ünï kick.wav\r\n../UNC/server/share/b.flac\r\n../F/Samples/Kicks/a.wav\r\n../F/Gone/x.wav\r\n";
+        std::fs::create_dir_all(dir.join("Playlists")).unwrap();
+        std::fs::write(dir.join("Playlists/Mix.m3u8"), list).unwrap();
+        wait("the playlist, not asked for", Duration::from_secs(10), || {
+            poll(t);
+            // Five lines; the search below lists each file once.
+            lines(unsafe { totems_playlists(t) }).get(1).is_some_and(|l| l == "Mix\t5\tpl:Mix ")
+        });
+        assert_eq!(search(t, "pl:Mix").2, ["a.wav", "100% #1 Ünï kick.wav", "b.flac"]);
+        let head = lines(unsafe { totems_search(t, c("pl:Mix").as_ptr(), 100) }).remove(0);
+        assert!(head.starts_with("ok\t3\t") && head.ends_with("\t1\tMix"), "three found, the one left out missing: {head}");
+        // The same playlist changed where it is: one line fewer.
+        std::fs::write(dir.join("Playlists/Mix.m3u8"), "#EXTM3U\r\n../UNC/server/share/b.flac\r\n").unwrap();
+        wait("the playlist written over", Duration::from_secs(10), || {
+            poll(t);
+            lines(unsafe { totems_playlists(t) }).get(1).is_some_and(|l| l == "Mix\t1\tpl:Mix ")
+        });
+
+        // A burst: 2,000 files by 8 writers into 40 new folders.
+        let began = Instant::now();
+        std::thread::scope(|s| {
+            for w in 0..8 {
+                let dir = &dir;
+                s.spawn(move || {
+                    for i in 0..250 {
+                        let p = dir.join(format!("Burst/{:02}/w{w} {i}.wav", (w * 250 + i) % 40));
+                        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                        std::fs::write(p, [0u8; 64]).unwrap();
+                    }
+                });
+            }
+        });
+        files(2007, "every file of the burst");
+        eprintln!("2,000 files in 40 folders: all indexed {:.2} s after the first was written", began.elapsed().as_secs_f64());
+        // Renamed, and a folder gone.
+        std::fs::rename(dir.join("F/Samples/Kicks/a.wav"), dir.join("F/Samples/Kicks/z.wav")).unwrap();
+        std::fs::remove_dir_all(dir.join("Burst/07")).unwrap();
+        files(1957, "a folder of 50 gone");
+        assert_eq!(search(t, "z.wav").2, ["z.wav"]);
+        assert_eq!(search(t, "a.wav").2, [""; 0]);
+
+        // Not in front: nothing is looked at. In front again: at once.
+        unsafe { totems_front(t, 0) };
+        std::thread::sleep(Duration::from_millis(700));
+        put("Later/c.wav");
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(poll(t).files, 1957);
+        unsafe { totems_front(t, 1) };
+        files(1958, "the file that came meanwhile");
+        done(&dir, t);
     }
 
     /// The whole of the proof app, through the C interface: index a folder,

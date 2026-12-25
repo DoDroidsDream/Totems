@@ -36,6 +36,8 @@ pub struct Indexer {
     /// Why the cache couldn't be written, until the UI has shown it.
     save_error: parking_lot::Mutex<Option<String>>,
     tx: Sender<Cmd>,
+    /// False: no watcher (`start_unwatched`).
+    watch: bool,
 }
 
 /// What gets indexed: the folders switched on, and the listed folders
@@ -382,6 +384,18 @@ impl Indexer {
     /// `roots`: the folders to index. `off`: listed folders switched off;
     /// one inside a root is left out of it.
     pub fn start(roots: Vec<PathBuf>, off: Vec<PathBuf>, repaint: Repaint) -> Arc<Indexer> {
+        Self::start_with(roots, off, repaint, true)
+    }
+
+    /// `start` without a watcher: the index follows the disk only when
+    /// `rescan` is called. For where a watcher costs too much: an iPhone's
+    /// (kqueue) keeps every file open and loses changes in a burst, so the
+    /// app there looks for changes itself (ios/ffi).
+    pub fn start_unwatched(roots: Vec<PathBuf>, off: Vec<PathBuf>, repaint: Repaint) -> Arc<Indexer> {
+        Self::start_with(roots, off, repaint, false)
+    }
+
+    fn start_with(roots: Vec<PathBuf>, off: Vec<PathBuf>, repaint: Repaint, watch: bool) -> Arc<Indexer> {
         let scope = Scope::new(&roots, &off);
         let (tx, rx) = crossbeam_channel::unbounded();
         let me = Arc::new(Indexer {
@@ -393,6 +407,7 @@ impl Indexer {
             restart: AtomicBool::new(false),
             save_error: Default::default(),
             tx: tx.clone(),
+            watch,
         });
         let m = me.clone();
         std::thread::Builder::new()
@@ -499,7 +514,9 @@ impl Indexer {
             let mut trees: Vec<PathBuf> = Vec::new();
             if let Some((mut mid, t)) = have.as_ref().filter(|h| !h.same(&inbox.want)).map(|h| h.toward(&inbox.want)) {
                 // Watch before scanning, and keep the watches that stay.
-                rewatch(&mut watcher, &mut watched, watches(&inbox.want.on), &watch_keys, &tx);
+                if self.watch {
+                    rewatch(&mut watcher, &mut watched, watches(&inbox.want.on), &watch_keys, &tx);
+                }
                 missing = inbox.want.on.iter().filter(|r| !r.exists()).cloned().collect();
                 if let Some(cur) = self.index()
                     && let Some(ix) = keep_extras(&cur, &mut mid, &inbox.extras)
@@ -518,7 +535,7 @@ impl Indexer {
                 self.scan_started(&repaint);
                 // Watch before scanning: changes made during a long first
                 // scan queue up and are applied once it's done.
-                watcher = start_watcher(&watches(&scope.on), &watch_keys, tx.clone());
+                watcher = self.watch.then(|| start_watcher(&watches(&scope.on), &watch_keys, tx.clone())).flatten();
                 watched = watches(&scope.on);
                 missing = scope.on.iter().filter(|r| !r.exists()).cloned().collect();
                 let listed = scope.listed();
@@ -651,7 +668,7 @@ impl Indexer {
             let back: Vec<PathBuf> = missing.iter().filter(|r| r.exists()).cloned().collect();
             if !back.is_empty() {
                 missing.retain(|r| !back.contains(r));
-                watcher = start_watcher(&watches(&scope.on), &watch_keys, tx.clone());
+                watcher = self.watch.then(|| start_watcher(&watches(&scope.on), &watch_keys, tx.clone())).flatten();
                 watched = watches(&scope.on);
                 inbox.first_change = Some(Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now)); // apply now
                 inbox.changes.extend(back.into_iter().map(|r| (r, true)));

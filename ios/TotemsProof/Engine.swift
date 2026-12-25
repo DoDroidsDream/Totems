@@ -388,8 +388,9 @@ final class Engine: ObservableObject {
         tick()
     }
 
-    /// The app is in front again: playlists may have been copied in or changed.
-    func reloadPlaylists() {
-        totems_playlists_reload(core)
+    /// The app is in front, or no longer: only in front does the engine look
+    /// for files and playlists that were copied in.
+    func front(_ on: Bool) {
+        totems_front(core, on ? 1 : 0)
     }
 }

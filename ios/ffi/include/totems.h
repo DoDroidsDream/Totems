@@ -27,7 +27,14 @@ typedef struct {
 // Index `root`, keep playlists in its "Playlists" folder, and open the audio
 // output. On iOS, set the AVAudioSession category and make it active first.
 // NULL if `root` isn't UTF-8.
+// Files, folders and playlists copied into `root` later are found by
+// themselves, within about a second of the copying pausing (10 s if it
+// never does): nothing watches the files, the folders' dates are looked at
+// twice a second.
 Totems *totems_start(const char *root);
+// 0: the app is no longer in front, and nothing is looked at; 1: it is
+// again, and the folders are looked at at once. In front at the start.
+void totems_front(Totems *t, int32_t on);
 void totems_free(Totems *t);
 
 // Call from the main thread, 10 times a second or more: reopens the output
@@ -98,7 +105,7 @@ void totems_set_volume_db(Totems *t, float db);
 // moves. "ok\t<folder>" ("waiting", "failed": not read yet, nothing can be
 // edited), then a line a playlist: "<name>\t<files>\t<its search>".
 char *totems_playlists(Totems *t);
-// Read the folder again (the app is back in front: files may have changed).
+// Read the folder again. Not needed after files in it changed: that is seen.
 void totems_playlists_reload(Totems *t);
 // Add the ticked files, in the order ticked, and untick them (none ticked:
 // the selected file; `all` 1: every result of the latest search) to the

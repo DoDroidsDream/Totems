@@ -75,7 +75,7 @@ numbers go stale.
 `ios/ffi` (`totems-ffi`, a workspace member that the root's build, test and clippy leave out) is a
 C interface to the core (`ios/ffi/include/totems.h`): index one folder, search, play, pause, seek,
 the waveform's peaks (`workers::Waves`, folded to one (min, max) a column as the desktop draws it
-unzoomed), what plays when a file ends, and playlists. `ios/TotemsProof` is a one-screen SwiftUI
+unzoomed), what plays when a file ends, playlists, and finding what is copied in later. `ios/TotemsProof` is a one-screen SwiftUI
 app on it, in the dark theme's colours (`Style.swift`). `ios/build.sh` builds both static
 libraries and the Xcode project (full Xcode and XcodeGen needed). Test the interface on a Mac with
 `cargo test --release -p totems-ffi`.
@@ -107,10 +107,30 @@ libraries and the Xcode project (full Xcode and XcodeGen needed). Test the inter
   goes on with the screen locked.
 - **Playlists hold relative paths** (`Io::save_relative`): an iPhone app's folder has another
   path after an install, and a playlist of full paths would lose every file
-  (`playlists_through_the_c_interface` moves the folder). A playlist made on the PC holds
-  `F:\…` paths, which name nothing on a phone: how those map to the phone's copies is not decided.
+  (`playlists_through_the_c_interface` moves the folder).
+- **A playlist made on the PC holds `F:\…` paths, which name nothing on a phone. [Liam,
+  2026-12-25] The PC does the mapping when it sends** (the desktop's Export for Phone): each file
+  is copied into a tree that mirrors its PC path, `F/Samples/Kicks/a.wav` for
+  `F:\Samples\Kicks\a.wav` and `UNC/server/share/…` for a network path, beside a `Playlists`
+  folder whose lines name the files from there (`../F/Samples/Kicks/a.wav`). That tree is the
+  app's Documents folder. The phone keeps no table and has no code for it: it is a folder to
+  index and playlists of relative lines, both read as above
+  (`what_is_copied_in_is_found` writes such a tree by hand, with a name of spaces, `#`, `%` and
+  accents, a file named twice, a line for a file that isn't there, and an unfinished
+  `.totems-part`). Change the format on neither side alone.
+- **Nothing watches the files; the folders' dates are looked at** (`look_out`, a thread of
+  `totems-ffi`). The core's watcher is `notify`'s kqueue on iOS, which is no good there (below),
+  so the phone starts the index with `Indexer::start_unwatched` and, twice a second while the app
+  is in front (`totems_front`), stats every folder: a folder's date moves when a file or folder
+  in it comes, goes or is renamed. When one has moved, `Indexer::rescan` runs as soon as a look
+  finds nothing new (after 10 s at the latest): a scan loses nothing. The playlist folder is
+  looked at file by file (name, size, date) and read again when it differs, the app's own saves
+  included (a reload is harmless: the desktop does one whenever its window gets the focus).
+  Not seen: a file written over in place, which is the same name in the index anyway.
 
 Found on 2026-12-25, on a Mac and in the iPhone simulator (iOS 26.5); nothing has run on a phone.
+Not checked: whether a cable copy (Finder, Apple Devices) keeps the Unicode form of a name with
+accents; if it doesn't, a playlist's line no longer finds that file.
 The UI tests (`ios/TotemsProofUITests`: search and transport, Autoplay Next also from the home
 screen, playlists with Loop Playlist and Shuffle Playlist, ticking several files, the list
 scrolling, a long MP3) run in a folder and with
@@ -127,14 +147,17 @@ settings of their own: `xcodebuild test -project ios/TotemsProof.xcodeproj -sche
   activate it before `Player::start`, or the mute switch silences Totems.
 - **Something must call `Player::poll`**: a route change (headphones out) kills the stream, and
   only `poll` opens it again.
-- **The watcher (`notify`'s kqueue on iOS) holds every file and folder open**, one descriptor
-  each (553 open for 517 files in the simulator), and the entries of the folder the root is in
-  too. With 256 to a process (macOS's start value, taken to be iOS's; not measured on a phone), a
-  folder of 400 files was never indexed at all: the scan had none left. `totems-ffi` raises the
-  limit to 10,240 at start, room for some 10,000 files.
+- **The core's watcher (`notify`'s kqueue on iOS) holds every file and folder open**, one
+  descriptor each (553 open for 517 files in the simulator), and the entries of the folder the
+  root is in too. With 256 to a process (macOS's start value, taken to be iOS's; not measured on
+  a phone), a folder of 400 files was never indexed at all: the scan had none left. So the phone
+  doesn't use it (above). Measured in the simulator without it: 37 descriptors open with 10,000
+  files in 527 folders, and the app idle at 2.2% of a core, as with 17 files (the looking is 5 of
+  2,329 samples, 0.2%).
 - **It also loses changes.** In the simulator, 2,000 files written by 8 writers into a watched
-  folder left the index at 1,481 of 2,517, for good; 13 tracks and 500 files copied into new
-  folders were all found. On a Mac with the same watcher: 281 of 2,001
+  folder left the index at 1,481 of 2,517, for good. Without it the same burst on top of 10,000
+  files ends at 12,000 of 12,000, and on a Mac (`what_is_copied_in_is_found`) all 2,000 are in
+  the index 1.0 to 1.3 s after the first was written. On a Mac with that watcher: 281 of 2,001
   (`a_big_copy_into_a_watched_folder_is_fully_indexed`), and
   `random_changes_through_the_watcher_match_a_scan` fails. Run the core's tests with it:
   `cargo test --release -p totems-core --features notify/macos_kqueue`.
