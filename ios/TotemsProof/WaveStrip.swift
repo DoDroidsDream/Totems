@@ -60,7 +60,8 @@ struct WaveStrip: View {
                     // A finger at rest sends nothing; the playhead goes with it.
                     let column = Int(touch.location.x)
                     if column != touched {
-                        engine.scrub(fraction: Double(touch.location.x / width), first: touched < 0)
+                        // (Not `touched < 0`: left of the strip every move was a first one.)
+                        engine.scrub(fraction: Double(touch.location.x / width), first: finger == nil)
                         touched = column
                         finger = min(max(touch.location.x, 0), width)
                     }

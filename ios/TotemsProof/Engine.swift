@@ -367,7 +367,7 @@ final class Engine: ObservableObject {
             }
         }
         remote.show(title: current?.name, by: current == nil ? "" : by,
-                    playing: s.state == 1 && s.loading == 0, position: s.position, length: length)
+                    playing: s.state == 1, position: s.position, length: length)
         let newLists = s.playlists != old.playlists || s.playlists_ready != old.playlists_ready
         if newLists {
             readPlaylists()
@@ -440,7 +440,8 @@ final class Engine: ObservableObject {
         if artwork != nil {
             artwork = nil
         }
-        guard panel == .artwork, current != nil else { return }
+        // (Not behind: nothing shows it there. `front` asks when the app is back.)
+        guard panel == .artwork, current != nil, seen else { return }
         artQueue.async {
             // Next pressed five times: one picture is read, not five.
             guard latest.withLock({ $0 }) == mine else { return }
@@ -636,7 +637,12 @@ final class Engine: ObservableObject {
     /// died (`Player::poll`, or the next play); it is not put to rest
     /// here, which would keep `poll` from it. (Not seen happen.)
     private func audioReset() {
-        try? AVAudioSession.sharedInstance().setCategory(.playback)
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback)
+        // Ours before the reset: ours again, for the output the core opens.
+        if !taken {
+            try? session.setActive(true)
+        }
         audioLog.note("reset: the category is set again", session: true)
     }
 
@@ -1031,6 +1037,7 @@ final class Engine: ObservableObject {
         totems_playlist_order(core, byName ? 1 : 0)
         // (With a refused search typed, the last good one: `tick`.)
         if refused, let good {
+            followUntil = CACurrentMediaTime() + 1
             search(good, again: true)
         } else {
             search(query)
@@ -1074,6 +1081,9 @@ final class Engine: ObservableObject {
         if seen, !self.seen {
             self.seen = true
             tick()
+            if panel == .artwork, artwork == nil {
+                readArtwork()
+            }
         }
         self.seen = seen
         // Back in front with a file still held: the other app is done.
@@ -1106,10 +1116,12 @@ final class Engine: ObservableObject {
         guard moving >= 0 else { return frames.run(false) }
         let n = SpectrumFrame.bands
         func curve(_ i: Int) -> [CGFloat] { curves[i * n..<(i + 1) * n].map { CGFloat($0) } }
-        let live = curve(0)
-        // Nothing to show: the line along the foot.
-        let next: SpectrumFrame? = (live.max() ?? 0) <= 0 ? nil : SpectrumFrame(
-            live: live, held: curve(1), traces: [curve(2), curve(3)],
+        let (live, held) = (curve(0), curve(1))
+        // Nothing to show: the line along the foot. Not while the peaks'
+        // line still falls (after a stop it was gone with the curve, up to
+        // 45 % of the way up; on the desktop it falls all the way).
+        let next: SpectrumFrame? = (live.max() ?? 0) <= 0 && (held.max() ?? 0) <= 0 ? nil : SpectrumFrame(
+            live: live, held: held, traces: [curve(2), curve(3)],
             callouts: callouts.prefix(Int(count)).map { c in
                 let note = withUnsafeBytes(of: c.note) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
                 let hz = c.hz < 999.5 ? String(format: "%.0f Hz", c.hz) : String(format: "%.1fk Hz", c.hz / 1000)

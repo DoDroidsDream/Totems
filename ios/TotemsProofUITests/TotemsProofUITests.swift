@@ -278,6 +278,31 @@ final class TotemsProofUITests: XCTestCase {
         shot("14-shuffle")
     }
 
+    /// A pop-out with a row wider than the screen ("Remove from" and a very
+    /// long name) stays on it: its rows still begin inside the left side.
+    func testAPopOutStaysOnTheScreen() {
+        start()
+        let long = "A playlist with a name that is a good deal longer than the phone is wide"
+        pick("add", "All 4 Results")
+        app.buttons["New…"].tap()
+        let name = app.textFields["playlist-name"]
+        XCTAssert(name.waitForExistence(timeout: 3))
+        name.typeText(long + "\n")
+        wait("all four added") { self.status.hasPrefix("Added 4 to ") }
+        type("pl:")
+        wait("the playlist view") { self.app.buttons["order-place"].exists }
+        app.buttons["add"].tap()
+        let remove = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Remove from'")).firstMatch
+        XCTAssert(remove.waitForExistence(timeout: 3))
+        let screen = app.windows.firstMatch.frame
+        for row in [remove, app.buttons["Move Up"], app.buttons["Move Down"]] {
+            XCTAssertGreaterThanOrEqual(row.frame.minX, screen.minX, "\(row.label) begins off the screen")
+            XCTAssertLessThanOrEqual(row.frame.maxX, screen.maxX, "\(row.label) ends off the screen")
+        }
+        shot("49-popout-long-name")
+        closePopOut()
+    }
+
     /// Several files at once: a long press ticks the first, a touch the
     /// rest (through another search too), and + adds them all, or in a
     /// playlist view takes them all out.

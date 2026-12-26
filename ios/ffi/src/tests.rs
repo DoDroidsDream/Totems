@@ -149,6 +149,24 @@ fn what_is_copied_in_is_found() {
         lines(unsafe { totems_playlists(t) }).get(1).is_some_and(|l| l == "Mix\t1\tpl:Mix ")
     });
 
+    // A file copied in place is found a second after it is begun, with the
+    // size it has then; no folder's date moves when it is whole. It is
+    // looked at again, and the index has its whole size.
+    let whole = |name: &str| {
+        let ix = unsafe { &*t }.indexer.index().unwrap();
+        ix.find(&dir.join("F/Samples").join(name)).map(|i| ix.size[i])
+    };
+    std::fs::write(dir.join("F/Samples/slow.wav"), [0u8; 64]).unwrap();
+    wait("the file that is begun", Duration::from_secs(10), || whole("slow.wav") == Some(64));
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().append(true).open(dir.join("F/Samples/slow.wav")).unwrap();
+        f.write_all(&[0u8; 936]).unwrap();
+    }
+    wait("the whole file's size", Duration::from_secs(10), || whole("slow.wav") == Some(1000));
+    std::fs::remove_file(dir.join("F/Samples/slow.wav")).unwrap();
+    files(7, "the slow file gone again");
+
     // A burst: 2,000 files by 8 writers into 40 new folders.
     let began = Instant::now();
     std::thread::scope(|s| {

@@ -17,6 +17,22 @@ pub(super) struct Lookout {
 /// pauses goes without a scan.
 pub(super) const LOOK_EVERY: Duration = Duration::from_millis(500);
 pub(super) const LOOK_OVERDUE: Duration = Duration::from_secs(10);
+/// How long after a scan the files are looked at once more (`settled`).
+pub(super) const LOOK_AGAIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+
+/// How many files the folders hold, their bytes and their newest date: by
+/// this a file that is still being written shows, which no folder's date does.
+fn all_files(folders: &[(PathBuf, Option<SystemTime>)]) -> (usize, u64, Option<SystemTime>) {
+    let (mut count, mut bytes, mut newest) = (0, 0u64, None);
+    for (dir, _) in folders {
+        for m in std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()) {
+            count += 1;
+            bytes = bytes.wrapping_add(m.len());
+            newest = newest.max(m.modified().ok());
+        }
+    }
+    (count, bytes, newest)
+}
 
 pub(super) fn modified(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
@@ -66,6 +82,12 @@ pub(super) fn look_out(root: PathBuf, lists: PathBuf, since: SystemTime, indexer
     // this first look is in neither: its date tells.
     let mut changed = folders.iter().any(|(_, at)| at.is_some_and(|t| t >= since)).then(Instant::now);
     let mut every = LOOK_EVERY;
+    // A folder's date moves when a file is made in it, not when the file
+    // is whole: one copied in place (a cable copy of a long file) was
+    // scanned a second after it began, with the size it had then, and
+    // nothing looked again. So after a scan the files themselves are
+    // looked at every `LOOK_AGAIN`, and scanned again, until two looks agree.
+    let mut settling: Option<(Instant, (usize, u64, Option<SystemTime>))> = None;
     loop {
         let front = me.front.load(SeqCst);
         std::thread::park_timeout(if front { every } else { Duration::from_secs(3600) });
@@ -89,6 +111,16 @@ pub(super) fn look_out(root: PathBuf, lists: PathBuf, since: SystemTime, indexer
         if changed.is_some_and(|c| quiet || c.elapsed() >= LOOK_OVERDUE) && !indexer.scanning.load(SeqCst) {
             changed = None;
             indexer.rescan();
+            settling = Some((Instant::now(), all_files(&folders)));
+        } else if let Some((at, was)) = settling
+            && at.elapsed() >= LOOK_AGAIN
+            && !indexer.scanning.load(SeqCst)
+        {
+            let now = all_files(&folders);
+            settling = (now != was).then(|| (Instant::now(), now));
+            if now != was {
+                indexer.rescan();
+            }
         }
         // Never more than a fiftieth of one core.
         every = LOOK_EVERY.max(began.elapsed() * 50);

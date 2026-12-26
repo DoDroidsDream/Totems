@@ -127,10 +127,20 @@ struct PopOut<Content: View>: View {
     @Environment(\.displayScale) private var scale
     @ViewBuilder let content: Content
 
-    var body: some View {
+    private var rows: some View {
         VStack(alignment: .leading, spacing: 0) { content }
             .padding(.vertical, 2)
-            .fixedSize(horizontal: true, vertical: false)
+    }
+
+    var body: some View {
+        // As wide as its longest row. A row wider than the screen ("Remove
+        // from" and every playlist's name, one very long name) had the box
+        // run off both sides, and every row lost its beginning: then the
+        // box is as wide as there is room, and that row is cut short.
+        ViewThatFits(in: .horizontal) {
+            rows.fixedSize(horizontal: true, vertical: false)
+            rows
+        }
             .background(Pal.bg)
             .border(Pal.line, width: 1 / scale)
             .shadow(color: .black.opacity(0.5), radius: 6, y: 2)

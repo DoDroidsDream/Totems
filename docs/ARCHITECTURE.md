@@ -223,6 +223,10 @@ peaks in it.
 - **The phone keeps no finer peaks** (`Waves::wanting(_, Want { fine: false, power: true })`
   in `ios/ffi`): its strip never zooms, and the 64 waves kept held 34 MB of them (67 at
   most; the core's figures, e405375).
+- **A pop-out is never wider than the screen** (`PopOut`, `ViewThatFits`): one with a very long
+  row ("Remove from" and every playlist's name) ran off both sides, 94 points of every row gone
+  at the left in `testAPopOutStaysOnTheScreen` before; now that row is cut short. One that fits
+  is drawn as it was, to the pixel.
 - **The bars, put by.** [Liam, 2026-12-26: "save the design somewhere but remove waveform bars as
   an option. I like the other version more"] A second drawing of the waveform that was on his
   phone beside the one above, under `≡` › Waveform Bars (commits `c34524c` to `46643ef` hold
@@ -443,6 +447,12 @@ peaks in it.
   looked at file by file (name, size, date) and read again when it differs, the app's own saves
   included (a reload is harmless: the desktop does one whenever its window gets the focus).
   Not seen: a file written over in place, which is the same name in the index anyway.
+  **A file copied in place is looked at again.** A folder's date moves when a file is made in it,
+  not when the file is whole, so a long file on its way in by cable was indexed with the size it
+  had a second after it began, for good. After a scan the files themselves (how many, their
+  bytes, their newest date) are now looked at every 10 s (`LOOK_AGAIN`), and scanned again,
+  until two looks agree; with nothing copied in, nothing of this runs. Phone Sync never needed
+  it: it renames finished files into place.
 - **Phone Sync, the phone's half** (`Sync.swift`, `SyncPanel.swift`, `totems_sync_*` in
   `ios/ffi`; the protocol and what goes where are the PC's and the core's). [Liam, 2026-12-26]
   The phone's screens are as mocked up: a row "Sync with PC…" under the playlists, a panel in
