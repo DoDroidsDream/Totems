@@ -283,6 +283,12 @@ final class TotemsProofUITests: XCTestCase {
     /// playlist view takes them all out.
     func testSelectSeveral() {
         start()
+        // A slow touch is a touch: it plays, and ticks nothing. (A row was
+        // ticked after 0.15 s, the time a row in a playlist is lifted after.)
+        row("Snare Noise.wav").press(forDuration: 0.2)
+        wait("a slow touch plays") { self.player.file == "Snare Noise.wav" }
+        Thread.sleep(forTimeInterval: 0.5)
+        XCTAssertFalse(status.hasSuffix("selected"), "a slow touch ticked: \(status)")
         row("Kick 808.wav").press(forDuration: 0.7)
         wait("one ticked, and playing") { self.status == "1 selected" && self.player.file == "Kick 808.wav" }
         row("Tone 440.wav").tap()
@@ -369,6 +375,36 @@ final class TotemsProofUITests: XCTestCase {
         shot("8-long-track")
         app.buttons["stop"].tap()
         wait("stopped") { self.player.state == 0 }
+    }
+
+    /// Thousands of files, if such a library has been copied into
+    /// tmp/Big/Documents (5,000 short sounds): they are indexed, the list
+    /// scrolls, a search finds one of them and it plays.
+    func testABigLibrary() throws {
+        app.launchEnvironment["TOTEMS_VOLUME_DB"] = "-40"
+        app.launchEnvironment["TOTEMS_TEST_ROOT"] = "Big"
+        app.launch()
+        XCTAssert(app.buttons["playback"].waitForExistence(timeout: 15))
+        let until = Date().addingTimeInterval(45)
+        while !status.contains(" of 5000 files"), Date() < until {
+            usleep(200_000)
+        }
+        try XCTSkipUnless(status.contains(" of 5000 files"), "no big library in tmp/Big/Documents: \(status)")
+        let list = app.scrollViews.firstMatch
+        for _ in 0..<6 {
+            list.swipeUp(velocity: .fast)
+        }
+        type("0042")
+        wait("the one file") { self.status.hasPrefix("1 of ") }
+        row("0042").tap()
+        wait("playing") { self.player.file.contains("0042") }
+        type("kick")
+        wait("the wider search") { self.status.hasPrefix("250 of ") }
+        for _ in 0..<6 {
+            list.swipeUp(velocity: .fast)
+        }
+        list.swipeDown(velocity: .fast)
+        XCTAssert(app.buttons["playback"].isHittable)
     }
 
     /// A long track plays on while the app is left and come back to.
@@ -570,6 +606,12 @@ final class TotemsProofUITests: XCTestCase {
         XCTAssertEqual(player.state, 0, "a drag played something")
         shot("42-playlist-moved")
 
+        // Let go at once where it was (a slow touch): played, not ticked.
+        row("Kick 808.wav").press(forDuration: 0.2)
+        wait("a slow touch in a playlist plays") { self.player.file == "Kick 808.wav" }
+        Thread.sleep(forTimeInterval: 0.5)
+        XCTAssertEqual(row("Kick 808.wav").value as? String, "#1", "a slow touch ticked: \(status)")
+        app.buttons["stop"].tap()
         // Pressed and let go where it was: ticked, and played, as before.
         row("Sweep Up.wav").press(forDuration: 0.8)
         wait("a press alone ticks") { (self.row("Sweep Up.wav").value as? String) == "ticked" }
@@ -583,6 +625,15 @@ final class TotemsProofUITests: XCTestCase {
         XCTAssertEqual(byPlace.value as? String, "off")
         XCTAssertEqual(places, ["#1", "#2", "#4", "#3"])
         shot("43-playlist-by-name")
+        // By name nothing moves: not by the + pop-out's rows either.
+        row("Kick 808.wav").tap()
+        app.buttons["add"].tap()
+        let down = app.buttons["Move Down"]
+        XCTAssert(down.waitForExistence(timeout: 3))
+        XCTAssertFalse(down.isEnabled, "Move Down can be pressed by name")
+        closePopOut()
+        app.buttons["stop"].tap()
+        XCTAssertEqual(places, ["#1", "#2", "#4", "#3"])
 
         // Both are kept: the setting, and the order on the disk.
         app.terminate()
@@ -742,6 +793,35 @@ final class TotemsProofUITests: XCTestCase {
         wait("the next of the playlist, an MP3") { self.player.state == 1 && self.player.position > 0.5 && self.player.file.contains("PULS_01") }
         app.buttons["stop"].tap()
         wait("stopped") { self.player.state == 0 }
+    }
+
+    /// A PC that doesn't know yet what it offers (it has just started, or
+    /// the drive with its playlists isn't there: core's sync_serve with
+    /// --not-ready, TEST_RUNNER_SYNC_NOT_READY=1 and its code). It answers
+    /// 503, and that is not "nothing is ticked": no counts, nothing to
+    /// remove, no Sync to press. It is asked again, and then said.
+    func testAPCThatIsNotReady() throws {
+        let env = ProcessInfo.processInfo.environment
+        let code = env["SYNC_CODE"] ?? ""
+        try XCTSkipUnless(code.count == 6 && env["SYNC_NOT_READY"] == "1", "no SYNC_CODE with SYNC_NOT_READY: no such PC")
+        start()
+        app.buttons["playlists"].tap()
+        app.buttons["sync"].tap()
+        XCTAssert(app.staticTexts["sync-pc"].waitForExistence(timeout: 15), "no PC found on the network")
+        app.typeText(code)
+        app.buttons["pair"].tap()
+        let problem = app.staticTexts["sync-problem"]
+        let (counts, go) = (app.staticTexts["sync-counts"], app.buttons["sync-go"])
+        let end = Date().addingTimeInterval(50)
+        while !problem.exists, Date() < end {
+            XCTAssertFalse(counts.exists || go.exists, "a plan from a PC that isn't ready: \(counts.exists ? counts.label : "")")
+            Thread.sleep(forTimeInterval: 0.5)
+        }
+        XCTAssert(problem.exists, "nothing said of a PC that isn't ready")
+        XCTAssert(problem.label.hasSuffix("isn't ready yet"), problem.label)
+        XCTAssertFalse(counts.exists || go.exists)
+        XCTAssertFalse(app.staticTexts["Nothing is ticked on the PC"].exists)
+        shot("30-sync-pc-not-ready")
     }
 
     /// Phone Sync's first time, if a PC is serving on this network and its

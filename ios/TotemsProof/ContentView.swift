@@ -7,6 +7,9 @@ struct ContentView: View {
     @StateObject private var reorder = Reorder()
     /// When a row was last put somewhere else.
     @State private var moved = Date.distantPast
+    /// The file that was lifted, and the selection the list last followed.
+    @State private var held: Hit?
+    @State private var followed: UInt32 = 0
     /// The row last put somewhere else, and which move that was: it shows
     /// where it went.
     @State private var landed: (row: Int, move: Int)?
@@ -30,7 +33,9 @@ struct ContentView: View {
     /// The waveform's height: its top edge is dragged, as on the desktop
     /// (32 to 400 there; here also never more than leaves the list room).
     @State private var waveHeight: CGFloat
-    @State private var waveHeightWas: CGFloat?
+    /// A drag of an edge: where it began and the height then. (A drag the
+    /// system takes away never ends: the next is known by where it begins.)
+    @State private var waveHeightWas: (from: CGPoint, height: CGFloat)?
     /// The height of the whole screen below the status bar.
     @State private var room: CGFloat = 800
     private let settings: UserDefaults
@@ -39,7 +44,7 @@ struct ContentView: View {
     /// height: its top edge is dragged too (90 at least, as the desktop's
     /// analyser; the list keeps three rows).
     @State private var panelHeight: CGFloat
-    @State private var panelHeightWas: CGFloat?
+    @State private var panelHeightWas: (from: CGPoint, height: CGFloat)?
     private static let panelLeast: CGFloat = 90
 
     /// [Liam, 2026-12-26, to try] The heading's line, over the search box.
@@ -105,8 +110,8 @@ struct ContentView: View {
                 .contentShape(Rectangle())
                 .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global)
                     .onChanged { drag in
-                        let was = panelHeightWas ?? min(panelHeight, panelHeightMost)
-                        panelHeightWas = was
+                        let was = panelHeightWas.flatMap { $0.from == drag.startLocation ? $0.height : nil } ?? min(panelHeight, panelHeightMost)
+                        panelHeightWas = (drag.startLocation, was)
                         panelHeight = min(max(was - drag.translation.height, Self.panelLeast), panelHeightMost)
                     }
                     .onEnded { _ in
@@ -132,8 +137,9 @@ struct ContentView: View {
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global)
                 .onChanged { drag in
-                    let was = waveHeightWas ?? waveHeight
-                    waveHeightWas = was
+                    // (From the height it has: less than the one kept, with the keyboard up.)
+                    let was = waveHeightWas.flatMap { $0.from == drag.startLocation ? $0.height : nil } ?? min(waveHeight, waveHeightMost)
+                    waveHeightWas = (drag.startLocation, was)
                     waveHeight = min(max(was - drag.translation.height, Self.waveHeights.lowerBound), waveHeightMost)
                 }
                 .onEnded { _ in
@@ -301,10 +307,11 @@ struct ContentView: View {
     /// the row instead: dragged, the row goes to where it is let go; let go
     /// where it was, it is ticked as before.
     private var press: RowsPress {
-        RowsPress(began: { y in
+        RowsPress(hold: engine.movable ? Reorder.liftHold : Reorder.tickHold, began: { y in
             reorder.press()
             guard let row = reorder.row(at: y, of: engine.hits.count) else { return }
             if engine.movable {
+                held = engine.hits[row]
                 reorder.lift(row: row, at: y, of: engine.hits.count)
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             } else {
@@ -313,17 +320,22 @@ struct ContentView: View {
         }, moved: { y in
             reorder.drag(to: y)
         }, ended: { letGo in
-            guard let (row, to) = reorder.end(), letGo else { return }
+            guard let (row, to, soon) = reorder.end(), letGo else { return }
+            // The rows may be others than when it was lifted (files came
+            // in, a playlist was read again): then it is no longer the
+            // lifted file that stands in that row.
+            guard row < engine.hits.count, engine.hits[row] == held else { return }
             switch to {
             case .some(let to) where to != row:
                 moved = Date()
-                engine.move(row: row, to: to)
+                guard engine.move(row: row, to: to) else { return }
                 let move = (landed?.move ?? 0) + 1
                 landed = (to, move)
                 DispatchQueue.main.asyncAfter(deadline: .now() + Landed.time + 0.2) {
                     if landed?.move == move { landed = nil }
                 }
             case .some: break
+            case .none where soon: engine.touch(row: row)
             case .none: engine.tick(row: row)
             }
         })
@@ -390,6 +402,7 @@ struct ContentView: View {
                     .onChange(of: span(all.frame(in: .global))) { _, now in reorder.span = now }
             })
             .onChange(of: rowHeight, initial: true) { _, height in reorder.rowHeight = height }
+            .onChange(of: engine.hits.count) { _, rows in reorder.count(rows) }
             .onAppear {
                 reorder.scroll = { row, edge in
                     withAnimation(.linear(duration: 0.12)) { proxy.scrollTo(row, anchor: edge) }
@@ -410,9 +423,15 @@ struct ContentView: View {
             .background(Pal.frame)
             // The list follows the file that plays next. Not after a row was
             // dragged: the selected file's row may be another then, and the
-            // list stays where the finger left it.
+            // list stays where the finger left it. Nor when the same list
+            // was only read again with the same file selected (files come
+            // in, a playlist changes: its row is unknown for a moment each
+            // time, and the list went back to it from wherever it was).
             .onChange(of: engine.currentRow) { _, row in
-                if let row, Date().timeIntervalSince(moved) > 1 {
+                guard let row else { return }
+                let another = engine.status.shown != followed || !engine.sameList
+                followed = engine.status.shown
+                if another, Date().timeIntervalSince(moved) > 1 {
                     proxy.scrollTo(row)
                 }
             }
@@ -701,9 +720,9 @@ struct ContentView: View {
                         engine.removeFromPlaylist()
                         close()
                     }
-                    // One file at a time.
-                    PopRow(title: "Move Up", faint: ticks > 0 || row == nil || row == 0) { engine.moveInPlaylist(up: true) }
-                    PopRow(title: "Move Down", faint: ticks > 0 || row == nil || row == engine.found - 1) { engine.moveInPlaylist(up: false) }
+                    // One file at a time, and in the playlist's own order.
+                    PopRow(title: "Move Up", faint: ticks > 0 || engine.byName || row == nil || row == 0) { engine.moveInPlaylist(up: true) }
+                    PopRow(title: "Move Down", faint: ticks > 0 || engine.byName || row == nil || row == engine.found - 1) { engine.moveInPlaylist(up: false) }
                 }
                 if engine.status.undo != 0 {
                     PopRow(title: "Undo Remove") {
@@ -758,9 +777,9 @@ struct ContentView: View {
 
     /// A folder from the indexed one down: "Documents/Drums".
     private func place(_ folder: String) -> String {
-        let root = engine.root.path
+        let root = engine.rootPath
         guard folder.hasPrefix(root) else { return folder }
-        return engine.root.lastPathComponent + folder.dropFirst(root.count)
+        return engine.rootName + folder.dropFirst(root.count)
     }
 
     /// The status bar's words, and whether they are an error: why the file
@@ -843,7 +862,8 @@ private struct TimeLabel: View {
             .font(.system(size: 13).monospacedDigit())
             .foregroundColor(Pal.text)
             .lineLimit(1)
-            .minimumScaleFactor(0.65)
+            // (0.65 had no room for "1:02:05 / 1:23:45" on a 390-point screen.)
+            .minimumScaleFactor(0.5)
             .accessibilityIdentifier("time")
             // For the UI test: the state, the position, the length and the file.
             .accessibilityValue(String(format: "%d %.2f %.2f %@", state, at, length, file ?? ""))

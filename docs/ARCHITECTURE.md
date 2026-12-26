@@ -100,8 +100,11 @@ peaks in it.
 - **One file is selected: the one last played.** The playlist commands act on it, as the
   desktop's keys act on the selection. There is no selecting without playing (no Autoplay on
   Select tick).
-- **Several files are ticked** (`Inner::multi`, the desktop's `Multi`): a long press ticks a row
-  and plays it (Ctrl+click), and while any is ticked a touch ticks or unticks. Add then adds them
+- **Several files are ticked** (`Inner::multi`, the desktop's `Multi`): a long press (0.4 s,
+  `Reorder.tickHold`) ticks a row
+  and plays it (Ctrl+click), and while any is ticked a touch ticks or unticks. (For a day it was
+  0.15 s, the time after which a row in a playlist is lifted: a slow touch ticked the row it
+  meant to play, in every list, and with a row ticked nothing plays on.) Add then adds them
   all and unticks them; in a playlist view Remove takes them all out, one Undo putting them back.
   Unlike the desktop's, the ticks are kept by path through other searches, so files of several
   searches go in together, in the order ticked (the desktop: list order). While any is ticked
@@ -199,6 +202,23 @@ peaks in it.
   be read off his phone. A second model read the change before it went on his phone and found
   that skipping `totems_wave` in the background (the first version) left a file started
   there without waveform or true length; that is mended above.
+- **The list stays where it is when it is only read again.** While files come in (a sync, a
+  cable copy) or a playlist changes, the same search is asked again, several times a second.
+  It is then asked for as many rows as the list has (`search(_:again:)`; it was 500, and a
+  list scrolled past them was cut back under the finger), and the list goes to the selected
+  file only when another file is selected or another search is shown (`Engine.sameList`,
+  `followed` in `ContentView`; it went back to it at every reading, as the row is unknown for
+  a moment each time). The desktop's rule is `ScrollIntent`. With a search typed that the
+  engine refused ("size:>"), it is the last good one that is read again, as the engine's rows
+  are that one's: the list showed the old rows and no touch on them did anything. Not checked
+  by a test: none scrolls 500 rows or copies files in under a finger.
+- **One length, also the second time.** A file played again is loaded again and the player
+  says its header's length, for an MP3 without a table a guess; the waveform had been read
+  once and was not asked again, which is what puts the length right ("One length for a file").
+  Now a length from the player that is not the one read has the waveform asked for once more.
+  "No preview" is asked again once a second (the core tries a file again when its time has
+  come). What the engine says is wrong (`totems_error`) leaves the status line when it is
+  no longer so; it stayed until another row was touched, over the counts and a sync's Stop.
 - **The bars, put by.** [Liam, 2026-12-26: "save the design somewhere but remove waveform bars as
   an option. I like the other version more"] A second drawing of the waveform that was on his
   phone beside the one above, under `≡` › Waveform Bars (commits `c34524c` to `46643ef` hold
@@ -264,7 +284,13 @@ peaks in it.
   not yet felt by him], and it goes where it is let go
   (`totems_playlist_move_to`: taken out and put in where that row is, saved as every playlist
   edit is; refused across two playlists, as Move Up is). Let go where it was (within 8 points) it
-  is ticked, as a long press does everywhere else. Held within a row of the list's top or bottom,
+  is ticked, as a long press does everywhere else, if the finger was down 0.4 s in all; sooner
+  than that it was a slow touch, and the row is played. A drop moves nothing if the row no
+  longer holds the file that was lifted (files came in under the finger: the row's number was
+  all that was kept, and the file now standing there was moved and saved). By name nothing
+  moves, by Move Up and Move Down neither (they swapped the file with its neighbour by name,
+  somewhere else in the playlist, with nothing seen to move: `move_in_playlist` now refuses
+  as `move_row` does, and the two rows are faint). Held within a row of the list's top or bottom,
   the list moves a row every 0.12 s, so a playlist is crossed in one drag. The lifted row is
   drawn over the list, not in it, so it stays when its place scrolls out of sight; after a drop
   the list does not go to the selected file.
@@ -371,8 +397,12 @@ peaks in it.
   cold one. Not compared with another music app.
 - **`tmp/totems-audio.txt`** (`AudioLog.swift`): a line for each thing the audio session reports
   (interruptions, route changes with their reason and the ports by kind, never by name, a reset)
-  and for each change of the engine's state, with the session as it stood; it starts again past
-  256 KB. For faults that show only beside another app, which the simulator cannot run. Read it
+  and for each change of the engine's state, with the session as it stood (read on the log's
+  own thread, so a moment after the line's time: each word of it is asked of another process);
+  it starts again past 256 KB. A line that can't be written is dropped (`write(contentsOf:)`;
+  `write(_:)` stops the app, at every start on a phone that is full). When the phone starts
+  its audio afresh (`mediaServicesWereReset`) the category is set again and the output put
+  to rest, to start as after any rest; not seen happen. For faults that show only beside another app, which the simulator cannot run. Read it
   off a phone with `xcrun devicectl device copy from --domain-type appDataContainer
   --domain-identifier app.totems.TotemsProof --source tmp/totems-audio.txt`.
 - **Not the desktop's, decided here (2026-12-25) and open to Liam:** Next and Previous follow
@@ -522,8 +552,8 @@ Not checked: whether a cable copy (Finder, Apple Devices) keeps the Unicode form
 accents; if it doesn't, a playlist's line no longer finds that file.
 The UI tests (`ios/TotemsProofUITests`: search and transport, Autoplay Next also from the home
 screen, playlists with Loop Playlist and Shuffle Playlist, ticking several files, the list
-scrolling, a playlist's order (the `#` column, a row dragged up and down, by name), a long playlist crossed in one drag if 30 files and a playlist of them are in `tmp/Long/Documents`, names too long for a row if such files are in `tmp/Names/Documents`, a long MP3, the waveform's height, the section above the waveform (one or the other, its height, a 440 Hz tone called out as A-4 over the curve), Album Artwork if a FLAC with a 300 × 200 picture and one without are in `tmp/Covers/Documents` (shown whole, gone on the file without, back again), a tree written by `export::run`, changing to another PC if two serve (`TEST_RUNNER_SYNC_PC`, `_SYNC_OTHER`, `_SYNC_OTHER_CODE`), pairing and a whole sync with a PC if one serves and
-`TEST_RUNNER_SYNC_CODE` gives its code, with `TEST_RUNNER_SYNC_SLOW=1` also progress and Stop) run in a folder and with
+scrolling, a playlist's order (the `#` column, a row dragged up and down, by name), a long playlist crossed in one drag if 30 files and a playlist of them are in `tmp/Long/Documents`, names too long for a row if such files are in `tmp/Names/Documents`, a long MP3, the waveform's height, a library of 5,000 files if one is in `tmp/Big/Documents`, the app left and come back to while a file plays, the section above the waveform (one or the other, its height, a 440 Hz tone called out as A-4 over the curve), Album Artwork if a FLAC with a 300 × 200 picture and one without are in `tmp/Covers/Documents` (shown whole, gone on the file without, back again), a tree written by `export::run`, changing to another PC if two serve (`TEST_RUNNER_SYNC_PC`, `_SYNC_OTHER`, `_SYNC_OTHER_CODE`), pairing and a whole sync with a PC if one serves and
+`TEST_RUNNER_SYNC_CODE` gives its code, with `TEST_RUNNER_SYNC_SLOW=1` also progress and Stop, with `TEST_RUNNER_SYNC_NOT_READY=1` a PC that answers 503) run in a folder and with
 settings of their own: `xcodebuild test -project ios/TotemsProof.xcodeproj -scheme TotemsProof
 -destination 'platform=iOS Simulator,name=iPhone 17' CODE_SIGNING_ALLOWED=NO`.
 

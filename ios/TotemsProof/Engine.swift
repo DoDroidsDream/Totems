@@ -1,5 +1,6 @@
 import Foundation
 import QuartzCore
+import os
 #if os(iOS)
 import AVFAudio
 import UIKit
@@ -137,6 +138,9 @@ final class Engine: ObservableObject {
     }
 
     let root: URL
+    /// The same as text, for each row's folder (`URL.path` is no stored value).
+    let rootPath: String
+    let rootName: String
     private let settings: UserDefaults
     private let core: OpaquePointer
     private var timer: Timer?
@@ -153,6 +157,10 @@ final class Engine: ObservableObject {
     private var scrubPending: DispatchWorkItem?
     private var scrubRise: Timer?
     private let searchQueue = DispatchQueue(label: "search")
+    private var unanswered = false
+    /// The rows are the last search's once more (`search(_:again:)`), not
+    /// another list: nothing for the list to follow.
+    private(set) var sameList = false
     private let artQueue = DispatchQueue(label: "artwork", qos: .userInitiated)
     private var artAsked = 0
     private let frames = FrameLink()
@@ -163,7 +171,17 @@ final class Engine: ObservableObject {
     /// waveform's columns as they come are not sent to the views.
     private var seen = true
     private let late = LateFrames()
+    /// When the waveform was first asked for; -1: asked for again, not timed.
     private var waveFrom = 0.0
+    private var waveAsked = 0.0
+    /// The selected file's folder, by its name: the lock screen's second line.
+    private var by = ""
+    /// What the engine last said was wrong, if `message` is that.
+    private var coreSaid = ""
+    /// The last search that was answered, and whether the one typed was refused.
+    private var good: String?
+    private var refused = false
+    private let artLatest = OSAllocatedUnfairLock(initialState: 0)
     /// tmp/totems-audio.txt: what the audio session reported, and the
     /// engine's state beside it.
     private let audioLog = AudioLog(file: FileManager.default.temporaryDirectory.appendingPathComponent("totems-audio.txt"))
@@ -175,6 +193,7 @@ final class Engine: ObservableObject {
     private var heldForOther = false
     private var interruptions: NSObjectProtocol?
     private var routes: NSObjectProtocol?
+    private var resets: NSObjectProtocol?
     /// The look, a moment after the other app let the microphone go, at
     /// whether the audio was given back.
     private var heldLater: DispatchWorkItem?
@@ -208,6 +227,7 @@ final class Engine: ObservableObject {
     /// `settings`: where the Playback ticks are kept between runs.
     init(root: URL, settings: UserDefaults) {
         (self.root, self.settings) = (root, settings)
+        (rootPath, rootName) = (root.path, root.lastPathComponent)
         #if os(iOS)
         // cpal opens the output but never sets the session up: without this
         // the mute switch silences playback.
@@ -235,6 +255,9 @@ final class Engine: ObservableObject {
         routes = NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
             self?.routeChanged()
         }
+        resets = NotificationCenter.default.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.audioReset()
+        }
         #endif
         // For the UI test, which plays through the Mac's speakers.
         if let db = ProcessInfo.processInfo.environment["TOTEMS_VOLUME_DB"].flatMap(Float.init) {
@@ -258,7 +281,7 @@ final class Engine: ObservableObject {
     }
 
     deinit {
-        [interruptions, routes].compactMap { $0 }.forEach(NotificationCenter.default.removeObserver)
+        [interruptions, routes, resets].compactMap { $0 }.forEach(NotificationCenter.default.removeObserver)
         heldLater?.cancel()
         frames.run(false)
         timer?.invalidate()
@@ -290,7 +313,7 @@ final class Engine: ObservableObject {
         totems_poll(core, &s)
         let old = status
         if s.state != old.state || s.loading != old.loading {
-            audioLog.note("engine state=\(s.state) loading=\(s.loading) at=\(String(format: "%.2f", s.position))  |  " + AudioLog.session())
+            audioLog.note("engine state=\(s.state) loading=\(s.loading) at=\(String(format: "%.2f", s.position))", session: true)
         }
         if s.index_version != old.index_version || s.files != old.files || s.scanning != old.scanning
             || s.state != old.state || s.loading != old.loading
@@ -314,15 +337,25 @@ final class Engine: ObservableObject {
         }
         if s.duration > 0, s.duration != length {
             length = s.duration
+            // The player has another length than the one read: it has
+            // loaded the file again (played again) and says what the
+            // header says, which for an MP3 without a table is a guess.
+            // Asked for once more, the waveform has it put right.
+            if waveDone {
+                (waveDone, waveFrom) = (false, -1)
+            }
         }
-        remote.show(title: current?.name, by: current.map { URL(fileURLWithPath: $0.folder).lastPathComponent } ?? "",
+        remote.show(title: current?.name, by: current == nil ? "" : by,
                     playing: s.state == 1 && s.loading == 0, position: s.position, length: length)
         let newLists = s.playlists != old.playlists || s.playlists_ready != old.playlists_ready
         if newLists {
             readPlaylists()
         }
         if newLists || s.index_version != old.index_version {
-            search(query)
+            // With a search typed that was refused ("size:>"), the last
+            // good one: the engine's rows are that one's, read again, and
+            // the list still showed the old ones, deaf to every touch.
+            search(refused ? good ?? query : query, again: true)
         }
         // Autoplay Next has gone past the rows read so far.
         if let row = currentRow, row >= hits.count {
@@ -337,6 +370,14 @@ final class Engine: ObservableObject {
             if text != message {
                 message = text
             }
+            coreSaid = text
+        } else if !coreSaid.isEmpty {
+            // No longer so (stopped, or it played the second time): the
+            // line is the counts' again, and a sync's progress.
+            if message == coreSaid {
+                message = ""
+            }
+            coreSaid = ""
         }
         if let n = totems_notice(core) {
             let f = String(cString: n).split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
@@ -362,6 +403,7 @@ final class Engine: ObservableObject {
         strip.columns = WaveFeed.Columns()
         length = 0
         (current, waveDone, waveFrom) = (hit, false, 0)
+        by = (hit.folder as NSString).lastPathComponent
         message = ""
         readArtwork()
     }
@@ -372,12 +414,15 @@ final class Engine: ObservableObject {
     /// an answer for a selection that has moved on is dropped.
     private func readArtwork() {
         artAsked += 1
+        let (mine, core, latest) = (artAsked, self.core, artLatest)
+        latest.withLock { $0 = mine }
         if artwork != nil {
             artwork = nil
         }
         guard panel == .artwork, current != nil else { return }
-        let (mine, core) = (artAsked, self.core)
         artQueue.async {
+            // Next pressed five times: one picture is read, not five.
+            guard latest.withLock({ $0 }) == mine else { return }
             var (len, shown) = (0, UInt32(0))
             guard let raw = totems_artwork(core, &len, &shown) else { return }
             let data = Data(bytesNoCopy: raw, count: len, deallocator: .custom { bytes, count in totems_bytes_free(bytes, count) })
@@ -415,24 +460,34 @@ final class Engine: ObservableObject {
 
     /// Take in what the waveform thread has read so far, until it is done.
     private func readWave() {
-        guard !waveDone, current != nil, waveColumns > 0 else { return }
+        let now = CACurrentMediaTime()
+        // A file that could not be read is asked for again once a second:
+        // the engine tries it again when its time has come (a file still
+        // being copied in), and "No preview" stayed for good.
+        guard current != nil, waveColumns > 0, !waveDone || (strip.columns.failed && now - waveAsked >= 1) else { return }
+        waveAsked = now
         var columns = [Float](repeating: 0, count: waveColumns * 2)
         var levels = [Float](repeating: 0, count: waveColumns)
         var w = TotemsWave()
         if waveFrom == 0 {
-            waveFrom = CACurrentMediaTime()
+            waveFrom = now
         }
         // (Asking is also what has the file read, and its true length
         // told to the player: so in the background too.)
         totems_wave(core, &columns, &levels, UInt32(waveColumns), &w)
         let had = strip.columns
         // In the background the strip gets the columns once, when all are read.
-        if seen || w.done != 0, Int(w.filled) != had.filled || columns.count != had.wave.count || w.done != 0 || (w.failed != 0) != had.failed {
+        // (Read to its end, only if it is another picture than the strip has:
+        // the same file is asked for again when it is played again.)
+        if seen || w.done != 0, Int(w.filled) != had.filled || columns.count != had.wave.count || (w.failed != 0) != had.failed
+            || (w.done != 0 && (columns != had.wave || levels != had.loud)) {
             strip.columns = WaveFeed.Columns(wave: columns, loud: levels, filled: Int(w.filled), failed: w.failed != 0)
         }
         waveDone = w.done != 0
-        if waveDone, waveFrom > 0 {
-            audioLog.note("wave: \(Int(w.duration.rounded())) s of sound read in \(Int(((CACurrentMediaTime() - waveFrom) * 1000).rounded())) ms")
+        if waveDone {
+            if waveFrom > 0, w.failed == 0 {
+                audioLog.note("wave: \(Int(w.duration.rounded())) s of sound read in \(Int(((CACurrentMediaTime() - waveFrom) * 1000).rounded())) ms")
+            }
             waveFrom = 0
         }
         if w.duration > 0, w.duration != length {
@@ -440,25 +495,43 @@ final class Engine: ObservableObject {
         }
     }
 
-    /// Latest wins: an answer to an older query is dropped.
-    func search(_ text: String) {
-        query = text
+    /// Latest wins: an answer to an older query is dropped. `again`: the
+    /// same search once more, as the files or the playlists have changed
+    /// (while files come in, several times a second): as many rows as the
+    /// list has, or a list scrolled past its first 500 rows was cut back
+    /// to them under the finger.
+    func search(_ text: String, again: Bool = false) {
+        if !again {
+            (query, refused) = (text, false)
+        }
         asked += 1
-        let (mine, core) = (asked, self.core)
+        // Asked again before the first answer: still the first time.
+        let again = again && !unanswered
+        unanswered = !again
+        let (mine, core, most) = (asked, self.core, UInt32(again ? max(500, hits.count) : 500))
         searchQueue.async {
-            let raw = totems_search(core, text, 500)!
+            let raw = totems_search(core, text, most)!
             let lines = String(cString: raw).split(separator: "\n", omittingEmptySubsequences: false)
             totems_string_free(raw)
             let head = lines[0].split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
             let rows = lines.dropFirst().compactMap(Hit.init(line:))
             DispatchQueue.main.async {
                 guard mine == self.asked else { return }
+                (self.unanswered, self.sameList) = (false, again)
                 if head[0] == "ok", head.count >= 5 {
                     (self.hits, self.found, self.searchMicros) = (rows, Int(head[1]) ?? 0, Int(head[2]) ?? 0)
                     (self.seq, self.missing, self.lists) = (UInt32(head[3]) ?? 0, Int(head[4]) ?? 0, Array(head[5...]))
-                    self.message = ""
+                    self.good = text
+                    if text == self.query {
+                        self.refused = false
+                        // (What the engine says is wrong stays: it would only be said again.)
+                        if self.message != self.coreSaid {
+                            self.message = ""
+                        }
+                    }
                     self.readTicked()
-                } else {
+                } else if text == self.query {
+                    self.refused = true
                     self.message = head.count > 1 ? head[1] : "Search failed"
                 }
             }
@@ -534,10 +607,25 @@ final class Engine: ObservableObject {
         tick()
     }
 
+    /// The phone started its audio afresh (rare: its media services had
+    /// stopped). The session is then a new app's, without the category
+    /// (the mute switch silences playback, and it stops in the
+    /// background), and the output of the old one is dead: the category
+    /// is set again and the output put to rest, to be started as after
+    /// any rest, at once if a file plays. (Not seen happen: no phone or
+    /// simulator did it when asked.)
+    private func audioReset() {
+        try? AVAudioSession.sharedInstance().setCategory(.playback)
+        _ = totems_output_rest(core)
+        taken = true
+        audioLog.note("reset: the category is set again, the output is at rest", session: true)
+        sounding()
+    }
+
     private func letGoAgain() {
         guard taken, !heldForOther, status.state != 1 else { return }
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        audioLog.note("let go again: given back with nothing to go on with  |  " + AudioLog.session())
+        audioLog.note("let go again: given back with nothing to go on with", session: true)
     }
 
     private func endHeldTask() {
@@ -594,7 +682,7 @@ final class Engine: ObservableObject {
         said += " in \(Int(((CACurrentMediaTime() - from) * 1000).rounded())) ms"
         // As after an interruption: taken again before the next thing played.
         taken = true
-        audioLog.note("rest: nothing plays, the audio is let go,\(said)  |  " + AudioLog.session())
+        audioLog.note("rest: nothing plays, the audio is let go,\(said)", session: true)
     }
 
     /// The other app has no microphone in use and nothing of another app's plays.
@@ -687,7 +775,7 @@ final class Engine: ObservableObject {
         let started = totems_output_wake(core) != 0
         taken = !started
         quietSince = nil
-        audioLog.note("wake: output \(started ? "started" : "NOT started") in \(Int(((CACurrentMediaTime() - from) * 1000).rounded())) ms  |  " + AudioLog.session())
+        audioLog.note("wake: output \(started ? "started" : "NOT started") in \(Int(((CACurrentMediaTime() - from) * 1000).rounded())) ms", session: true)
         return started
     }
 
@@ -929,9 +1017,11 @@ final class Engine: ObservableObject {
     /// The list shows it at once: the search that follows is answered some
     /// frames later, and until then the rows stood in the old order again
     /// (seen on a phone as a flicker at every drop).
-    func move(row: Int, to: Int) {
+    @discardableResult
+    func move(row: Int, to: Int) -> Bool {
         message = ""
-        if totems_playlist_move_to(core, seq, UInt32(row), UInt32(to)) != 0, row < hits.count, to < hits.count {
+        let done = totems_playlist_move_to(core, seq, UInt32(row), UInt32(to)) != 0
+        if done, row < hits.count, to < hits.count {
             // Each place in the playlist has the row that now stands there.
             var rows = hits
             rows.insert(rows.remove(at: row), at: to)
@@ -941,6 +1031,7 @@ final class Engine: ObservableObject {
             hits = rows
         }
         tick()
+        return done
     }
 
     /// In a playlist view: move the selected file one row up or down.

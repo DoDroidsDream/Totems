@@ -714,6 +714,10 @@ fn a_playlist_in_the_order_given() {
     assert_eq!(places("pl:four"), ["1", "2", "4", "3"]);
     assert_eq!(unsafe { totems_playlist_move_to(t, seq, 0, 3) }, 0, "by name nothing moves");
     assert_eq!(places("pl:four"), ["1", "2", "4", "3"]);
+    // Nor by Move Down: the kick (selected) and the snare kept their places.
+    assert_eq!(poll(t).row, 0);
+    unsafe { totems_playlist_move(t, 0) };
+    assert_eq!(places("pl:four"), ["1", "2", "4", "3"], "Move Down by name changed the playlist");
     // Two playlists in one view (a file is one row, however many hold it):
     // its place in the first that does. Kick and Tone are Mix's.
     assert_eq!(places("pl:mix;four"), ["2", "2", "4", "1"]);

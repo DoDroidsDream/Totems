@@ -29,7 +29,7 @@ final class AudioLog {
         let centre = NotificationCenter.default
         func on(_ name: Notification.Name, _ say: @escaping (Notification) -> String) {
             tokens.append(centre.addObserver(forName: name, object: nil, queue: nil) { [weak self] n in
-                self?.note(say(n) + "  |  " + Self.session())
+                self?.note(say(n), session: true)
             })
         }
         on(AVAudioSession.interruptionNotification) { n in
@@ -52,17 +52,23 @@ final class AudioLog {
         on(AVAudioSession.mediaServicesWereResetNotification) { _ in "mediaServicesReset" }
         on(UIApplication.didEnterBackgroundNotification) { _ in "app background" }
         on(UIApplication.willEnterForegroundNotification) { _ in "app foreground" }
-        note("launch  |  " + Self.session())
+        note("launch", session: true)
     }
 
     deinit {
         tokens.forEach(NotificationCenter.default.removeObserver)
     }
 
-    func note(_ text: String) {
+    /// `session`: the session as it stands, after the text. Read on the
+    /// log's own thread (each word of it is asked of another process), so
+    /// a moment after the line's time.
+    func note(_ text: String, session: Bool = false) {
         let now = Date()
         queue.async { [self] in
-            handle?.write(Data((clock.string(from: now) + "  " + text + "\n").utf8))
+            let line = clock.string(from: now) + "  " + text + (session ? "  |  " + Self.session() : "") + "\n"
+            // (Not `write(_:)`: it stops the app when it can't write, and
+            // on a phone that is full that was at every start.)
+            try? handle?.write(contentsOf: Data(line.utf8))
         }
     }
 
@@ -79,8 +85,9 @@ final class AudioLog {
 
 /// [Liam, 2026-12-26: the app "when entering and exiting, is also pretty
 /// laggy"] A line in the log for each time the main thread kept the screen
-/// waiting more than three frames while the app was on it, and how long
-/// after it came on: what only a phone can show.
+/// waiting more than three frames in the first seconds after the app came
+/// onto it: what only a phone can show. (Not longer than that: a display
+/// link wakes the app 60 times a second for as long as it runs.)
 final class LateFrames {
     var report: ((String) -> Void)?
     private var link: CADisplayLink?
@@ -106,5 +113,9 @@ final class LateFrames {
             report?(String(format: "late: the screen waited %.0f ms, %.1f s after the app came on", (now - last) * 1000, last - since))
         }
         last = now
+        // (After the report: a wait longer than that is told too.)
+        if now - since >= 4 {
+            run(false)
+        }
     }
 }

@@ -206,10 +206,12 @@ impl Inner {
         self.say("Put back");
     }
 
-    /// In a playlist view: swap the selected file with the one above or
-    /// below it in their playlist.
+    /// In a playlist view in the playlist's own order: swap the selected
+    /// file with the one above or below it in their playlist. Not by name:
+    /// the row above is then some other place in the playlist, and the
+    /// two would change places there with nothing seen to move.
     pub(super) fn move_in_playlist(&mut self, indexer: &Indexer, up: bool) {
-        if self.lists.is_empty() || !self.playlists_ready() {
+        if self.lists.is_empty() || self.by_name || !self.playlists_ready() {
             return;
         }
         let (Some(row), Some(a)) = (self.row, self.shown.clone()) else { return };

@@ -6,6 +6,8 @@ import UIKit
 /// beside the other gestures, took the list's scrolling (iOS 26.5: a swipe
 /// over the rows did nothing).
 struct RowsPress: UIGestureRecognizerRepresentable {
+    /// How long a finger rests before it is a long press.
+    var hold: Double
     /// Heights are the window's, which are SwiftUI's `.global` on a phone.
     var began: (CGFloat) -> Void
     var moved: (CGFloat) -> Void
@@ -14,8 +16,14 @@ struct RowsPress: UIGestureRecognizerRepresentable {
 
     func makeUIGestureRecognizer(context: Context) -> UILongPressGestureRecognizer {
         let press = UILongPressGestureRecognizer()
-        press.minimumPressDuration = 0.15
+        press.minimumPressDuration = hold
         return press
+    }
+
+    func updateUIGestureRecognizer(_ press: UILongPressGestureRecognizer, context: Context) {
+        if press.minimumPressDuration != hold {
+            press.minimumPressDuration = hold
+        }
     }
 
     func handleUIGestureRecognizerAction(_ press: UILongPressGestureRecognizer, context: Context) {
@@ -51,6 +59,13 @@ final class Reorder: ObservableObject {
     var rowHeight: CGFloat = 44
     /// Less than this far, a press is a press: it ticks the row, as before.
     static let slack: CGFloat = 8
+    /// [Liam, 2026-12-26] A row is lifted once a finger has rested on it
+    /// this long ("we should drop that to 0.15"). A row is ticked only
+    /// after `tickHold`, as it was before rows could be lifted: at 0.15 s
+    /// a slow touch ticked the row it meant to play, in every list. So a
+    /// lifted row let go where it was before `tickHold` is a touch.
+    static let liftHold = 0.15
+    static let tickHold = 0.4
 
     struct Lift: Equatable {
         let row: Int
@@ -81,6 +96,8 @@ final class Reorder: ObservableObject {
     private var topNow: CGFloat = 0
     private var rows = 0
     private var timer: Timer?
+    private var liftedAt = 0.0
+    private var presses = 0
     /// A long press is on, or has just ended: the touch that ends it is not
     /// a touch on the row.
     private(set) var pressed = false
@@ -105,7 +122,15 @@ final class Reorder: ObservableObject {
 
     /// A long press has begun; `end` when the finger is up.
     func press() {
+        presses += 1
         pressed = true
+    }
+
+    /// The list has this many rows now (more were read while a row is lifted).
+    func count(_ rows: Int) {
+        if lift != nil {
+            self.rows = rows
+        }
     }
 
     /// Lift `row` of `count`, the finger at `y`.
@@ -113,6 +138,7 @@ final class Reorder: ObservableObject {
         guard lift == nil else { return }
         (top, rows, finger.y, target) = (topNow, count, y, nil)
         lift = Lift(row: row, grab: y - (topNow + CGFloat(row) * rowHeight), start: y)
+        liftedAt = CACurrentMediaTime()
         let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] _ in self?.creep() }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
@@ -148,15 +174,21 @@ final class Reorder: ObservableObject {
         return to < from && row >= to && row < from ? rowHeight : 0
     }
 
-    /// The press is over. The lifted row, if one was, and the row to move
-    /// it to (nil if it never moved).
-    func end() -> (row: Int, to: Int?)? {
-        let was = lift.map { (row: $0.row, to: target) }
+    /// The press is over. The lifted row, if one was, the row to move it
+    /// to (nil if it never moved), and whether it was let go before a
+    /// press ticks (`tickHold`).
+    func end() -> (row: Int, to: Int?, soon: Bool)? {
+        let soon = CACurrentMediaTime() - liftedAt < Self.tickHold - Self.liftHold
+        let was = lift.map { (row: $0.row, to: target, soon: soon) }
         timer?.invalidate()
         (timer, lift, target) = (nil, nil, nil)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            if self?.lift == nil {
-                self?.pressed = false
+        // The touch that ends the press comes with it: no later one is
+        // taken for it (0.3 s, and a quick touch after a press was lost),
+        // and an older press's end doesn't end this one's.
+        let mine = presses
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            if let self, self.presses == mine {
+                self.pressed = false
             }
         }
         return was
