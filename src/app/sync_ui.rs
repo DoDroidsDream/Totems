@@ -150,9 +150,17 @@ impl App {
         }
         let Some(server) = &self.sync.server else { return };
         // The playlists as they now are, and which of them are ticked: the
-        // server places their files on a thread of its own.
+        // server places their files on a thread of its own. Not before they
+        // have been read: until then, and when their folder can't be read
+        // (a drive that is unplugged), there are none in memory, and to a
+        // phone an empty list means that nothing is ticked: it would remove
+        // every file it has from this PC. The server says it doesn't know.
         let same = matches!(&self.sync.offered, Some((pls, generation, off)) if *pls == Arc::as_ptr(&self.pls) as usize && *generation == self.pl_gen && *off == self.cfg.export_off);
-        if !same {
+        if self.pl_read != super::PlRead::Done {
+            if self.sync.offered.take().is_some() {
+                server.set_unknown();
+            }
+        } else if !same {
             server.set_playlists(&self.pls, &self.cfg.export_off);
             self.sync.offered = Some((Arc::as_ptr(&self.pls) as usize, self.pl_gen, self.cfg.export_off.clone()));
         }
@@ -333,6 +341,20 @@ mod tests {
         r.frames_until(|a| a.sync.offered.as_ref().is_some_and(|(.., off)| off.len() == 1));
         let (status, manifest) = ask(addr, "GET", "/v1/manifest", &token, "");
         assert_eq!((status, manifest.matches(r#""rel":"#).count(), manifest.contains(r#""name":"t""#)), (200, 0, false), "{manifest}");
+
+        // The playlist folder can't be read (a file can't be listed; so with
+        // a drive that is unplugged): no manifest, where an empty one would
+        // have the phone remove what it has. Readable again: served again.
+        let lists = r.app.pls.dir.clone();
+        let not_a_folder = r.dir.join("not-a-folder");
+        std::fs::write(&not_a_folder, "").unwrap();
+        r.app.set_playlist_dir(not_a_folder);
+        r.frames_until(|a| a.pl_read == crate::app::PlRead::Failed && a.sync.offered.is_none());
+        assert_eq!(ask(addr, "GET", "/v1/manifest", &token, "").0, 503);
+        r.app.set_playlist_dir(lists);
+        r.frames_until(|a| a.pl_read == crate::app::PlRead::Done && a.sync.offered.is_some());
+        let (status, manifest) = ask(addr, "GET", "/v1/manifest", &token, "");
+        assert_eq!((status, manifest.contains(r#""playlists":["#)), (200, true), "{manifest}");
 
         // A phone finishes a sync: when, and what it was offered, is kept too.
         assert_eq!(ask(addr, "POST", "/v1/report", &token, r#"{"state":"done","new":0,"removed":2,"failed":0}"#).0, 204);

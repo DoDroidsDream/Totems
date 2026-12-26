@@ -139,6 +139,46 @@ fn sync(pc: &Pc, token: &str, phone: &Handset) -> (Todo, Done) {
     (sync.todo.clone(), done)
 }
 
+/// A PC that does not know its playlists (not read yet, or their folder
+/// can't be read) gives no manifest: an empty one would have the phone
+/// remove all it has from this PC. It says so until it knows, and again
+/// when it no longer does.
+#[test]
+fn a_pc_that_does_not_know_its_playlists_gives_no_manifest() {
+    let pc = Pc::new("unknown");
+    pc.put("F/a.wav", &noise(1000, 1));
+    let token = pc.pair("iPhone", "d1");
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    let get = |path: &str| ask(pc.addr(), "GET", path, &auth, b"");
+    // From the start: paired, and still told to ask again.
+    let m = get("/v1/manifest");
+    assert_eq!((m.status, m.header("retry-after"), m.body.len()), (503, "2", 0));
+    assert_eq!(get("/v1/hello").status, 200);
+    // Known: served. The phone has the file.
+    pc.server.set_lists(vec![pc.list("Mix", &["F/a.wav"])]);
+    let phone = Handset::new("unknown");
+    let (_, done) = sync(&pc, &token, &phone);
+    assert_eq!((done.new, phone.has("F/a.wav")), (1, true));
+    let id = crate::sync::manifest::Manifest::parse(&get("/v1/manifest").body).unwrap().files[0].id.clone();
+    assert_eq!(get(&format!("/v1/file/{id}")).status, 200);
+    // Not known any more (the playlist folder was changed): neither the
+    // manifest nor a file, and the phone's file stays, since there is no
+    // manifest to plan a sync from.
+    pc.server.set_unknown();
+    assert_eq!(get("/v1/manifest").status, 503);
+    assert_eq!(get(&format!("/v1/file/{id}")).status, 503);
+    assert!(phone.has("F/a.wav"));
+    // A phone that reports a finished sync meanwhile is still answered.
+    assert_eq!(ask(pc.addr(), "POST", "/v1/report", &auth, br#"{"state":"done","new":0,"removed":0,"failed":0}"#).status, 204);
+    // An empty list that is known is an empty manifest: nothing is ticked.
+    pc.server.set_lists(vec![]);
+    let m = get("/v1/manifest");
+    assert_eq!(m.status, 200);
+    let plan = Sync::plan(&m.body, &phone.root, &phone.kept).unwrap();
+    assert_eq!(plan.todo.remove, vec!["F/a.wav".to_string()]);
+}
+
 #[test]
 fn a_phone_pairs_syncs_and_then_follows_the_pc() {
     let pc = Pc::new("follow");

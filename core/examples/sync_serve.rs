@@ -38,6 +38,7 @@ fn served(root: &Path) -> Vec<Served> {
 fn main() {
     let mut args = std::env::args().skip(1);
     let (mut root, mut port, mut bind, mut name, mut id, mut token) = (None, totems_core::sync::PORT, "0.0.0.0".to_string(), totems_core::sync::host_name(), None, None);
+    let mut not_ready = false;
     while let Some(arg) = args.next() {
         let mut value = || args.next().unwrap_or_else(|| panic!("{arg} needs a value"));
         match arg.as_str() {
@@ -46,11 +47,12 @@ fn main() {
             "--name" => name = value(),
             "--id" => id = Some(value()),
             "--token" => token = Some(value()),
+            "--not-ready" => not_ready = true,
             _ => root = Some(PathBuf::from(arg)),
         }
     }
     let Some(root) = root else {
-        eprintln!("usage: sync_serve <exported folder> [--port N] [--bind ADDR] [--name NAME] [--id ID] [--token TOKEN]");
+        eprintln!("usage: sync_serve <exported folder> [--port N] [--bind ADDR] [--name NAME] [--id ID] [--token TOKEN] [--not-ready]");
         std::process::exit(2);
     };
     // The same id every run, so that a phone knows this "PC" again.
@@ -62,13 +64,15 @@ fn main() {
     println!("{name} (id {id}) serves {} on port {port}", root.display());
     println!("To advertise it on a Mac:  dns-sd -R \"{name}\" {} local {port} v=1 \"name={name}\" id={id}", totems_core::sync::SERVICE);
 
-    let (mut offer, mut seen) = (Vec::new(), None);
+    let (mut offer, mut seen) = (None, None);
     loop {
         let now = served(&root);
-        if now != offer {
+        // `--not-ready`: as a PC that has not read its playlists, which gives
+        // no manifest (503). An empty folder is an empty offer.
+        if !not_ready && offer.as_ref() != Some(&now) {
             println!("On offer: {}", now.iter().map(|l| format!("{} {}", l.name, l.files.len())).collect::<Vec<_>>().join(", "));
             server.set_lists(now.clone());
-            offer = now;
+            offer = Some(now);
         }
         let mut status = server.status();
         // A code is good once, and five wrong ones close pairing: here, open again.

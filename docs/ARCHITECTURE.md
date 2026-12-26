@@ -942,6 +942,8 @@ over a socket):
 - `GET /v1/manifest` → every file of the ticked playlists once (`id`, `rel`, `size`, `mtime` in
   whole seconds UTC) and the playlists as lists of ids. An `ETag`; `If-None-Match` → 304, so a
   phone that asks often costs nothing. `id` is FNV-1a 64 of `rel`: the same in every manifest.
+  503 with `Retry-After: 2` while the PC does not know its playlists (below); `/v1/file` says
+  the same then. A phone plans nothing from a 503: it asks again, or says the PC isn't ready.
 - `GET /v1/file/<id>` → the bytes: `Content-Length` always, `Accept-Ranges`, an `ETag`
   (`"<size>-<mtime>"`, of the file as it is now), `Range` and `If-Range` (a download that broke
   off carries on, or starts over if the file changed), 416 past the end.
@@ -956,14 +958,37 @@ What must stay true:
 - **A file the PC can't read now is marked `missing`, not left out** (a drive that is unplugged,
   a NAS that is off): the phone keeps its copy and the playlist line. Left out, an unplugged
   drive would empty the phone at its next sync.
+- **No manifest from a PC that doesn't know its playlists** (`Offer::Unknown`, the server's
+  state from its start; `Server::set_unknown`). `App::pump_sync` hands the playlists over only
+  once they have been read (`PlRead::Done`), and takes them back when the folder is changed.
+  Until then, and for as long as the folder can't be read (it is on a drive that is
+  unplugged), there are no playlists in memory, and an empty manifest is the PC's word that
+  nothing is ticked: the phone would show every synced file as one to remove, and a tap on
+  Sync would remove them. Found by reading on 2026-12-26 (the Mac session's sweep); before,
+  the server answered with an empty manifest from its first moment. A folder that is not
+  there, on a drive that is, has no playlists and is an empty manifest, as it should be.
+- **A place the PC names is a place in the phone's tree, or it is refused** (`phone::parts`,
+  `name_ok`): no `..`, nothing in `Playlists`, and no control character. A line end in a name
+  wrote a second line into the list of what sync wrote (`Kept`), and the next sync removes what
+  that list names: a PC that meant harm could have named any file in the app's folders. The
+  list is also read with the same rule, so a damaged or forged one removes nothing outside the
+  tree, and a playlist's list with such a line is no list. The sizes in a manifest are added
+  up without wrapping.
 - **Pairing can't be guessed.** Six digits, shown only while the PC's window asks for them, good
   once; five wrong ones close pairing until Pair… is pressed again (not a new code each time:
   every guess at a fresh code is as good as the last). The token is 32 random bytes from the
   system.
 - **Home networks only:** a peer whose address is not private, link-local or loopback is not
   answered. Plain HTTP: someone on the same network who listens in can read the token and with it
-  fetch the ticked playlists' files, and nothing else. The token is kept as it is in the
-  settings: whoever can read those can read the sounds.
+  fetch the ticked playlists' files from the PC, and nothing else from the PC. The token is
+  kept as it is in the settings: whoever can read those can read the sounds. **Not covered,
+  and not decided (2026-12-26):** the phone can't tell the PC from a machine on the same
+  network that answers in its place (at the PC's last address while the PC is off, or under
+  the PC's id, which is announced). Such a machine is sent the token, and if the user then
+  taps Sync on what it offers, the phone removes, fetches and rewrites as that machine says,
+  within what sync itself wrote. Closing it needs both ends: the PC proving that it knows the
+  token (a keyed hash over a number the phone picks) before the phone sends it or keeps a new
+  address.
 - **The phone's order is remove, fetch, playlists** (`phone::Sync`: `plan`, `clear`, `place`,
   `finish`). Removing first frees the space, and on a disk that ignores case a folder the PC now
   spells another way can't take its new file with it; a file whose place changed by case alone

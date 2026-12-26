@@ -72,16 +72,24 @@ impl Kept {
         let mut last: Option<&str> = None;
         let mut said: HashMap<&str, usize> = HashMap::new();
         for line in lines {
+            // A line that names no place in the tree is not one of ours (a
+            // damaged file, or one made to look like ours): what it names is
+            // never removed, and a list with such a line is no list.
             if let Some(rel) = line.strip_prefix("f ") {
-                kept.files.insert(rel.to_string());
+                if parts(rel).is_some() {
+                    kept.files.insert(rel.to_string());
+                }
             } else if let Some((print, name)) = line.strip_prefix("p ").and_then(|l| l.split_once(' ')) {
-                kept.playlists.insert(name.to_string(), print.to_string());
-                last = Some(name);
+                last = name_ok(name).then_some(name);
+                if last.is_some() {
+                    kept.playlists.insert(name.to_string(), print.to_string());
+                }
             } else if let (Some(n), Some(name)) = (line.strip_prefix("b ").and_then(|n| n.parse().ok()), last) {
                 kept.lists.insert(name.to_string(), Vec::new());
                 said.insert(name, n);
             } else if let Some(rel) = line.strip_prefix("m ")
                 && let Some(list) = last.and_then(|name| kept.lists.get_mut(name))
+                && parts(rel).is_some()
             {
                 list.push(rel.to_string());
             }
@@ -193,13 +201,21 @@ pub struct Done {
     pub error: Option<String>,
 }
 
+/// A name a file or a folder in the tree can have: not empty, not `.` or
+/// `..`, not too long, and without `/`, `\`, `:` or a control character. A
+/// line end in a name would write a second line into the list of what sync
+/// wrote, and the next sync removes what that list names: a PC that meant
+/// harm could have named any file in the app's folders that way.
+fn name_ok(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && name.len() <= NAME_MAX && !name.chars().any(|c| matches!(c, '/' | '\\' | ':') || c.is_control())
+}
+
 /// A place in the tree, as its folder names and then the file's. None for
 /// what is no place: empty, with `..` in it, in `Playlists`, or with a name
-/// the disk won't take.
+/// the disk won't take (`name_ok`).
 fn parts(rel: &str) -> Option<Vec<&str>> {
     let parts: Vec<&str> = rel.split('/').collect();
-    let ok = |p: &&str| !p.is_empty() && *p != "." && *p != ".." && p.len() <= NAME_MAX && !p.contains(['\\', ':', '\0']);
-    (parts.iter().all(ok) && !parts[0].eq_ignore_ascii_case(PLAYLISTS)).then_some(parts)
+    (parts.iter().all(|p| name_ok(p)) && !parts[0].eq_ignore_ascii_case(PLAYLISTS)).then_some(parts)
 }
 
 fn at(root: &Path, rel: &str) -> PathBuf {
@@ -274,7 +290,7 @@ impl Sync {
             // One that is gone already is only struck off the list (`clear`).
             if let Some(meta) = std::fs::metadata(at(root, old)).ok().filter(|m| m.is_file()) {
                 todo.remove.push(old.clone());
-                todo.remove_bytes += meta.len();
+                todo.remove_bytes = todo.remove_bytes.saturating_add(meta.len());
             }
         }
 
@@ -285,7 +301,8 @@ impl Sync {
                 todo.there += 1;
             } else {
                 todo.fetch.push(Fetch { id: f.id.clone(), rel: f.rel.clone(), size: f.size, mtime: f.mtime });
-                todo.fetch_bytes += f.size;
+                // The sizes are the PC's word: they must not add up past the end.
+                todo.fetch_bytes = todo.fetch_bytes.saturating_add(f.size);
             }
         }
 
@@ -1028,5 +1045,59 @@ pub(crate) mod tests {
         // A list that isn't one of ours removes nothing.
         std::fs::write(&phone.kept, "something else\nf F/a.wav\n").unwrap();
         assert_eq!(Kept::load(&phone.kept), Kept::default());
+    }
+
+    /// A line end in a place the PC names would put a line of its own into
+    /// the list of what sync wrote, and the next sync removes what that list
+    /// names. No such place is taken, and a list that has such lines anyway
+    /// (damaged, or made by another hand) removes nothing outside the tree.
+    #[test]
+    fn a_place_with_a_line_end_is_no_place_and_a_forged_list_removes_nothing() {
+        for bad in ["F/a\nf ../x.plist", "F/a\rb/c.wav", "F/tab\there.wav", "F/nel\u{85}.wav", "F/del\u{7f}.wav", "F/nul\0.wav", "F\nG/a.wav"] {
+            assert!(parts(bad).is_none(), "{bad:?}");
+        }
+        assert!(parts("F/Kicks & Snares/Größe é 日本語 (1).wav").is_some());
+        assert!(name_ok("Playlists") && !name_ok("a/b") && !name_ok("..") && !name_ok("a\nb") && !name_ok(""));
+
+        let phone = Phone::new("forged");
+        // What the forged lines would have removed: a file beside the tree
+        // (the app's settings are there on a phone), and the user's own playlist.
+        let outside = phone.dir.join("Library").join("settings.plist");
+        std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+        std::fs::write(&outside, b"the app's own").unwrap();
+        let own = phone.root.join(PLAYLISTS).join("mine.m3u8");
+        std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+        std::fs::write(&own, "#EXTM3U\n").unwrap();
+        // The PC names a place with a line end in it: not fetched, and said so.
+        let evil = "F/a\nf ../Library/settings.plist";
+        let m = manifest(vec![file("1", "F/a.wav", 10), file("2", evil, 20)], &[("Mix", "1 2")]);
+        let (todo, _) = phone.sync(&m, &[("1", A), ("2", B)]);
+        assert_eq!(todo.unplaceable, vec![evil.to_string()]);
+        assert!(phone.has("F/a.wav") && outside.is_file());
+        let kept = std::fs::read_to_string(&phone.kept).unwrap();
+        assert!(!kept.contains("Library"), "{kept}");
+
+        // The list itself, forged: lines that point out of the tree, at the
+        // Playlists folder, and at a playlist outside it.
+        let forged = format!("{KEPT_HEAD}\nf ../Library/settings.plist\nf {PLAYLISTS}/mine.m3u8\nf F/a.wav\nf F/\u{7}bell.wav\np 0123456789abcdef ../../Library/settings\nb 1\nm F/a.wav\np 0123456789abcdef Mix\nb 2\nm F/a.wav\nm ../x.wav\n");
+        std::fs::write(&phone.kept, forged).unwrap();
+        let kept = Kept::load(&phone.kept);
+        assert_eq!(kept.files.iter().map(String::as_str).collect::<Vec<_>>(), ["F/a.wav"]);
+        assert_eq!(kept.playlists.keys().map(String::as_str).collect::<Vec<_>>(), ["Mix"]);
+        assert!(kept.lists.is_empty(), "a list with a line that is no place is not whole: {:?}", kept.lists);
+        // The PC lists nothing any more: only what is in the tree goes.
+        let (todo, done) = phone.sync(&manifest(vec![], &[]), &[]);
+        assert_eq!((todo.remove, done.removed), (vec!["F/a.wav".to_string()], 1));
+        assert!(!phone.has("F/a.wav") && outside.is_file() && own.is_file());
+    }
+
+    /// The sizes in a manifest are the PC's word: the sum the screen shows
+    /// stops at the most a number holds.
+    #[test]
+    fn sizes_that_add_up_past_the_end_do_not_wrap() {
+        let phone = Phone::new("sizes");
+        let m = manifest(vec![file("1", "F/a.wav", u64::MAX), file("2", "F/b.wav", u64::MAX), file("3", "F/c.wav", 7)], &[("Mix", "1 2 3")]);
+        let sync = Sync::plan(&serde_json::to_vec(&m).unwrap(), &phone.root, &phone.kept).unwrap();
+        assert_eq!((sync.todo.fetch.len(), sync.todo.fetch_bytes), (3, u64::MAX));
     }
 }

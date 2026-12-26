@@ -119,19 +119,19 @@ struct Code {
 }
 
 /// What is on offer.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 enum Offer {
+    /// Not known: the PC has not read its playlists yet, or could not (their
+    /// folder is on a drive that is unplugged). No manifest is given then
+    /// (503). An empty one would say that nothing is ticked, and a phone
+    /// that syncs on that word removes every file it has from this PC.
+    #[default]
+    Unknown,
     /// Each file with its place already.
     Placed(Arc<Vec<Served>>),
     /// The PC's playlists, but for the ones named: placed when a manifest is
     /// built, on the thread that builds it.
     Playlists(Arc<Playlists>, Arc<Vec<String>>),
-}
-
-impl Default for Offer {
-    fn default() -> Offer {
-        Offer::Placed(Arc::default())
-    }
 }
 
 #[derive(Default)]
@@ -278,6 +278,15 @@ impl Server {
     /// Where it listens (the port, when the wanted one was taken).
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// What is on offer is not known (`Offer::Unknown`), as it is when the
+    /// server starts: phones are told to ask again, and nothing is sent.
+    pub fn set_unknown(&self) {
+        let mut s = self.shared.state.lock();
+        if !matches!(s.offer, Offer::Unknown) {
+            (s.offer, s.generation) = (Offer::Unknown, s.generation + 1);
+        }
     }
 
     /// What is on offer from now on. A file no longer in it is no longer sent.
@@ -493,8 +502,8 @@ impl Shared {
     }
 
     /// The manifest: built again if what is on offer has changed, or if it is
-    /// older than `max_age`.
-    fn current(&self, max_age: Option<Duration>) -> Arc<Built> {
+    /// older than `max_age`. None while what is on offer is not known.
+    fn current(&self, max_age: Option<Duration>) -> Option<Arc<Built>> {
         let mut built = self.built.lock();
         let (generation, offer) = {
             let s = self.state.lock();
@@ -504,9 +513,10 @@ impl Shared {
             && *of == generation
             && max_age.is_none_or(|max| at.elapsed() < max)
         {
-            return b.clone();
+            return Some(b.clone());
         }
         let (served, no_place) = match offer {
+            Offer::Unknown => return None,
             Offer::Placed(served) => (served, 0),
             Offer::Playlists(playlists, off) => {
                 let (served, no_place) = manifest::serve(playlists.lists.iter().filter(|l| !off.contains(&l.name)));
@@ -517,11 +527,16 @@ impl Shared {
         b.missing += no_place as u64;
         let b = Arc::new(b);
         *built = Some((Instant::now(), generation, b.clone()));
-        b
+        Some(b)
+    }
+
+    /// The answer while what is on offer is not known: ask again shortly.
+    fn not_known() -> Response {
+        Response::status(503).with("Retry-After", "2".into())
     }
 
     fn manifest(&self, req: &Request) -> Response {
-        let b = self.current(Some(FRESH));
+        let Some(b) = self.current(Some(FRESH)) else { return Self::not_known() };
         if req.header("if-none-match").is_some_and(|tags| tags.contains(&b.etag)) {
             return Response::status(304).with("ETag", b.etag.clone());
         }
@@ -531,7 +546,7 @@ impl Shared {
     fn file(&self, req: &Request, id: &str) -> Answer {
         let not_found = || Answer::plain(Response::status(404));
         // Only what the manifest lists, by its id: no path comes from outside.
-        let b = self.current(None);
+        let Some(b) = self.current(None) else { return Answer::plain(Self::not_known()) };
         let Some(src) = b.src.get(id) else { return not_found() };
         let Ok(mut file) = std::fs::File::open(src) else { return not_found() };
         let Some(meta) = file.metadata().ok().filter(|m| m.is_file()) else { return not_found() };
@@ -564,7 +579,7 @@ impl Shared {
     fn report(&self, req: &Request, token: &str) -> Response {
         let Ok(r) = serde_json::from_slice::<ReportIn>(&req.body) else { return Response::status(400) };
         // What it was offered, for "9 files · 212 MB".
-        let offered = (r.state == "done").then(|| self.current(None));
+        let offered = (r.state == "done").then(|| self.current(None)).flatten();
         let mut s = self.state.lock();
         let Some(e) = s.phones.iter_mut().find(|e| e.phone.token == token) else { return Response::status(401) };
         match r.state.as_str() {
