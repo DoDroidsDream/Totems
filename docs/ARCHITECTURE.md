@@ -129,25 +129,39 @@ peaks in it.
   Path, ticked at first and kept between runs: unticked, a row is its name alone, in line with
   its number, and 36 points high instead of 44 (his figure, after 28 and 32);
   the waveform strip (from screen edge to screen edge [Liam, 2026-12-26]; the playhead's crown is
-  a small orange play mark, 5.4 points, with its back on the line [Liam, 2026-12-26: the
-  desktop's 6-point square, kept whole inside the strip, stood beside the line at a file's
-  start and end, "gets pushed"; the mark never leaves the line and runs out over the right
-  edge in the last 5 points]; [Liam, 2026-12-26: a loud file was "a block of bright blue", every
-  peak being near the top; from mock-ups, "I like your G and E" and "I like your version of the
-  colours more"; with both on his phone: "Can we keep both these waveform options?"] it is drawn in purple, grey once played, one of
-  two ways, `≡` › Waveform Bars changing between them, kept between runs: the peaks dark
-  (`#5A3FB0`) with the loudness of each column light (`#B497FF`) inside them, a column a pixel
-  (1,170 on his phone; the RMS at 1.4 times its height, never out of the peaks), or bars as
-  tall as the loudness (`#9A6BFF`, 2 points wide and 3 apart, the RMS at 1.9 times). The
-  loudness comes from the core's `Waves::with_power` (the mean square of each block, read
-  under the peaks' guard) and `totems_wave` gives it beside the (min, max) pairs. Both stay, and the tick with them; a touch seeks, a drag
-  scrubs, and a file that ends under the finger waits for it to lift; [Liam, 2026-12-26] its top edge is dragged to make it taller or
+  a small play mark, 5.4 points, white like the line with a thin black outline [Liam,
+  2026-12-26, in three steps: the desktop's 6-point orange square, kept whole inside the strip,
+  stood beside the line at a file's start and end, "gets pushed", so a play mark a tenth
+  smaller with its back on the line, which never leaves it and runs out over the right edge in
+  the last 5 points; then "white with a very thin black outline like it has now"]; [Liam,
+  2026-12-26: a loud file was "a block of bright blue", every peak being near the top] it is
+  drawn in purple, grey once played: the peaks dark (`#5A3FB0`) with the loudness of each
+  column light (`#B497FF`) inside them, a column a pixel (1,170 on his phone; the RMS at 1.4
+  times its height, never out of the peaks). The loudness comes from the core's
+  `Waves::with_power` (the mean square of each block, read under the peaks' guard) and
+  `totems_wave` gives it beside the (min, max) pairs; a touch seeks at once, at full level. A
+  drag scrubs [Liam, 2026-12-26: it "sounds like a garbled mess ... It should fade much more
+  smoothly or we should dim the volume or something"; a seek for every point crossed had cut
+  the sound into pieces a few milliseconds long]: it seeks at most once in 0.12 s
+  (`Engine.scrubEvery`), 12 dB quieter (`Engine.scrubDim`, through the core's own volume glide)
+  until the finger lifts, the playhead standing under the finger meanwhile; the lift seeks to
+  where the finger was and gives the level back. Not heard by me: the two figures are his to
+  tune. A file that ends under the finger waits for it to lift; [Liam, 2026-12-26] its top edge is dragged to make it taller or
   shorter, as on the desktop: 32 to 400 points, never so tall that the list has fewer than
   three rows, kept between runs; the edge takes a finger 24 points high and draws nothing); previous / play or pause / stop / next, and right of Next [Liam, 2026-12-26] a key for Loop
   Playlist (the same setting as the menu's tick; Totems' blue while it's on, white while it's off); `+` (Ctrl+P's menu: "Add
   to" or "Add 3 to", the playlists, "New…", "All N Results…", and in a playlist view Remove, Move
   Up, Move Down, Undo Remove); `≡` (the Playback menu's ticks, kept between runs); the status bar (counts,
   notices with Undo, and on the right the ticks that count for this list).
+- **The bars, put by.** [Liam, 2026-12-26: "save the design somewhere but remove waveform bars as
+  an option. I like the other version more"] A second drawing of the waveform that was on his
+  phone beside the one above, under `≡` › Waveform Bars (commits `c34524c` to `46643ef` hold
+  the code; `docs/phone-waveform-bars.png` is the app drawing it). Bars 2 points wide, one
+  every 3 points, `#9A6BFF`, grey `#55606C` once played, on the strip's middle line: each as
+  tall, up and down, as the mean of the RMS of the columns it covers (9 pixel columns on his
+  phone) times 1.9, at most the strip's height less 4 points at each edge, and never under one
+  pixel. No peaks are drawn. It needs only `totems_wave`'s loudness, which the drawing in use
+  needs too.
 - **The section above the waveform** (`Panel.swift`, `ios/ffi/src/panel.rs`). [Liam, 2026-12-26,
   from mock-ups; on his phone the same day: "I really like the spectrum analyzer and the album
   artwork looks good as well"] Two ticks at the foot of `≡`, Spectrum and Album Artwork: one or the other, never

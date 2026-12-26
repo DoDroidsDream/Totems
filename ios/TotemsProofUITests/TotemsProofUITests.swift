@@ -367,17 +367,6 @@ final class TotemsProofUITests: XCTestCase {
         wait("the seek to the middle") { abs(self.player.position - length / 2) < length * 0.03 + 2 }
         XCTAssertEqual(player.state, 1)
         shot("8-long-track")
-        // The other drawing of the two: bars, and the tick is kept and taken back.
-        app.buttons["playback"].tap()
-        XCTAssertEqual(app.buttons["waveBars"].value as? String, "off")
-        app.buttons["waveBars"].tap()
-        XCTAssertEqual(app.buttons["waveBars"].value as? String, "on")
-        closePopOut()
-        shot("8-long-track-bars")
-        app.buttons["playback"].tap()
-        app.buttons["waveBars"].tap()
-        XCTAssertEqual(app.buttons["waveBars"].value as? String, "off")
-        closePopOut()
         app.buttons["stop"].tap()
         wait("stopped") { self.player.state == 0 }
     }

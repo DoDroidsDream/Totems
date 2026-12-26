@@ -15,12 +15,11 @@ enum Pal {
     // [Liam, 2026-12-26] The phone's waveform in purple, from the mock-ups.
     static let wavePeak = Color(hex: 0x5A3FB0)        // the peaks, not yet played
     static let waveLoud = Color(hex: 0xB497FF)        // the loudness inside them
-    static let waveBar = Color(hex: 0x9A6BFF)         // a bar of loudness
     static let wavePlayedPeak = Color(hex: 0x3F4750)
     static let wavePlayedLoud = Color(hex: 0x7A8795)
     static let waveOut = Color(hex: 0x3A3E43)     // under the analyser's curve
-    static let playhead = Color.white
-    static let crown = Color(hex: 0xFF8C1A)
+    static let playhead = Color.white             // and its crown
+    static let crown = Color(hex: 0xFF8C1A)       // the desktop crown's orange: here a sync's warnings
     static let error = Color(hex: 0xC42B1C)
     static let hover = Color(hex: 0x2A333D)       // the pop-out row under the finger
     static let selBorder = Color(hex: 0x2F6EA8)   // an entry box with the caret

@@ -80,9 +80,6 @@ final class Engine: ObservableObject {
     /// The loudness (RMS, 0...1) of each of the strip's columns.
     @Published var loud: [Float] = []
     @Published var waveFilled = 0
-    /// [Liam, 2026-12-26: both drawings stay] The waveform as bars of
-    /// loudness; else the peaks with the loudness inside them.
-    @Published private(set) var waveBars = false
     @Published var waveFailed = false
     @Published var options: Set<PlayOption> = []
     /// The selected file's picture, while Album Artwork is ticked and the
@@ -125,6 +122,12 @@ final class Engine: ObservableObject {
     /// The number of the search `hits` are of.
     private var seq: UInt32 = 0
     private var waveDone = true
+    /// The level set: full, unless a test asks for less. A scrub dims from it.
+    private var level: Float = 0
+    private var scrubbing = false
+    private var scrubLast = 0.0
+    private var scrubWanted: Double?
+    private var scrubPending: DispatchWorkItem?
     private let searchQueue = DispatchQueue(label: "search")
     private let artQueue = DispatchQueue(label: "artwork", qos: .userInitiated)
     private var artAsked = 0
@@ -178,7 +181,6 @@ final class Engine: ObservableObject {
             totems_set_option(core, option.rawValue, 1)
         }
         showPath = settings.object(forKey: "showPath") == nil || settings.bool(forKey: "showPath")
-        waveBars = settings.bool(forKey: "waveBars")
         byName = settings.bool(forKey: "playlistByName")
         if byName {
             totems_playlist_order(core, 1)
@@ -491,6 +493,59 @@ final class Engine: ObservableObject {
     /// A finger is on the waveform: the next file waits until it is lifted.
     func hold(_ on: Bool) {
         totems_hold(core, on ? 1 : 0)
+        if !on {
+            scrubEnded()
+        }
+    }
+
+    /// [Liam, 2026-12-26: a finger drawn through the waveform "sounds like
+    /// a garbled mess ... It should fade much more smoothly or we should
+    /// dim the volume or something"] A seek for every point the finger
+    /// crossed cut the sound into pieces a few milliseconds long. A drag
+    /// now seeks at most once in `scrubEvery`, so each piece is long
+    /// enough to be heard as the music it is, and plays `scrubDim` quieter
+    /// until the finger lifts. The touch itself seeks at once, at full
+    /// level, and so does the lift, to where the finger was.
+    static let scrubEvery = 0.12
+    static let scrubDim: Float = 12
+
+    /// The finger is at `fraction` of the file; `first` as it comes down.
+    func scrub(fraction: Double, first: Bool) {
+        if first {
+            scrubLast = CACurrentMediaTime()
+            seek(fraction: fraction)
+            return
+        }
+        if !scrubbing {
+            scrubbing = true
+            totems_set_volume_db(core, level - Self.scrubDim)
+        }
+        scrubWanted = fraction
+        let wait = Self.scrubEvery - (CACurrentMediaTime() - scrubLast)
+        if wait <= 0 {
+            scrubSend()
+        } else if scrubPending == nil {
+            let later = DispatchWorkItem { [weak self] in self?.scrubSend() }
+            scrubPending = later
+            DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: later)
+        }
+    }
+
+    private func scrubSend() {
+        scrubPending?.cancel()
+        scrubPending = nil
+        guard let fraction = scrubWanted else { return }
+        scrubWanted = nil
+        scrubLast = CACurrentMediaTime()
+        seek(fraction: fraction)
+    }
+
+    private func scrubEnded() {
+        scrubSend()
+        if scrubbing {
+            scrubbing = false
+            totems_set_volume_db(core, level)
+        }
     }
 
     /// Go to `seconds` in the current file (the lock screen's bar).
@@ -520,6 +575,7 @@ final class Engine: ObservableObject {
     }
 
     func setVolume(db: Float) {
+        level = db
         totems_set_volume_db(core, db)
     }
 
@@ -568,11 +624,6 @@ final class Engine: ObservableObject {
     /// playlist's own order, while no file is ticked.
     var movable: Bool {
         inPlaylist && !byName && !ticking
-    }
-
-    func toggleWaveBars() {
-        waveBars.toggle()
-        settings.set(waveBars, forKey: "waveBars")
     }
 
     func togglePath() {
