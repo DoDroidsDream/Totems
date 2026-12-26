@@ -107,11 +107,17 @@ peaks in it.
   searches go in together, in the order ticked (the desktop: list order). While any is ticked
   nothing moves on when a file ends, as on the desktop with several rows selected.
 - **The screen:** search box with a `pl:` button (File › Playlists as a pop-out: a touch searches
-  one); the list ([Liam, 2026-12-26] a name too long for its row has no three dots and doesn't
-  run to the screen's edge: it is drawn whole as far as the search box's right edge, 12 points
-  in, and fades out over its last 24 points; the folder under it fades at the right too, never
-  at the left, so one too long loses its end. `≡` › File Path, ticked at first and kept between
-  runs: unticked, a row is its name alone, in line with its number);
+  one); the list. [Liam, 2026-12-26, approved on his phone] As on the desktop, the search box's
+  left and right sides go on down as two black lines one pixel wide (the style guide's columns L
+  and A, 12 points in), from under the gap below the box to the waveform's top line; names and
+  folders stay between them, 6 points in, and a selected row is lit between them. Outside is the
+  frame's grey with no line across it: the gutter on the left holds the playing marker, the tick
+  boxes (10 points there) and a playlist's numbers. The section above the waveform and the
+  waveform itself still run from screen edge to screen edge. A name too long for its row has no
+  three dots: it is drawn whole as far as 6 points before the right line and fades out over its
+  last 24 points; the folder under it fades at the right too, never at the left. `≡` › File
+  Path, ticked at first and kept between runs: unticked, a row is its name alone, in line with
+  its number, and 28 points high instead of 44 ("a lot tighter around the text");
   the waveform strip (from screen edge to screen edge [Liam, 2026-12-26]; a touch seeks, a drag
   scrubs, and a file that ends under the finger waits for it to lift; [Liam, 2026-12-26] its top edge is dragged to make it taller or
   shorter, as on the desktop: 32 to 400 points, never so tall that the list has fewer than
@@ -160,14 +166,13 @@ peaks in it.
   runs. `#` is the playlist's own order (`SortKey::Playlist`, the start); `Name` sorts by name
   (`totems_playlist_order`). Under `#` every row says its place in its playlist, from 1, in
   either order (the third field of a row's line; with several playlists in view, its place in the
-  first that holds it; the desktop has no such column). The number stands in the row's gutter, at
-  the far left where the playing marker and the tick boxes are, and the file that plays shows
-  the marker in its place. [Liam, 2026-12-26, on his phone, twice] The gutter was a column of 26
-  points beside 28 ("too wide... a lot thinner... further to the left"), then 28 in all ("even
-  smaller, even thinner"), and is now 20 points with numbers of 11 (26 for a playlist of a
-  hundred or more, 33 for a thousand), with a black line one pixel wide between it and the
-  names, through the header and on down under the last row, and the names 8 points after the
-  line. In the playlist's own order, with nothing
+  first that holds it; the desktop has no such column). The number stands in the grey gutter
+  left of the list's left line, where the playing marker and the tick boxes are, in 9-point
+  digits (made smaller still for a playlist of a hundred or more: the gutter is 12 points and
+  no wider), and the file that plays shows the marker in its place. [Liam, 2026-12-26, on his
+  phone] It was a column of its own three times, each "too wide" (26 points, 28, then 20 with a
+  line); what he approved is the desktop's gutter. With so small a `#` in the header, `Name` is
+  touched again to go back to it. In the playlist's own order, with nothing
   ticked, a row that is pressed (0.4 s) is lifted and follows the finger: the rows between its
   place and the finger stand aside by one, and it goes where it is let go
   (`totems_playlist_move_to`: taken out and put in where that row is, saved as every playlist

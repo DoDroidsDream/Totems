@@ -125,10 +125,15 @@ struct ContentView: View {
     var body: some View {
         VStack(spacing: 0) {
             searchBox
-            line
+            // [Liam, 2026-12-26] As on the desktop: the search box's left
+            // and right sides go on down as two black lines (its columns L
+            // and A), from here under the gap below the box to the
+            // waveform, and the names and folders stay between them. No
+            // line crosses the grey outside them.
+            line.padding(.horizontal, wavePad)
             if engine.inPlaylist {
                 orderHeader
-                line
+                line.padding(.horizontal, wavePad)
             }
             list
             line
@@ -202,39 +207,40 @@ struct ContentView: View {
         .padding(.vertical, 6)
     }
 
-    /// The gutter at the left of every row, for the playing marker and the
-    /// tick boxes. In a playlist view it is the `#` column: only as wide as
-    /// the playlist's longest number needs ([Liam, 2026-12-26] "even
-    /// smaller, even thinner"), in whole points so that its line is in one
-    /// pixel column all the way down.
-    private var gutter: CGFloat {
-        guard engine.inPlaylist else { return 28 }
-        let digits = String(engine.found).count
-        return digits > 2 ? (CGFloat(digits) * 6.75 + 6).rounded(.up) : 20
+    /// One of the two lines the list stands between: the search box's left
+    /// side (column L) or its right side (column A), in the same pixel
+    /// column as that side.
+    private func side(_ edge: Alignment) -> some View {
+        Pal.line
+            .frame(width: 1 / scale)
+            .padding(edge == .leading ? .leading : .trailing, wavePad)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: edge)
+            .allowsHitTesting(false)
     }
 
-    /// The line between the `#` column and the names [Liam, 2026-12-26].
-    private var columnLine: some View {
-        Pal.line.frame(width: 1 / scale)
+    /// A row's height. [Liam, 2026-12-26] With File Path unticked a row is
+    /// its name alone and stands close round it.
+    private var rowHeight: CGFloat {
+        engine.showPath ? 44 : 28
     }
 
-    /// From the line, or the gutter, to the names.
-    private var nameGap: CGFloat {
-        engine.inPlaylist ? 8 : 0
-    }
+    /// From a side line to the text beside it.
+    private let namePad: CGFloat = 6
 
     /// [Liam, 2026-12-26] In a playlist view: what the list is in order of.
     /// "#" is the playlist's own order, the one the user gives it, over the
-    /// column of each file's place in it; the lit one is Totems' blue.
+    /// numbers in the gutter; the lit one is Totems' blue. With room for
+    /// only so small a "#", Name is touched again to go back to it.
     private var orderHeader: some View {
         HStack(spacing: 0) {
-            orderKey("#", on: !engine.byName, id: "order-place", width: gutter, before: 0) { engine.order(byName: false) }
-            columnLine
-            orderKey("Name", on: engine.byName, id: "order-name", width: nil, before: nameGap) { engine.order(byName: true) }
+            orderKey("#", on: !engine.byName, id: "order-place", width: wavePad, before: 0) { engine.order(byName: false) }
+            orderKey("Name", on: engine.byName, id: "order-name", width: nil, before: namePad) { engine.order(byName: !engine.byName) }
             Spacer(minLength: 0)
         }
         .frame(height: 30)
         .background(Pal.frame)
+        .overlay { side(.leading) }
+        .overlay { side(.trailing) }
     }
 
     private func orderKey(_ title: String, on: Bool, id: String, width: CGFloat?, before: CGFloat, _ action: @escaping () -> Void) -> some View {
@@ -341,17 +347,15 @@ struct ContentView: View {
                     .onAppear { reorder.span = span(all.frame(in: .global)) }
                     .onChange(of: span(all.frame(in: .global))) { _, now in reorder.span = now }
             })
+            .onChange(of: rowHeight, initial: true) { _, height in reorder.rowHeight = height }
             .onAppear {
                 reorder.scroll = { row, edge in
                     withAnimation(.linear(duration: 0.12)) { proxy.scrollTo(row, anchor: edge) }
                 }
             }
-            // The # column's line goes on under the last row.
-            .background(alignment: .leading) {
-                if engine.inPlaylist {
-                    columnLine.padding(.leading, gutter)
-                }
-            }
+            // The two lines, over the rows and on down under the last one.
+            .overlay { side(.leading) }
+            .overlay { side(.trailing) }
             // A lifted row moves, not the list under it.
             .scrollDisabled(reorder.lift != nil)
             .scrollDismissesKeyboard(.immediately)
@@ -362,7 +366,9 @@ struct ContentView: View {
                     section(panel)
                 }
             }
-            .background(Pal.listBg)
+            // Under the last row: the list between the lines, the grey outside.
+            .background(Pal.listBg.padding(.horizontal, wavePad))
+            .background(Pal.frame)
             // The list follows the file that plays next. Not after a row was
             // dragged: the selected file's row may be another then, and the
             // list stays where the finger left it.
@@ -379,49 +385,50 @@ struct ContentView: View {
         if i < engine.hits.count {
             let (hit, current, ticked) = (engine.hits[i], engine.isCurrent(i), engine.ticked.contains(i))
             HStack(spacing: 0) {
-                // The gutter: every name starts at the same x. In it, the
-                // playing marker; while files are ticked each row's tick
-                // box; else, in a playlist view, the file's place in its
-                // playlist [Liam, 2026-12-26: a thin column at the far left].
+                // The gutter, the grey left of the search box's left side,
+                // as on the desktop: the playing marker; while files are
+                // ticked each row's tick box; else, in a playlist view, the
+                // file's place in its playlist.
                 ZStack {
                     if engine.ticking {
                         TickSquare(on: ticked)
+                            .scaleEffect(0.72)
                     } else if current && engine.status.state == 1 && engine.status.loading == 0 {
                         // Shown as playing only once the audio has started, as on the desktop.
                         TransportIcon(kind: .play)
                             .fill(Pal.accent)
-                            .scaleEffect(0.7)
-                            .frame(width: 20)
+                            .scaleEffect(0.65)
+                            .frame(width: wavePad)
                     } else if engine.inPlaylist, let place = hit.place {
                         Text(String(place))
-                            .font(.system(size: 11))
+                            .font(.system(size: 9))
                             .monospacedDigit()
                             .foregroundColor(Pal.dim)
                             .lineLimit(1)
-                            .fixedSize()
+                            .minimumScaleFactor(0.6)
+                            .frame(width: wavePad - 1)
                             .accessibilityHidden(true)
                     }
                 }
-                .frame(width: gutter, height: Reorder.rowHeight)
-                if engine.inPlaylist {
-                    columnLine
-                }
+                .frame(width: wavePad, height: rowHeight)
+                .background(Pal.frame)
                 // The name, and under it the folder if File Path is ticked:
                 // without it the name stands in line with the number.
+                // Between the two lines, and lit between them: the ticked
+                // rows, or else the file last played; a lifted row too.
                 VStack(alignment: .leading, spacing: 1) {
                     fading(hit.name, size: 16, color: Pal.text)
                     if engine.showPath {
                         fading(place(hit.folder), size: 12, color: Pal.dim)
                     }
                 }
-                .padding(.leading, nameGap)
-                // As far as the search box's right edge, and no further.
-                .padding(.trailing, wavePad)
+                .padding(.horizontal, namePad)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .background((engine.ticking ? ticked : current) || lifted ? Pal.sel : Pal.listBg)
+                Pal.frame.frame(width: wavePad)
             }
-            .frame(height: Reorder.rowHeight)
-            // The selection: the ticked rows, or else the file last played.
-            // A lifted row is lit too, and the rows under it show through.
-            .background((engine.ticking ? ticked : current) || lifted ? Pal.sel : Pal.listBg)
+            .frame(height: rowHeight)
+            // The rows under a lifted one show through it.
             .opacity(lifted ? 0.85 : 1)
             .contentShape(Rectangle())
         }

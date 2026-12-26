@@ -35,7 +35,8 @@ struct RowsPress: UIGestureRecognizerRepresentable {
 /// dragging it up or down"). All heights are on the screen (global), so
 /// that the row stays under the finger while the list scrolls beneath it.
 final class Reorder: ObservableObject {
-    static let rowHeight: CGFloat = 44
+    /// A row's height: the list's, which is lower while File Path is unticked.
+    var rowHeight: CGFloat = 44
     /// Less than this far, a press is a press: it ticks the row, as before.
     static let slack: CGFloat = 8
 
@@ -72,7 +73,7 @@ final class Reorder: ObservableObject {
 
     /// The row at height `y`, of `count`.
     func row(at y: CGFloat, of count: Int) -> Int? {
-        let row = Int(((y - topNow) / Self.rowHeight).rounded(.down))
+        let row = Int(((y - topNow) / rowHeight).rounded(.down))
         return row >= 0 && row < count ? row : nil
     }
 
@@ -85,7 +86,7 @@ final class Reorder: ObservableObject {
     func lift(row: Int, at y: CGFloat, of count: Int) {
         guard lift == nil else { return }
         (top, rows) = (topNow, count)
-        lift = Lift(row: row, finger: y, grab: y - (topNow + CGFloat(row) * Self.rowHeight), start: y)
+        lift = Lift(row: row, finger: y, grab: y - (topNow + CGFloat(row) * rowHeight), start: y)
         let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] _ in self?.creep() }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
@@ -103,7 +104,7 @@ final class Reorder: ObservableObject {
     /// The row the lifted one would go to: the one under the finger.
     var target: Int? {
         guard let l = lift, l.moved, rows > 0 else { return nil }
-        return min(max(Int(((l.finger - top) / Self.rowHeight).rounded(.down)), 0), rows - 1)
+        return min(max(Int(((l.finger - top) / rowHeight).rounded(.down)), 0), rows - 1)
     }
 
     /// How far row `row` stands aside for the lifted one: the rows between
@@ -111,9 +112,9 @@ final class Reorder: ObservableObject {
     func shift(of row: Int) -> CGFloat {
         guard let from = lift?.row, let to = target else { return 0 }
         if from < to, row > from, row <= to {
-            return -Self.rowHeight
+            return -rowHeight
         }
-        return to < from && row >= to && row < from ? Self.rowHeight : 0
+        return to < from && row >= to && row < from ? rowHeight : 0
     }
 
     /// The lifted row's top edge on the screen.
@@ -139,14 +140,14 @@ final class Reorder: ObservableObject {
     /// beyond comes in: a long playlist is crossed in one drag.
     private func creep() {
         guard let l = lift, l.moved else { return }
-        let edge = Self.rowHeight
+        let edge = rowHeight
         if l.finger < span.lowerBound + edge {
-            let first = Int(((span.lowerBound - topNow) / Self.rowHeight).rounded(.down))
+            let first = Int(((span.lowerBound - topNow) / rowHeight).rounded(.down))
             if first > 0 {
                 scroll?(first - 1, .top)
             }
         } else if l.finger > span.upperBound - edge {
-            let last = Int(((span.upperBound - topNow) / Self.rowHeight).rounded(.down))
+            let last = Int(((span.upperBound - topNow) / rowHeight).rounded(.down))
             if last < rows - 1 {
                 scroll?(last + 1, .bottom)
             }

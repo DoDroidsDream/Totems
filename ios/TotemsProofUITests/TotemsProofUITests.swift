@@ -567,6 +567,17 @@ final class TotemsProofUITests: XCTestCase {
         wait("by name still") { byName.exists && (byName.value as? String) == "on" && places == ["#1", "#2", "#4", "#3"] }
         byPlace.tap()
         wait("the order given, after a restart") { self.names == ["Kick 808", "Snare Noise", "Tone 440", "Sweep Up"] }
+
+        // With File Path unticked the rows are lower, and a drag lands as before.
+        XCTAssertEqual(row("Kick 808.wav").frame.height, 44, accuracy: 0.5)
+        app.buttons["playback"].tap()
+        app.buttons["path"].tap()
+        closePopOut()
+        XCTAssertEqual(row("Kick 808.wav").frame.height, 28, accuracy: 0.5)
+        row("Sweep Up.wav").press(forDuration: 0.8, thenDragTo: row("Kick 808.wav"))
+        wait("the sweep first, in lower rows") { self.names == ["Sweep Up", "Kick 808", "Snare Noise", "Tone 440"] }
+        row("Sweep Up.wav").press(forDuration: 0.8, thenDragTo: row("Snare Noise.wav"))
+        wait("the sweep third") { self.names == ["Kick 808", "Snare Noise", "Sweep Up", "Tone 440"] }
     }
 
     /// A long playlist, if 30 files and a playlist "Long" of them have been
