@@ -602,12 +602,22 @@ final class TotemsProofUITests: XCTestCase {
     /// with such names has been copied into tmp/Names/Documents: the row
     /// still says the whole name (it is drawn faded out at its end, with no
     /// three dots: a picture, 46), and the rows are no wider than the list.
+    /// ≡ › File Path: unticked, a row is its name alone (48); kept.
     func testLongNames() throws {
         app.launchEnvironment["TOTEMS_VOLUME_DB"] = "-40"
         app.launchEnvironment["TOTEMS_TEST_ROOT"] = "Names"
         app.launch()
         XCTAssert(app.buttons["playback"].waitForExistence(timeout: 15))
         try XCTSkipUnless(row("Turquoise Hexagon Sun.wav").waitForExistence(timeout: 5), "no long names in tmp/Names/Documents")
+        func path(_ on: Bool) {
+            app.buttons["playback"].tap()
+            if (app.buttons["path"].value as? String == "on") != on {
+                app.buttons["path"].tap()
+            }
+            XCTAssertEqual(app.buttons["path"].value as? String, on ? "on" : "off")
+            closePopOut()
+        }
+        path(true)
         shot("47-long-names-all")
         type("pl:Set")
         wait("the playlist") { self.app.buttons["order-place"].exists && self.status.hasPrefix("7 of ") }
@@ -620,6 +630,18 @@ final class TotemsProofUITests: XCTestCase {
         wait("playing") { self.player.file == "Aphex Twin - Avril 14th.wav" }
         shot("46-long-names")
         app.buttons["stop"].tap()
+        XCTAssert(long.label.contains("Warehouse Sessions"), long.label)
+        path(false)
+        XCTAssertEqual(long.label, "Boards of Canada - Music Has the Right to Children - 07 - Turquoise Hexagon Sun.wav")
+        XCTAssertEqual(long.value as? String, "#6")
+        shot("48-names-alone")
+        app.terminate()
+        app.launch()
+        XCTAssert(app.buttons["playback"].waitForExistence(timeout: 15))
+        app.buttons["playback"].tap()
+        XCTAssertEqual(app.buttons["path"].value as? String, "off", "the tick was not kept")
+        closePopOut()
+        path(true)
     }
 
     /// Album Artwork, if a FLAC with a 300 x 200 picture in it and one without

@@ -88,6 +88,8 @@ final class Engine: ObservableObject {
     /// A playlist view by name; otherwise (the start) in the playlist's own
     /// order, the one the user gives it.
     @Published private(set) var byName = false
+    /// The folder under each name in the list (≡ › File Path); on at first.
+    @Published private(set) var showPath = true
     /// The lock screen's keys, and what it shows.
     let remote = Remote()
     /// The analyser's frames, while Spectrum is ticked: its own object, so
@@ -153,6 +155,7 @@ final class Engine: ObservableObject {
             options.insert(option)
             totems_set_option(core, option.rawValue, 1)
         }
+        showPath = settings.object(forKey: "showPath") == nil || settings.bool(forKey: "showPath")
         byName = settings.bool(forKey: "playlistByName")
         if byName {
             totems_playlist_order(core, 1)
@@ -488,6 +491,11 @@ final class Engine: ObservableObject {
     /// playlist's own order, while no file is ticked.
     var movable: Bool {
         inPlaylist && !byName && !ticking
+    }
+
+    func togglePath() {
+        showPath.toggle()
+        settings.set(showPath, forKey: "showPath")
     }
 
     /// A playlist view by name, or in the playlist's own order.

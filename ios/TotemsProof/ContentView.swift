@@ -202,12 +202,25 @@ struct ContentView: View {
         .padding(.vertical, 6)
     }
 
-    /// The gutter at the left of every row: the names start after it, and
-    /// end as far from the right edge. In a playlist view it holds the
-    /// file's place, so it is wider for a playlist of a hundred or more.
+    /// The gutter at the left of every row, for the playing marker and the
+    /// tick boxes. In a playlist view it is the `#` column: only as wide as
+    /// the playlist's longest number needs ([Liam, 2026-12-26] "even
+    /// smaller, even thinner"), in whole points so that its line is in one
+    /// pixel column all the way down.
     private var gutter: CGFloat {
-        let digits = engine.inPlaylist ? String(engine.found).count : 2
-        return digits > 2 ? CGFloat(digits) * 8 + 8 : 28
+        guard engine.inPlaylist else { return 28 }
+        let digits = String(engine.found).count
+        return digits > 2 ? (CGFloat(digits) * 6.75 + 6).rounded(.up) : 20
+    }
+
+    /// The line between the `#` column and the names [Liam, 2026-12-26].
+    private var columnLine: some View {
+        Pal.line.frame(width: 1 / scale)
+    }
+
+    /// From the line, or the gutter, to the names.
+    private var nameGap: CGFloat {
+        engine.inPlaylist ? 8 : 0
     }
 
     /// [Liam, 2026-12-26] In a playlist view: what the list is in order of.
@@ -215,21 +228,23 @@ struct ContentView: View {
     /// column of each file's place in it; the lit one is Totems' blue.
     private var orderHeader: some View {
         HStack(spacing: 0) {
-            orderKey("#", on: !engine.byName, id: "order-place", width: gutter, after: 0) { engine.order(byName: false) }
-            orderKey("Name", on: engine.byName, id: "order-name", width: nil, after: 24) { engine.order(byName: true) }
+            orderKey("#", on: !engine.byName, id: "order-place", width: gutter, before: 0) { engine.order(byName: false) }
+            columnLine
+            orderKey("Name", on: engine.byName, id: "order-name", width: nil, before: nameGap) { engine.order(byName: true) }
             Spacer(minLength: 0)
         }
         .frame(height: 30)
         .background(Pal.frame)
     }
 
-    private func orderKey(_ title: String, on: Bool, id: String, width: CGFloat?, after: CGFloat, _ action: @escaping () -> Void) -> some View {
+    private func orderKey(_ title: String, on: Bool, id: String, width: CGFloat?, before: CGFloat, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
                 .font(.system(size: 12))
                 .foregroundColor(on ? Pal.accent : Pal.dim)
                 .frame(width: width)
-                .padding(.trailing, after)
+                .padding(.leading, before)
+                .padding(.trailing, width == nil ? 24 : 0)
                 .frame(maxHeight: .infinity)
                 .contentShape(Rectangle())
         }
@@ -331,6 +346,12 @@ struct ContentView: View {
                     withAnimation(.linear(duration: 0.12)) { proxy.scrollTo(row, anchor: edge) }
                 }
             }
+            // The # column's line goes on under the last row.
+            .background(alignment: .leading) {
+                if engine.inPlaylist {
+                    columnLine.padding(.leading, gutter)
+                }
+            }
             // A lifted row moves, not the list under it.
             .scrollDisabled(reorder.lift != nil)
             .scrollDismissesKeyboard(.immediately)
@@ -370,28 +391,32 @@ struct ContentView: View {
                         TransportIcon(kind: .play)
                             .fill(Pal.accent)
                             .scaleEffect(0.7)
-                            .frame(width: 28)
+                            .frame(width: 20)
                     } else if engine.inPlaylist, let place = hit.place {
                         Text(String(place))
-                            .font(.system(size: 12))
+                            .font(.system(size: 11))
                             .monospacedDigit()
                             .foregroundColor(Pal.dim)
                             .lineLimit(1)
+                            .fixedSize()
                             .accessibilityHidden(true)
                     }
                 }
                 .frame(width: gutter, height: Reorder.rowHeight)
+                if engine.inPlaylist {
+                    columnLine
+                }
+                // The name, and under it the folder if File Path is ticked:
+                // without it the name stands in line with the number.
                 VStack(alignment: .leading, spacing: 1) {
-                    fading(hit.name, size: 16, color: Pal.text, keep: .leading)
-                    // Of a folder too long for the row, its end is what says where.
-                    ViewThatFits(in: .horizontal) {
-                        Text(place(hit.folder)).font(.system(size: 12)).foregroundColor(Pal.dim).lineLimit(1)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        fading(place(hit.folder), size: 12, color: Pal.dim, keep: .trailing)
+                    fading(hit.name, size: 16, color: Pal.text)
+                    if engine.showPath {
+                        fading(place(hit.folder), size: 12, color: Pal.dim)
                     }
                 }
-                // As far from the right edge as the names are from the left.
-                .padding(.trailing, gutter)
+                .padding(.leading, nameGap)
+                // As far as the search box's right edge, and no further.
+                .padding(.trailing, wavePad)
             }
             .frame(height: Reorder.rowHeight)
             // The selection: the ticked rows, or else the file last played.
@@ -403,24 +428,20 @@ struct ContentView: View {
     }
 
     /// One line of a row. [Liam, 2026-12-26] No three dots, and nothing
-    /// that runs off the screen: a text too long for the row fades out
-    /// before the row's margin, at the end it doesn't `keep`.
-    private func fading(_ text: String, size: CGFloat, color: Color, keep: Alignment) -> some View {
+    /// that runs off the screen: a text too long for the row is drawn whole
+    /// as far as the search box's right edge, fading out over its last 24
+    /// points. Only ever at the right: a folder too long loses its end.
+    private func fading(_ text: String, size: CGFloat, color: Color) -> some View {
         Text(text)
             .font(.system(size: size))
             .foregroundColor(color)
             .lineLimit(1)
             .fixedSize(horizontal: true, vertical: false)
-            .frame(minWidth: 0, maxWidth: .infinity, alignment: keep)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             .clipped()
             .mask(HStack(spacing: 0) {
-                if keep == .trailing {
-                    LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing).frame(width: 28)
-                }
                 Color.black
-                if keep == .leading {
-                    LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing).frame(width: 28)
-                }
+                LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing).frame(width: 24)
             })
     }
 
@@ -562,6 +583,11 @@ struct ContentView: View {
                     .accessibilityIdentifier(kind.rawValue)
                     .accessibilityValue(engine.panel == kind ? "on" : "off")
             }
+            // [Liam, 2026-12-26] The folder under each name, or the name alone.
+            line.padding(.vertical, 2)
+            PopRow(title: "File Path", ticked: engine.showPath) { engine.togglePath() }
+                .accessibilityIdentifier("path")
+                .accessibilityValue(engine.showPath ? "on" : "off")
         }
     }
 
