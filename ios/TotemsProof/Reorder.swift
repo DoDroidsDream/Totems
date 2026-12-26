@@ -14,7 +14,7 @@ struct RowsPress: UIGestureRecognizerRepresentable {
 
     func makeUIGestureRecognizer(context: Context) -> UILongPressGestureRecognizer {
         let press = UILongPressGestureRecognizer()
-        press.minimumPressDuration = 0.25
+        press.minimumPressDuration = 0.15
         return press
     }
 
@@ -30,6 +30,18 @@ struct RowsPress: UIGestureRecognizerRepresentable {
     }
 }
 
+/// The lifted row, under the finger: it alone follows the finger's moves.
+struct Floating<Row: View>: View {
+    @ObservedObject var finger: Reorder.Finger
+    /// The finger's height less this is the row's top edge in its place.
+    let up: CGFloat
+    @ViewBuilder let row: Row
+
+    var body: some View {
+        row.offset(y: finger.y - up)
+    }
+}
+
 /// A row pressed and held in a playlist view, to be dragged to another
 /// place in its playlist ([Liam, 2026-12-26] "pressing a file and then
 /// dragging it up or down"). All heights are on the screen (global), so
@@ -42,17 +54,30 @@ final class Reorder: ObservableObject {
 
     struct Lift: Equatable {
         let row: Int
-        /// Where the finger is, and how far below the row's top edge it
-        /// took hold.
-        var finger: CGFloat
+        /// How far below the row's top edge the finger took hold, and
+        /// where it was then.
         let grab: CGFloat
         let start: CGFloat
         var moved = false
     }
 
+    /// Where the finger is. [Liam, 2026-12-26: moving a row "feels too
+    /// laggy and not responsive ... quite sluggish"] On its own, so that a
+    /// finger's every move draws the lifted row again and nothing else:
+    /// as a part of `lift` it had the whole screen worked out again, 60
+    /// times a second.
+    final class Finger: ObservableObject {
+        @Published fileprivate(set) var y: CGFloat = 0
+    }
+
+    let finger = Finger()
+    /// Told when a row is lifted, when it first moves and when it is let go.
     @Published private(set) var lift: Lift?
+    /// The row the lifted one would go to, the one under the finger: told
+    /// when the finger crosses into another row.
+    @Published private(set) var target: Int?
     /// The rows' top, kept up to date only while a row is lifted.
-    @Published private(set) var top: CGFloat = 0
+    private var top: CGFloat = 0
     private var topNow: CGFloat = 0
     private var rows = 0
     private var timer: Timer?
@@ -68,6 +93,7 @@ final class Reorder: ObservableObject {
         topNow = y
         if lift != nil, top != y {
             top = y
+            retarget()
         }
     }
 
@@ -85,8 +111,8 @@ final class Reorder: ObservableObject {
     /// Lift `row` of `count`, the finger at `y`.
     func lift(row: Int, at y: CGFloat, of count: Int) {
         guard lift == nil else { return }
-        (top, rows) = (topNow, count)
-        lift = Lift(row: row, finger: y, grab: y - (topNow + CGFloat(row) * rowHeight), start: y)
+        (top, rows, finger.y, target) = (topNow, count, y, nil)
+        lift = Lift(row: row, grab: y - (topNow + CGFloat(row) * rowHeight), start: y)
         let timer = Timer(timeInterval: 0.12, repeats: true) { [weak self] _ in self?.creep() }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
@@ -94,17 +120,22 @@ final class Reorder: ObservableObject {
 
     func drag(to y: CGFloat) {
         guard var l = lift else { return }
-        l.finger = y
-        if abs(y - l.start) > Self.slack {
+        finger.y = y
+        if !l.moved, abs(y - l.start) > Self.slack {
             l.moved = true
+            lift = l
         }
-        lift = l
+        retarget()
     }
 
-    /// The row the lifted one would go to: the one under the finger.
-    var target: Int? {
-        guard let l = lift, l.moved, rows > 0 else { return nil }
-        return min(max(Int(((l.finger - top) / rowHeight).rounded(.down)), 0), rows - 1)
+    private func retarget() {
+        var to: Int?
+        if let l = lift, l.moved, rows > 0 {
+            to = min(max(Int(((finger.y - top) / rowHeight).rounded(.down)), 0), rows - 1)
+        }
+        if to != target {
+            target = to
+        }
     }
 
     /// How far row `row` stands aside for the lifted one: the rows between
@@ -117,17 +148,12 @@ final class Reorder: ObservableObject {
         return to < from && row >= to && row < from ? rowHeight : 0
     }
 
-    /// The lifted row's top edge on the screen.
-    var floating: CGFloat? {
-        lift.map { $0.finger - $0.grab }
-    }
-
     /// The press is over. The lifted row, if one was, and the row to move
     /// it to (nil if it never moved).
     func end() -> (row: Int, to: Int?)? {
         let was = lift.map { (row: $0.row, to: target) }
         timer?.invalidate()
-        (timer, lift) = (nil, nil)
+        (timer, lift, target) = (nil, nil, nil)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             if self?.lift == nil {
                 self?.pressed = false
@@ -141,12 +167,12 @@ final class Reorder: ObservableObject {
     private func creep() {
         guard let l = lift, l.moved else { return }
         let edge = rowHeight
-        if l.finger < span.lowerBound + edge {
+        if finger.y < span.lowerBound + edge {
             let first = Int(((span.lowerBound - topNow) / rowHeight).rounded(.down))
             if first > 0 {
                 scroll?(first - 1, .top)
             }
-        } else if l.finger > span.upperBound - edge {
+        } else if finger.y > span.upperBound - edge {
             let last = Int(((span.upperBound - topNow) / rowHeight).rounded(.down))
             if last < rows - 1 {
                 scroll?(last + 1, .bottom)

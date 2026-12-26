@@ -323,7 +323,7 @@ struct ContentView: View {
                         row(i)
                             .opacity(reorder.lift?.row == i ? 0 : 1)
                             .offset(y: reorder.shift(of: i))
-                            .animation(reorder.lift == nil ? nil : .easeOut(duration: 0.15), value: reorder.target)
+                            .animation(reorder.lift == nil ? nil : .easeOut(duration: 0.1), value: reorder.target)
                             .gesture(TapGesture().onEnded {
                                 if !reorder.pressed {
                                     engine.touch(row: i)
@@ -349,10 +349,11 @@ struct ContentView: View {
             // The lifted row, under the finger: over the list, not in it,
             // so that it stays while its own place scrolls out of sight.
             .overlay(alignment: .top) {
-                if let lift = reorder.lift, let y = reorder.floating {
+                if let lift = reorder.lift {
                     GeometryReader { all in
-                        row(lift.row, lifted: true)
-                            .offset(y: y - all.frame(in: .global).minY)
+                        Floating(finger: reorder.finger, up: lift.grab + all.frame(in: .global).minY) {
+                            row(lift.row, lifted: true)
+                        }
                     }
                     .clipped()
                     .allowsHitTesting(false)

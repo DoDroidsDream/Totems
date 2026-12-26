@@ -31,8 +31,18 @@ struct WaveStrip: View {
     var body: some View {
         GeometryReader { geo in
             let width = max(geo.size.width, 1)
-            Canvas { context, size in
-                draw(&context, size, width)
+            let playX = playhead(width)
+            ZStack {
+                // What is still to come, whole; over it what has played, as
+                // far as the playhead. Neither is drawn again as it moves.
+                WaveColumns(wave: engine.wave, loud: engine.loud, filled: engine.waveFilled, peak: Pal.wavePeak, inner: Pal.waveLoud, scale: scale)
+                    .equatable()
+                WaveColumns(wave: engine.wave, loud: engine.loud, filled: engine.waveFilled, peak: Pal.wavePlayedPeak, inner: Pal.wavePlayedLoud, scale: scale)
+                    .equatable()
+                    .mask(alignment: .leading) { Rectangle().frame(width: playX ?? 0) }
+                Canvas { context, size in
+                    draw(&context, size, playX)
+                }
             }
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0)
@@ -63,44 +73,26 @@ struct WaveStrip: View {
         .accessibilityIdentifier("waveform")
     }
 
-    private func draw(_ context: inout GraphicsContext, _ size: CGSize, _ width: CGFloat) {
-        let px = 1 / scale
+    /// Where the playhead stands, on a whole pixel; nil at rest.
+    private func playhead(_ width: CGFloat) -> CGFloat? {
         let s = engine.status
         let live = engine.current != nil && s.state != 0
         let fraction = live && engine.length > 0 ? min(max(s.position / engine.length, 0), 1) : 0
-        let playX = live ? finger ?? (fraction > 0 ? CGFloat(fraction) * width : nil) : nil
-        let (mid, half) = (size.height / 2, size.height / 2 - 4)
-        // A column a pixel; the loudness of each beside its peaks.
-        let filled = min(engine.waveFilled, engine.wave.count / 2, engine.loud.count)
-        /// From `lo` to `hi` (1 is the strip's full height), on whole pixels.
-        func column(_ x: CGFloat, _ w: CGFloat, _ lo: CGFloat, _ hi: CGFloat) -> CGRect {
-            let y0 = ((mid - hi * half) * scale).rounded() / scale
-            let y1 = max(((mid - lo * half) * scale).rounded() / scale, y0 + px)
-            return CGRect(x: x, y: y0, width: w, height: y1 - y0)
-        }
-        var (played, playedLoud, ahead, aheadLoud) = (Path(), Path(), Path(), Path())
-        for x in 0..<filled {
-            let (lo, hi) = (CGFloat(engine.wave[x * 2]), CGFloat(engine.wave[x * 2 + 1]))
-            // The loudness never stands out of the peaks.
-            let level = min(CGFloat(engine.loud[x]) * WaveLook.loudGain, hi, -lo)
-            let peaks = column(CGFloat(x) * px, px, lo, hi)
-            let before = playX.map { peaks.midX <= $0 } ?? false
-            before ? played.addRect(peaks) : ahead.addRect(peaks)
-            if level > 0 {
-                let inner = column(CGFloat(x) * px, px, -level, level)
-                before ? playedLoud.addRect(inner) : aheadLoud.addRect(inner)
-            }
-        }
-        context.fill(ahead, with: .color(Pal.wavePeak))
-        context.fill(aheadLoud, with: .color(Pal.waveLoud))
-        context.fill(played, with: .color(Pal.wavePlayedPeak))
-        context.fill(playedLoud, with: .color(Pal.wavePlayedLoud))
+        let x = live ? finger ?? (fraction > 0 ? CGFloat(fraction) * width : nil) : nil
+        return x.map { ($0 * scale).rounded() / scale }
+    }
+
+    /// The playhead and its crown, over the columns.
+    private func draw(_ context: inout GraphicsContext, _ size: CGSize, _ playX: CGFloat?) {
+        let px = 1 / scale
+        let s = engine.status
+        let mid = size.height / 2
         if engine.waveFailed {
             context.draw(Text("No preview").font(.system(size: 12)).foregroundColor(Pal.dim), at: CGPoint(x: size.width / 2, y: mid))
         }
         // Not while loading, and not once the sound has ended.
         if let playX, s.state != 3, s.loading == 0 {
-            let x = (playX * scale).rounded() / scale
+            let x = playX
             context.fill(Path(CGRect(x: x, y: 0, width: px, height: size.height)), with: .color(Pal.playhead))
             // The crown, flush under the strip's top line. [Liam, 2026-12-26]
             // White like the line, "with a very thin black outline like it
@@ -118,6 +110,46 @@ struct WaveStrip: View {
             crown.closeSubpath()
             context.stroke(crown, with: .color(Pal.line), style: StrokeStyle(lineWidth: 2 * px, lineJoin: .miter))
             context.fill(crown, with: .color(Pal.playhead))
+        }
+    }
+}
+
+/// The file's columns in one pair of tones: the peaks, and inside them the
+/// loudness. [Liam, 2026-12-26: "sluggish"] A view of its own that is
+/// equal to itself until the columns change, so that the 2,340 bars of a
+/// phone's strip are drawn when the file is read and not 30 times a second
+/// as it plays: the playhead's move only uncovers more of the played tones.
+struct WaveColumns: View, Equatable {
+    let wave: [Float]
+    let loud: [Float]
+    let filled: Int
+    let peak: Color
+    let inner: Color
+    let scale: CGFloat
+
+    var body: some View {
+        Canvas { context, size in
+            let px = 1 / scale
+            let (mid, half) = (size.height / 2, size.height / 2 - 4)
+            /// From `lo` to `hi` (1 is the strip's full height), on whole pixels.
+            func column(_ x: CGFloat, _ lo: CGFloat, _ hi: CGFloat) -> CGRect {
+                let y0 = ((mid - hi * half) * scale).rounded() / scale
+                let y1 = max(((mid - lo * half) * scale).rounded() / scale, y0 + px)
+                return CGRect(x: x, y: y0, width: px, height: y1 - y0)
+            }
+            var (peaks, inners) = (Path(), Path())
+            // A column a pixel; the loudness of each beside its peaks.
+            for x in 0..<min(filled, wave.count / 2, loud.count) {
+                let (lo, hi) = (CGFloat(wave[x * 2]), CGFloat(wave[x * 2 + 1]))
+                peaks.addRect(column(CGFloat(x) * px, lo, hi))
+                // The loudness never stands out of the peaks.
+                let level = min(CGFloat(loud[x]) * WaveLook.loudGain, hi, -lo)
+                if level > 0 {
+                    inners.addRect(column(CGFloat(x) * px, -level, level))
+                }
+            }
+            context.fill(peaks, with: .color(peak))
+            context.fill(inners, with: .color(inner))
         }
     }
 }

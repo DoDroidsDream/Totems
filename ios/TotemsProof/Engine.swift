@@ -128,6 +128,7 @@ final class Engine: ObservableObject {
     private var scrubLast = 0.0
     private var scrubWanted: Double?
     private var scrubPending: DispatchWorkItem?
+    private var scrubRise: Timer?
     private let searchQueue = DispatchQueue(label: "search")
     private let artQueue = DispatchQueue(label: "artwork", qos: .userInitiated)
     private var artAsked = 0
@@ -508,6 +509,12 @@ final class Engine: ObservableObject {
     /// level, and so does the lift, to where the finger was.
     static let scrubEvery = 0.12
     static let scrubDim: Float = 12
+    /// [Liam, 2026-12-26, having heard it: "Fade the track back in ...
+    /// slightly slower ... a smoother and more gradual fade. Not much more
+    /// but just a little bit more"] The level comes back over this long,
+    /// evenly in dB. The core's own glide, which it was left to, has most
+    /// of a step behind it in 0.09 s; each step here still goes through it.
+    static let scrubBack = 0.25
 
     /// The finger is at `fraction` of the file; `first` as it comes down.
     func scrub(fraction: Double, first: Bool) {
@@ -518,6 +525,8 @@ final class Engine: ObservableObject {
         }
         if !scrubbing {
             scrubbing = true
+            scrubRise?.invalidate()
+            scrubRise = nil
             totems_set_volume_db(core, level - Self.scrubDim)
         }
         scrubWanted = fraction
@@ -544,7 +553,20 @@ final class Engine: ObservableObject {
         scrubSend()
         if scrubbing {
             scrubbing = false
-            totems_set_volume_db(core, level)
+            let began = CACurrentMediaTime()
+            let rise = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+                guard let self else { return timer.invalidate() }
+                // The last step is the level itself: at full level the
+                // engine leaves the samples as they are.
+                let part = Float(min((CACurrentMediaTime() - began) / Self.scrubBack, 1))
+                totems_set_volume_db(self.core, self.level - Self.scrubDim * (1 - part))
+                if part >= 1 {
+                    timer.invalidate()
+                    self.scrubRise = nil
+                }
+            }
+            RunLoop.main.add(rise, forMode: .common)
+            scrubRise = rise
         }
     }
 

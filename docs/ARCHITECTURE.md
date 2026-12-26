@@ -145,8 +145,12 @@ peaks in it.
   the sound into pieces a few milliseconds long]: it seeks at most once in 0.12 s
   (`Engine.scrubEvery`), 12 dB quieter (`Engine.scrubDim`, through the core's own volume glide)
   until the finger lifts, the playhead standing under the finger meanwhile; the lift seeks to
-  where the finger was and gives the level back. Not heard by me: the two figures are his to
-  tune. A file that ends under the finger waits for it to lift; [Liam, 2026-12-26] its top edge is dragged to make it taller or
+  where the finger was and brings the level back over 0.25 s, evenly in dB (`scrubBack`; left
+  to the core's 30 ms glide it was back in under 0.1 s). [Liam, on his phone: "I like this
+  scrub now", then "Fade the track back in ... slightly slower ... Not much more but just a
+  little bit more".] The columns are two views that stay as drawn until the file's columns
+  change (`WaveColumns`: what is to come, and over it what has played, uncovered as far as
+  the playhead), so the strip's 2,340 bars are not drawn again 30 times a second as it plays. A file that ends under the finger waits for it to lift; [Liam, 2026-12-26] its top edge is dragged to make it taller or
   shorter, as on the desktop: 32 to 400 points, never so tall that the list has fewer than
   three rows, kept between runs; the edge takes a finger 24 points high and draws nothing); previous / play or pause / stop / next, and right of Next [Liam, 2026-12-26] a key for Loop
   Playlist (the same setting as the menu's tick; Totems' blue while it's on, white while it's off); `+` (Ctrl+P's menu: "Add
@@ -210,8 +214,12 @@ peaks in it.
   phone] It was a column of its own three times, each "too wide" (26 points, 28, then 20 with a
   line); what he approved is the desktop's gutter. With so small a `#` in the header, `Name` is
   touched again to go back to it. In the playlist's own order, with nothing
-  ticked, a row that is pressed (0.25 s; 0.4 s was "very slightly too long", then 0.3 s) is lifted and follows the finger: the rows between its
-  place and the finger stand aside by one, and it goes where it is let go
+  ticked, a row that is pressed (0.15 s; 0.4 s was "very slightly too long", then 0.3 and 0.25 s) is lifted and follows the finger: the rows between its
+  place and the finger stand aside by one (in 0.1 s) [Liam, 2026-12-26: moving it "feels too laggy and not
+  responsive ... quite sluggish": the finger's height is now an object of its own
+  (`Reorder.Finger`) that only the lifted row reads, where each of its moves had the whole
+  screen worked out again; the row to go to is told only when it changes; not measured, and
+  not yet felt by him], and it goes where it is let go
   (`totems_playlist_move_to`: taken out and put in where that row is, saved as every playlist
   edit is; refused across two playlists, as Move Up is). Let go where it was (within 8 points) it
   is ticked, as a long press does everywhere else. Held within a row of the list's top or bottom,
