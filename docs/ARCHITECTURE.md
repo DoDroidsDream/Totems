@@ -179,8 +179,9 @@ peaks in it.
   Up, Move Down, Undo Remove); `≡` (the Playback menu's ticks, kept between runs). The five
   playback keys light up as they are pressed [Liam, 2026-12-27: "the subtle, very subtle blue
   flash" of a row that was moved, "when the user presses any one of the playback keys"]: the
-  same faint blue (`Landed`: 16 % of the accent) over the key from the touch on, gone 0.8 s
-  after the finger (`KeyFlash`). Not `+` and `≡`, which open a menu.
+  same faint blue (`Landed`: 16 % of the accent) over the key from the touch on, gone 0.2 s
+  after the finger (`KeyFlash`; the row's 0.8 s at first, and then [Liam, the same day] "the
+  fade-out needs to be a lot quicker here"). Not `+` and `≡`, which open a menu.
 - **The keys are the last row** [Liam, 2026-12-27: "I don't think we need the file count or the
   search time at the bottom ... we remove that completely. When the keyboard's up, the playback
   keys will sit nicely in line with the top of the iOS keyboard"]. The status line under them is
@@ -452,7 +453,10 @@ peaks in it.
   the other): on the main thread the screen stood still meanwhile. The log of his phone has 27
   starts: 18 from rest in 55 to 108 ms, 3 with another app's music to fade out first in 871
   to 936, the others in 12 to 26; and letting go took 6 to 33, twice just as the app was come
-  back to. The row that was touched shows first. While a change holds the engine's lock the
+  back to. With the thread, the same phone, the same day: 6 starts from rest in 52 to 86 ms (the
+  session 5 to 22, the output 46 to 65), two of them within 2 s of a launch and the screen not
+  50 ms late at either, where a start of 108 ms had held it for 130; two dictations while a
+  file played, each paused at once and gone on with 52 and 67 ms after the audio was given back. The row that was touched shows first. While a change holds the engine's lock the
   main thread does not look at the engine (`engineBusy`). Another app may take the audio
   while a start is under way: every change and every interruption has a number
   (`audioTurn`), and a start that is no longer the latest puts the output to rest again and

@@ -896,8 +896,9 @@ private struct TimeLabel: View {
 
 /// [Liam, 2026-12-27] "The subtle, very subtle blue flash" of `Landed`, on
 /// a playback key as it is pressed: there at the touch, as long as the
-/// finger is, and gone within the second after it.
+/// finger is, and gone soon after it ("a lot quicker" than a row's).
 private struct KeyFlash: ButtonStyle {
+    static let time = 0.2
     /// (Not on + and ≡, which open a menu.)
     let on: Bool
 
@@ -907,7 +908,7 @@ private struct KeyFlash: ButtonStyle {
             .overlay {
                 Pal.accent
                     .opacity(lit ? Landed.most : 0)
-                    .animation(lit ? nil : .linear(duration: Landed.time), value: lit)
+                    .animation(lit ? nil : .linear(duration: Self.time), value: lit)
                     .allowsHitTesting(false)
             }
     }

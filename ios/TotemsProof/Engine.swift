@@ -544,7 +544,9 @@ final class Engine: ObservableObject {
         untold = waveDone && w.failed == 0 && w.duration == 0
         if waveDone {
             if waveFrom > 0, w.failed == 0 {
-                audioLog.note("wave: \(Int(w.duration.rounded())) s of sound read in \(Int(((CACurrentMediaTime() - waveFrom) * 1000).rounded())) ms")
+                // (Read before, it is there before the player knows the file.)
+                let sound = w.duration > 0 ? "\(Int(w.duration.rounded())) s of sound" : "a file seen before"
+                audioLog.note("wave: \(sound), read in \(Int(((CACurrentMediaTime() - waveFrom) * 1000).rounded())) ms")
             }
             waveFrom = 0
         }
