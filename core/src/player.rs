@@ -700,6 +700,66 @@ fn stale_stream_errors_are_ignored() {
     assert!(shared.dead.load(SeqCst));
 }
 
+/// cpal's words for a change of route on an iPhone (0.18.2,
+/// `host/coreaudio/ios/session_event_manager.rs`).
+const ROUTE_CHANGED: &str = "Audio route changed";
+
+/// Whether a stream error means the output is gone and has to be opened
+/// again. A late buffer and a refused real-time priority never do.
+///
+/// Nor does a change of route on an iPhone. cpal reports one as an error
+/// (`StreamInvalidated`, [`ROUTE_CHANGED`]) although the audio unit plays on
+/// and the system has already moved it: another app took the microphone (a
+/// dictation keyboard, which turns our sound down while it listens), or the
+/// session's settings changed. Opening the output again there cuts the sound,
+/// loads it again, and asks the session for its buffer size once more under
+/// the app that caused the change. The same kind with other words (the media
+/// services were reset) is a stream that is gone.
+fn fatal(kind: cpal::ErrorKind, message: Option<&str>, iphone: bool) -> bool {
+    use cpal::ErrorKind::*;
+    match kind {
+        Xrun | RealtimeDenied => false,
+        StreamInvalidated if iphone && message == Some(ROUTE_CHANGED) => false,
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_change_of_route_on_an_iphone_leaves_the_output_alone() {
+    use cpal::ErrorKind::*;
+    // The dictation case: the unit plays on, so nothing is opened again.
+    assert!(!fatal(StreamInvalidated, Some("Audio route changed"), true));
+    // The same kind where the stream is gone: a reset on the phone, and any
+    // invalidated stream elsewhere (a device pulled out under WASAPI).
+    assert!(fatal(StreamInvalidated, Some("Audio media services were reset"), true));
+    assert!(fatal(StreamInvalidated, None, true));
+    assert!(fatal(StreamInvalidated, Some("Audio route changed"), false));
+    assert!(fatal(StreamInvalidated, None, false));
+    for iphone in [false, true] {
+        // The old device went away (headphones pulled): opened again, as before.
+        assert!(fatal(DeviceChanged, Some("Audio route changed"), iphone));
+        assert!(fatal(DeviceNotAvailable, Some("Audio media services were lost"), iphone));
+        assert!(fatal(DeviceNotAvailable, None, iphone));
+        assert!(!fatal(Xrun, None, iphone));
+        assert!(!fatal(RealtimeDenied, None, iphone));
+    }
+}
+
+/// `fatal` tells a change of route from a reset by cpal's own words. With
+/// another cpal, read `src/host/coreaudio/ios/session_event_manager.rs`
+/// again (`route_change_error`): the kind and the words for
+/// `CategoryChange`, `Override` and `RouteConfigurationChange`, and that the
+/// unit is still left running. Then change the version here.
+#[cfg(test)]
+#[test]
+fn the_route_change_rule_was_read_in_this_cpal() {
+    let lock = include_str!("../../Cargo.lock");
+    let mut lines = lock.lines().map(str::trim);
+    let version = lines.by_ref().find(|l| *l == r#"name = "cpal""#).and_then(|_| lines.next());
+    assert_eq!(version, Some(r#"version = "0.18.2""#), "cpal changed: see this test's note");
+}
+
 fn run<T: SizedSample + FromSample<f32> + Send + 'static>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
@@ -724,8 +784,7 @@ fn run<T: SizedSample + FromSample<f32> + Send + 'static>(
                 r.scratch = buf;
             },
             move |e: cpal::Error| {
-                use cpal::ErrorKind::*;
-                if !matches!(e.kind(), Xrun | RealtimeDenied) {
+                if fatal(e.kind(), e.message(), cfg!(target_os = "ios")) {
                     stream_failed(&shared, id);
                 }
             },

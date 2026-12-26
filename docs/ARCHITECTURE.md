@@ -650,6 +650,15 @@ plays what is there; it is past the end only when the seek fails.
   opens the output again (`Player::reopen`) and replays the current sound from where it was,
   at most once a second. A selection being auditioned is loaded as that selection and then
   moved to where it was (`Player::resume`), so its loop still goes back to its start.
+  Which errors count is `player::fatal`: all but a late buffer and a refused real-time
+  priority, and on an iPhone all but those and a change of route. cpal 0.18.2 reports a route
+  change there as `StreamInvalidated` "Audio route changed" although the audio unit plays on
+  (another app took the microphone, as a dictation keyboard does while it turns our sound
+  down). Opening the output again for it cut the sound, loaded it again and asked the session
+  for its buffer size once more under that app. A reset of the media services has the same
+  kind and other words, so the rule reads cpal's words; a test fails when cpal's version
+  changes, to have them read again. Read in cpal's source and in the player, not yet seen on
+  a phone.
 - **At start-up** the output opens on a thread of its own (`Player::start`), so the first frame
   doesn't wait for it. `Player::poll` takes it in; a sound asked for sooner waits for it
   (`ensure_output`), and no second open starts meanwhile (`finish_opening`).
