@@ -900,7 +900,15 @@ plays what is there; it is past the end only when the seek fails.
   for a few seconds and wakes before anything it starts. The desktop never rests: its stream
   runs from start to exit and plays silence, so that a sound starts with no wait (the
   no-handshake switch above is untouched). Tested on a real output on Windows; on a phone it
-  is the Mac session's to see.
+  is the Mac session's to see. **At rest from the start** (`Player::start_resting`, for the
+  phone app; `Player::start` and the desktop are as they were): the output is built and not
+  started, since a started unit takes the session and only opening Totems stopped another
+  app's music. Read in cpal 0.18.2: building a stream on iOS makes the RemoteIO unit and
+  initialises it; only `Stream::play` starts it. Whether initialising alone leaves another
+  app's music playing is not seen from here: the phone decides, and if it does not, the
+  build itself must wait for the first wake. `wake_output` waits for an output still being
+  opened at start-up (one built at rest would otherwise come in after the wake and never be
+  started).
 - **At start-up** the output opens on a thread of its own (`Player::start`), so the first frame
   doesn't wait for it. `Player::poll` takes it in; a sound asked for sooner waits for it
   (`ensure_output`), and no second open starts meanwhile (`finish_opening`).

@@ -161,7 +161,8 @@ pub struct Player {
     /// The chosen device couldn't be opened (unplugged): playing through the
     /// system default until it's back.
     pub on_fallback: bool,
-    /// The output was put to rest (`rest_output`) and not woken since.
+    /// The output was put to rest (`rest_output`), or was at rest from the
+    /// start (`start_resting`), and not woken since.
     resting: bool,
 }
 
@@ -243,6 +244,24 @@ impl Player {
     /// wait for it. `poll` takes it in; a sound asked for sooner waits for it
     /// (`ensure_output`).
     pub fn start(repaint: Arc<dyn Fn() + Send + Sync>, device: Option<String>) -> Player {
+        Self::start_with(repaint, device, false)
+    }
+
+    /// As `start`, with the output at rest from the first moment: built, and
+    /// not started until `wake_output`. For the phone app. A started audio
+    /// unit takes the app's audio session, and with it stops the music of
+    /// whatever app was playing: only opening Totems did that. Until the
+    /// first wake it is as after `rest_output`: a sound asked for says
+    /// Playing with a still playhead, and `poll` opens nothing.
+    ///
+    /// Read in cpal 0.18.2 (`the_route_change_rule_was_read_in_this_cpal`
+    /// trips when it changes): building a stream on iOS makes the unit and
+    /// initialises it, and only `Stream::play` starts it.
+    pub fn start_resting(repaint: Arc<dyn Fn() + Send + Sync>, device: Option<String>) -> Player {
+        Self::start_with(repaint, device, true)
+    }
+
+    fn start_with(repaint: Arc<dyn Fn() + Send + Sync>, device: Option<String>, resting: bool) -> Player {
         let (tx, rx) = crossbeam_channel::unbounded();
         let shared = Arc::new(Shared::default());
         {
@@ -258,7 +277,7 @@ impl Player {
         std::thread::Builder::new()
             .name("open output".into())
             .spawn(move || {
-                let _ = otx.send(build_output(to_shared, want.as_deref()));
+                let _ = otx.send(build_output(to_shared, want.as_deref(), !resting));
                 repaint();
             })
             .expect("spawn output opener");
@@ -274,7 +293,7 @@ impl Player {
             device,
             opening: Some(opening),
             on_fallback: false,
-            resting: false,
+            resting,
         }
     }
 
@@ -300,7 +319,7 @@ impl Player {
         self.shared.dead.store(false, SeqCst);
         self.on_fallback = false;
         self.resting = false; // a new stream runs
-        let got = build_output(self.shared.clone(), self.device.as_deref());
+        let got = build_output(self.shared.clone(), self.device.as_deref(), true);
         self.opened(got);
     }
 
@@ -398,10 +417,12 @@ impl Player {
     /// stream would not start. Nothing else changes then: it is kept, and not
     /// opened again, which on a phone would take the session back from the
     /// app that has it.
+    ///
+    /// An output still being opened at start-up is waited for, as a play
+    /// waits for it: one that was to start at rest (`start_resting`) would
+    /// otherwise come in after this wake, and never be started.
     pub fn wake_output(&mut self) -> Result<(), String> {
-        if self.opening.as_ref().is_some_and(|rx| !rx.is_empty()) {
-            self.finish_opening();
-        }
+        self.finish_opening();
         if let Some(stream) = &self.stream {
             stream.play().map_err(|e| e.to_string())?;
         }
@@ -663,20 +684,23 @@ fn loading_of(shared: &Shared, cur: Option<&Current>, has_output: bool) -> bool 
 
 /// Open `want` (an `OutDevice::id`), or the system default. A wanted device
 /// that's missing or won't open falls back to the default: the `bool` says so.
-fn build_output(shared: Arc<Shared>, want: Option<&str>) -> Result<(cpal::Stream, Output, bool), String> {
+///
+/// `run`: start the stream. Without it the stream is built and left stopped
+/// (`Player::start_resting`).
+fn build_output(shared: Arc<Shared>, want: Option<&str>, run: bool) -> Result<(cpal::Stream, Output, bool), String> {
     let host = cpal::default_host();
     let chosen = want.and_then(|w| w.parse::<cpal::DeviceId>().ok()).and_then(|id| host.device_by_id(&id));
     if let Some(device) = chosen
-        && let Ok((stream, out)) = open_device(&shared, device)
+        && let Ok((stream, out)) = open_device(&shared, device, run)
     {
         return Ok((stream, out, false));
     }
     let device = host.default_output_device().ok_or("No audio output device")?;
-    let (stream, out) = open_device(&shared, device)?;
+    let (stream, out) = open_device(&shared, device, run)?;
     Ok((stream, out, want.is_some()))
 }
 
-fn open_device(shared: &Arc<Shared>, device: cpal::Device) -> Result<(cpal::Stream, Output), String> {
+fn open_device(shared: &Arc<Shared>, device: cpal::Device, start: bool) -> Result<(cpal::Stream, Output), String> {
     let supported = device.default_output_config().map_err(|e| e.to_string())?;
     let rate = supported.sample_rate();
     let ch = supported.channels() as usize;
@@ -720,7 +744,9 @@ fn open_device(shared: &Arc<Shared>, device: cpal::Device) -> Result<(cpal::Stre
             cpal::SampleFormat::I24 => run::<cpal::I24>(&device, config, renderer, shared.clone()),
             f => Err(format!("Unsupported device format {f}")),
         }?;
-        stream.play().map_err(|e| e.to_string())?;
+        if start {
+            stream.play().map_err(|e| e.to_string())?;
+        }
         Ok((stream, Output { data: dp, markers: mp, rate, ch }))
     };
     match make(buffer_size) {
@@ -2270,6 +2296,66 @@ mod tests {
         assert!(!player.resting && !player.shared.dead.load(SeqCst));
         std::thread::sleep(Duration::from_millis(500));
         assert!(player.position() > 1.2, "the new output plays: {}", player.position());
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// An output at rest from the start (`start_resting`) plays nothing and
+    /// opens nothing until it is woken, and then plays from the spot that was
+    /// asked for; woken before its start-up open has finished, it is started
+    /// all the same. Skipped without a sound card.
+    #[test]
+    fn an_output_that_starts_at_rest_plays_nothing_until_it_is_woken() {
+        let p = tmp("start-resting.wav");
+        write_wav(&p, 48000, &tone(48000, 8.0, 440.0));
+        let mut player = Player::start_resting(Arc::new(|| {}), None);
+        assert!(player.resting);
+        player.finish_opening();
+        if player.device_error.is_some() {
+            return;
+        }
+        assert!(player.stream.is_some() && player.resting, "built, and at rest");
+        player.set_volume_db(MIN_DB);
+        // Asked to play without a wake: Playing, and the playhead stands.
+        let id = player.shared.stream_id.load(SeqCst);
+        player.play(p.clone(), 1.0);
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!((player.state(), player.position()), (State::Playing, 1.0), "an output at rest played");
+        assert_eq!(player.shared.popped.load(SeqCst), 0, "the stream ran");
+        // Dead meanwhile: `poll` opens nothing while it rests.
+        player.shared.dead.store(true, SeqCst);
+        player.poll();
+        assert_eq!(player.shared.stream_id.load(SeqCst), id, "opened while at rest");
+        player.shared.dead.store(false, SeqCst);
+        // Woken: from the spot that was asked for.
+        player.wake_output().unwrap();
+        assert!(!player.resting);
+        std::thread::sleep(Duration::from_millis(500));
+        let woken = player.position();
+        assert!(woken > 1.25 && woken < 1.75, "plays from where it was asked: {woken}");
+        // It can rest again and be woken again, as any output.
+        player.toggle_pause();
+        std::thread::sleep(Duration::from_millis(100));
+        player.rest_output().unwrap();
+        assert!(player.resting);
+        drop(player);
+
+        // Woken at once, while the output is still being opened (20-50 ms):
+        // the wake waits for it and starts it. Then a play is heard.
+        let mut player = Player::start_resting(Arc::new(|| {}), None);
+        player.wake_output().unwrap();
+        assert!(player.stream.is_some() && !player.resting);
+        player.set_volume_db(MIN_DB);
+        player.play(p.clone(), 1.0);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(player.position() > 1.2, "woken before it was open, it never started: {}", player.position());
+
+        // `start` is as it was: its output runs without a wake.
+        let mut player = Player::start(Arc::new(|| {}), None);
+        assert!(!player.resting);
+        player.set_volume_db(MIN_DB);
+        player.play(p.clone(), 1.0);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(player.position() > 1.2, "{}", player.position());
         let _ = std::fs::remove_file(&p);
     }
 
