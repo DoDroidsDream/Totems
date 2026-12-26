@@ -37,7 +37,9 @@ headings. It does two things, search and playback, and is built to be as fast as
   Phone Sync, type the code it shows into the phone app once, and from then on the phone
   fetches the ticked playlists and their files from this PC whenever Totems is running. The
   window lists the paired phones, how far a running sync is and when each last finished; ×
-  unpairs one. Files that are gone are hidden and counted ("3
+  unpairs one. Which files are in a playlist is decided here; its order can also be changed on
+  the phone, and a playlist put in another order there keeps it (files added here then come at
+  its end). Files that are gone are hidden and counted ("3
   missing"); files outside the indexed folders still show, in `pl:` searches only. Edited
   elsewhere? Totems re-reads the folder when its window comes back to the front. A save that fails
   (a synced drive that's busy) is tried again until it works. A 10,000-file

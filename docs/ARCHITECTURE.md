@@ -637,6 +637,33 @@ His three decisions (2026-12-26), each a test in `sync/phone.rs`:
   to the PC. `Todo::nothing` is true only when a sync would change no file, no playlist and
   nothing in `Kept` (the phone's Sync button goes by it): a playlist whose order alone changed
   on the PC is in `Todo::written`.
+- **But a playlist's order is the phone's to change** (`phone::fate`).
+  **[Liam 2026-12-26]** "This is the only thing the phone can change about the sync between the
+  devices." He asked for a drag on the phone that puts a playlist in his own order; before this
+  rule the next sync put the PC's order back, whatever the PC had done.
+  - A playlist that is as sync left it follows the PC, order and all, as before.
+  - One the phone has put in another order keeps it. The files the PC took out go; the ones it
+    added come at the end, in the PC's order. The PC putting its own list in another order
+    changes nothing on the phone, and nothing is written (`Todo::nothing` stays true).
+  - Which files are in it stays the PC's to say: a file put in on the phone comes out and one
+    taken out comes back, at the end. Those two are what `Todo::replaced` names now; a change of
+    order alone never is.
+  - Put back in the PC's order by hand, it follows the PC again (`Todo::adopted`, if the PC's
+    order had changed meanwhile).
+  - The PC taking its tick away takes the playlist off the phone, in whatever order it was
+    (`dropped_changed` names it first).
+  - Nothing goes to the PC for this: its window can't show the phone's order, and the two can
+    differ for good. That is the price of "nothing goes from the phone to the PC".
+  - How it is told: `Kept` holds, for each of the PC's playlists, the PC's list at the last
+    sync (lines `b <count>` and `m <place>` after the playlist's `p` line). A playlist's file
+    naming those files in that order is "as sync left it". A file that comes or goes is the
+    PC's change if that list says so, else the phone's. A `Kept` written before 2026-12-26 has
+    fingerprints alone: the order is kept all the same, and until the first sync writes the
+    lists down, any file that comes or goes is named as replaced.
+  - Limits: a file named twice keeps both lines only while the PC names it twice. A file that
+    changed on the PC in a folder the PC also respelled loses its place (it is a new file to the
+    phone: at the end). A sync killed between its moves and its end, after a respelling, puts
+    such a playlist back in the PC's order.
 - Synced sounds are left out of the phone's iCloud backup, playlists stay in it (`ios/`).
 
 The protocol, version 1 (**change neither side alone**; `sync/round_trip_tests.rs` runs both
