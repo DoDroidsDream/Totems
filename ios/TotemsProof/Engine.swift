@@ -9,7 +9,7 @@ struct Hit: Equatable {
     let name: String
     let folder: String
     /// In a playlist view: its place in its playlist, from 1.
-    let place: Int?
+    var place: Int?
 
     /// "<name>\t<folder>", as ios/ffi gives a file; in a playlist view
     /// "\t<place>" after it.
@@ -427,12 +427,12 @@ final class Engine: ObservableObject {
         case .next: step(forward: true)
         case .previous: step(forward: false)
         case _ where current == nil: return false
-        // Play while playing does nothing. Pause while not playing plays:
-        // the engine's output runs on at rest, and iOS may take that for
-        // playing, show Pause and send it for Play (reported for apps that
-        // keep their audio running; not yet seen on a phone with this app).
+        // Each does nothing where it has nothing to do. (The engine's
+        // output runs on at rest; iOS shows Play all the same, going by the
+        // rate it is told: seen on an iPhone 12 Pro, iOS 27.3.1.)
         case .play: if status.state != 1 { togglePause() }
-        case .pause, .toggle: togglePause()
+        case .pause: if status.state == 1 { togglePause() }
+        case .toggle: togglePause()
         case .stop: stop()
         }
         tick()
@@ -500,9 +500,20 @@ final class Engine: ObservableObject {
     }
 
     /// In a playlist view: take row `row` out and put it where row `to` is.
+    /// The list shows it at once: the search that follows is answered some
+    /// frames later, and until then the rows stood in the old order again
+    /// (seen on a phone as a flicker at every drop).
     func move(row: Int, to: Int) {
         message = ""
-        totems_playlist_move_to(core, seq, UInt32(row), UInt32(to))
+        if totems_playlist_move_to(core, seq, UInt32(row), UInt32(to)) != 0, row < hits.count, to < hits.count {
+            // Each place in the playlist has the row that now stands there.
+            var rows = hits
+            rows.insert(rows.remove(at: row), at: to)
+            for i in min(row, to)...max(row, to) {
+                rows[i].place = hits[i].place
+            }
+            hits = rows
+        }
         tick()
     }
 

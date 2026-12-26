@@ -202,9 +202,12 @@ struct ContentView: View {
         .padding(.vertical, 6)
     }
 
-    /// The width of the playlist view's number column: two digits at least.
-    private var placeWidth: CGFloat {
-        CGFloat(max(2, String(engine.found).count)) * 9
+    /// The gutter at the left of every row: the names start after it, and
+    /// end as far from the right edge. In a playlist view it holds the
+    /// file's place, so it is wider for a playlist of a hundred or more.
+    private var gutter: CGFloat {
+        let digits = engine.inPlaylist ? String(engine.found).count : 2
+        return digits > 2 ? CGFloat(digits) * 8 + 8 : 28
     }
 
     /// [Liam, 2026-12-26] In a playlist view: what the list is in order of.
@@ -212,7 +215,7 @@ struct ContentView: View {
     /// column of each file's place in it; the lit one is Totems' blue.
     private var orderHeader: some View {
         HStack(spacing: 0) {
-            orderKey("#", on: !engine.byName, id: "order-place", width: 8 + placeWidth, after: 28) { engine.order(byName: false) }
+            orderKey("#", on: !engine.byName, id: "order-place", width: gutter, after: 0) { engine.order(byName: false) }
             orderKey("Name", on: engine.byName, id: "order-name", width: nil, after: 24) { engine.order(byName: true) }
             Spacer(minLength: 0)
         }
@@ -225,7 +228,7 @@ struct ContentView: View {
             Text(title)
                 .font(.system(size: 12))
                 .foregroundColor(on ? Pal.accent : Pal.dim)
-                .frame(width: width, alignment: .trailing)
+                .frame(width: width)
                 .padding(.trailing, after)
                 .frame(maxHeight: .infinity)
                 .contentShape(Rectangle())
@@ -355,36 +358,40 @@ struct ContentView: View {
         if i < engine.hits.count {
             let (hit, current, ticked) = (engine.hits[i], engine.isCurrent(i), engine.ticked.contains(i))
             HStack(spacing: 0) {
-                // In a playlist view: the file's place in its playlist.
-                if engine.inPlaylist {
-                    Text(hit.place.map(String.init) ?? "")
-                        .font(.system(size: 13))
-                        .monospacedDigit()
-                        .foregroundColor(Pal.dim)
-                        .lineLimit(1)
-                        .frame(width: placeWidth, alignment: .trailing)
-                        .padding(.leading, 8)
-                        .accessibilityHidden(true)
-                }
-                // The gutter: every name starts at the same x. The playing
-                // marker, or while files are ticked each row's tick box.
+                // The gutter: every name starts at the same x. In it, the
+                // playing marker; while files are ticked each row's tick
+                // box; else, in a playlist view, the file's place in its
+                // playlist [Liam, 2026-12-26: a thin column at the far left].
                 ZStack {
                     if engine.ticking {
                         TickSquare(on: ticked)
-                    } else {
+                    } else if current && engine.status.state == 1 && engine.status.loading == 0 {
+                        // Shown as playing only once the audio has started, as on the desktop.
                         TransportIcon(kind: .play)
                             .fill(Pal.accent)
                             .scaleEffect(0.7)
-                            // Shown as playing only once the audio has started, as on the desktop.
-                            .opacity(current && engine.status.state == 1 && engine.status.loading == 0 ? 1 : 0)
+                            .frame(width: 28)
+                    } else if engine.inPlaylist, let place = hit.place {
+                        Text(String(place))
+                            .font(.system(size: 12))
+                            .monospacedDigit()
+                            .foregroundColor(Pal.dim)
+                            .lineLimit(1)
+                            .accessibilityHidden(true)
                     }
                 }
-                .frame(width: 28, height: 44)
+                .frame(width: gutter, height: Reorder.rowHeight)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(hit.name).font(.system(size: 16)).foregroundColor(Pal.text).lineLimit(1)
-                    Text(place(hit.folder)).font(.system(size: 12)).foregroundColor(Pal.dim).lineLimit(1).truncationMode(.head)
+                    fading(hit.name, size: 16, color: Pal.text, keep: .leading)
+                    // Of a folder too long for the row, its end is what says where.
+                    ViewThatFits(in: .horizontal) {
+                        Text(place(hit.folder)).font(.system(size: 12)).foregroundColor(Pal.dim).lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        fading(place(hit.folder), size: 12, color: Pal.dim, keep: .trailing)
+                    }
                 }
-                Spacer(minLength: 0)
+                // As far from the right edge as the names are from the left.
+                .padding(.trailing, gutter)
             }
             .frame(height: Reorder.rowHeight)
             // The selection: the ticked rows, or else the file last played.
@@ -393,6 +400,28 @@ struct ContentView: View {
             .opacity(lifted ? 0.85 : 1)
             .contentShape(Rectangle())
         }
+    }
+
+    /// One line of a row. [Liam, 2026-12-26] No three dots, and nothing
+    /// that runs off the screen: a text too long for the row fades out
+    /// before the row's margin, at the end it doesn't `keep`.
+    private func fading(_ text: String, size: CGFloat, color: Color, keep: Alignment) -> some View {
+        Text(text)
+            .font(.system(size: size))
+            .foregroundColor(color)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: keep)
+            .clipped()
+            .mask(HStack(spacing: 0) {
+                if keep == .trailing {
+                    LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing).frame(width: 28)
+                }
+                Color.black
+                if keep == .leading {
+                    LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing).frame(width: 28)
+                }
+            })
     }
 
     private var transport: some View {

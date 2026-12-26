@@ -598,6 +598,30 @@ final class TotemsProofUITests: XCTestCase {
         shot("45-long-playlist")
     }
 
+    /// Names and folders too long for a row, if a playlist "Set" of files
+    /// with such names has been copied into tmp/Names/Documents: the row
+    /// still says the whole name (it is drawn faded out at its end, with no
+    /// three dots: a picture, 46), and the rows are no wider than the list.
+    func testLongNames() throws {
+        app.launchEnvironment["TOTEMS_VOLUME_DB"] = "-40"
+        app.launchEnvironment["TOTEMS_TEST_ROOT"] = "Names"
+        app.launch()
+        XCTAssert(app.buttons["playback"].waitForExistence(timeout: 15))
+        try XCTSkipUnless(row("Turquoise Hexagon Sun.wav").waitForExistence(timeout: 5), "no long names in tmp/Names/Documents")
+        shot("47-long-names-all")
+        type("pl:Set")
+        wait("the playlist") { self.app.buttons["order-place"].exists && self.status.hasPrefix("7 of ") }
+        app.buttons["order-place"].tap()
+        let (list, long) = (app.scrollViews.firstMatch, row("Turquoise Hexagon Sun.wav"))
+        XCTAssert(long.label.hasPrefix("Boards of Canada - Music Has the Right to Children - 07 - Turquoise Hexagon Sun.wav"), long.label)
+        XCTAssertEqual(long.value as? String, "#6")
+        XCTAssertEqual(long.frame.width, list.frame.width, accuracy: 0.5)
+        row("Avril 14th.wav").tap()
+        wait("playing") { self.player.file == "Aphex Twin - Avril 14th.wav" }
+        shot("46-long-names")
+        app.buttons["stop"].tap()
+    }
+
     /// Album Artwork, if a FLAC with a 300 x 200 picture in it and one without
     /// have been copied into tmp/Covers/Documents: the picture is shown
     /// whole in the section, goes on a file without one, and comes back.

@@ -107,7 +107,10 @@ peaks in it.
   searches go in together, in the order ticked (the desktop: list order). While any is ticked
   nothing moves on when a file ends, as on the desktop with several rows selected.
 - **The screen:** search box with a `pl:` button (File › Playlists as a pop-out: a touch searches
-  one); the list; the waveform strip (from screen edge to screen edge [Liam, 2026-12-26]; a touch seeks, a drag
+  one); the list ([Liam, 2026-12-26] a name too long for its row has no three dots and doesn't
+  run to the screen's edge: it fades out over its last 28 points, and stops as far from the right
+  edge as the names start from the left; a folder too long keeps its end and fades at its start);
+  the waveform strip (from screen edge to screen edge [Liam, 2026-12-26]; a touch seeks, a drag
   scrubs, and a file that ends under the finger waits for it to lift; [Liam, 2026-12-26] its top edge is dragged to make it taller or
   shorter, as on the desktop: 32 to 400 points, never so tall that the list has fewer than
   three rows, kept between runs; the edge takes a finger 24 points high and draws nothing); previous / play or pause / stop / next, and right of Next [Liam, 2026-12-26] a key for Loop
@@ -116,7 +119,8 @@ peaks in it.
   Up, Move Down, Undo Remove); `≡` (the Playback menu's ticks, kept between runs); the status bar (counts,
   notices with Undo, and on the right the ticks that count for this list).
 - **The section above the waveform** (`Panel.swift`, `ios/ffi/src/panel.rs`). [Liam, 2026-12-26,
-  from mock-ups] Two ticks at the foot of `≡`, Spectrum and Album Artwork: one or the other, never
+  from mock-ups; on his phone the same day: "I really like the spectrum analyzer and the album
+  artwork looks good as well"] Two ticks at the foot of `≡`, Spectrum and Album Artwork: one or the other, never
   both, kept between runs. The ticked one is a section over the bottom of the list
   (`safeAreaInset`: the list scrolls clear of it and neither the list nor the waveform moves),
   from screen edge to screen edge, with a black line along its top and the waveform's own line
@@ -154,7 +158,12 @@ peaks in it.
   runs. `#` is the playlist's own order (`SortKey::Playlist`, the start); `Name` sorts by name
   (`totems_playlist_order`). Under `#` every row says its place in its playlist, from 1, in
   either order (the third field of a row's line; with several playlists in view, its place in the
-  first that holds it; the desktop has no such column). In the playlist's own order, with nothing
+  first that holds it; the desktop has no such column). The number stands in the row's gutter,
+  the 28 points at the far left where the playing marker and the tick boxes are, so the names
+  start where they do in every other view ([Liam, 2026-12-26, on his phone] the first column, 26
+  points beside the gutter, was "too wide... a lot thinner... further to the left"); the file
+  that plays shows the marker in its place, and a playlist of a hundred or more has a gutter 8
+  points wider a digit. In the playlist's own order, with nothing
   ticked, a row that is pressed (0.4 s) is lifted and follows the finger: the rows between its
   place and the finger stand aside by one, and it goes where it is let go
   (`totems_playlist_move_to`: taken out and put in where that row is, saved as every playlist
@@ -163,6 +172,12 @@ peaks in it.
   the list moves a row every 0.12 s, so a playlist is crossed in one drag. The lifted row is
   drawn over the list, not in it, so it stays when its place scrolls out of sight; after a drop
   the list does not go to the selected file.
+  - **A drop shows at once.** The search that follows a move is answered some frames later, and
+    until then the rows stood in the old order again ([Liam, 2026-12-26, on his phone] "other
+    files will flicker when I place it"). `totems_playlist_move_to` now says whether it moved,
+    and `Engine.move` puts its own rows in the new order in the same turn. Measured in a
+    recording of the simulator's screen (`testPlaylistOrder`, each frame's four rows read back):
+    before, one frame of the old order at a drop; after, none at any of three drops.
   - The press is UIKit's `UILongPressGestureRecognizer` on the rows as a whole
     (`UIGestureRecognizerRepresentable`, so the app needs iOS 18, was 17): a SwiftUI
     `DragGesture` on the rows, in a sequence after the long press or beside the other gestures
@@ -181,13 +196,15 @@ peaks in it.
   `seek(seconds:)`); `MPNowPlayingInfoCenter` is told the file's name, its folder, the length,
   the position and the rate, and only when one of them changes or the position jumps (the system
   moves the bar on by the clock). iOS draws the keys and has no Stop among them (a headset or a
-  car may send one). **None of it has been seen working: the simulator shows no player on its
-  lock screen or in Control Centre.** Open as well: the core's output stream runs on at rest
-  (`player.rs` never pauses it), and iOS is reported to take "playing" from the audio running,
-  not from the rate it is told (Apple's developer forums, for apps on `AVAudioEngine`), so the
-  lock screen may show Pause while Totems is paused and send pause for play. Until a phone shows
-  which, a pause that comes while nothing plays, plays. If it is so, the fix is the core's: an
-  opt-in that rests the stream.
+  car may send one). The simulator shows no player on its lock screen or in Control Centre, so
+  this is checked on a phone only: **on Liam's iPhone 12 Pro (iOS 27.3.1, `7ea3763`,
+  2026-12-26) the keys are there, Pause turns to Play when it pauses and back when it plays, and
+  Next and Previous work.** That settles a doubt: the core's output stream runs on at rest
+  (`player.rs` never pauses it), and iOS was reported to take "playing" from the audio running,
+  not from the rate it is told (Apple's developer forums, for apps on `AVAudioEngine`). It goes
+  by the rate here, so the core needs nothing for it, and each key does nothing where it has
+  nothing to do (a pause while paused stays paused). Not checked: the position bar, a headset's
+  keys, a car.
 - **Not the desktop's, decided here (2026-12-25) and open to Liam:** Next and Previous follow
   Loop Playlist round the ends and Shuffle Playlist's order (Previous goes back through what
   played); playlists are in `Documents/Playlists`; `UIBackgroundModes: audio`, so Autoplay Next
@@ -307,7 +324,7 @@ Not checked: whether a cable copy (Finder, Apple Devices) keeps the Unicode form
 accents; if it doesn't, a playlist's line no longer finds that file.
 The UI tests (`ios/TotemsProofUITests`: search and transport, Autoplay Next also from the home
 screen, playlists with Loop Playlist and Shuffle Playlist, ticking several files, the list
-scrolling, a playlist's order (the `#` column, a row dragged up and down, by name), a long playlist crossed in one drag if 30 files and a playlist of them are in `tmp/Long/Documents`, a long MP3, the waveform's height, the section above the waveform (one or the other, its height, a 440 Hz tone called out as A-4 over the curve), Album Artwork if a FLAC with a 300 × 200 picture and one without are in `tmp/Covers/Documents` (shown whole, gone on the file without, back again), a tree written by `export::run`, changing to another PC if two serve (`TEST_RUNNER_SYNC_PC`, `_SYNC_OTHER`, `_SYNC_OTHER_CODE`), pairing and a whole sync with a PC if one serves and
+scrolling, a playlist's order (the `#` column, a row dragged up and down, by name), a long playlist crossed in one drag if 30 files and a playlist of them are in `tmp/Long/Documents`, names too long for a row if such files are in `tmp/Names/Documents`, a long MP3, the waveform's height, the section above the waveform (one or the other, its height, a 440 Hz tone called out as A-4 over the curve), Album Artwork if a FLAC with a 300 × 200 picture and one without are in `tmp/Covers/Documents` (shown whole, gone on the file without, back again), a tree written by `export::run`, changing to another PC if two serve (`TEST_RUNNER_SYNC_PC`, `_SYNC_OTHER`, `_SYNC_OTHER_CODE`), pairing and a whole sync with a PC if one serves and
 `TEST_RUNNER_SYNC_CODE` gives its code, with `TEST_RUNNER_SYNC_SLOW=1` also progress and Stop) run in a folder and with
 settings of their own: `xcodebuild test -project ios/TotemsProof.xcodeproj -scheme TotemsProof
 -destination 'platform=iOS Simulator,name=iPhone 17' CODE_SIGNING_ALLOWED=NO`.

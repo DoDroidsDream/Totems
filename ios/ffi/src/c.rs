@@ -257,14 +257,11 @@ pub unsafe extern "C" fn totems_playlist_move(t: *mut Totems, up: i32) {
 /// # Safety
 /// `t` came from `totems_start`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn totems_playlist_move_to(t: *mut Totems, seq: u32, from: u32, to: u32) {
+pub unsafe extern "C" fn totems_playlist_move_to(t: *mut Totems, seq: u32, from: u32, to: u32) -> i32 {
     // SAFETY: see above.
-    if let Some(t) = unsafe { t.as_ref() } {
-        let mut g = t.lock();
-        if g.seq == seq {
-            g.move_row(&t.indexer, from as usize, to as usize);
-        }
-    }
+    let Some(t) = (unsafe { t.as_ref() }) else { return 0 };
+    let mut g = t.lock();
+    (g.seq == seq && g.move_row(&t.indexer, from as usize, to as usize)) as i32
 }
 
 /// # Safety

@@ -122,9 +122,11 @@ void totems_playlist_remove(Totems *t);
 void totems_playlist_undo(Totems *t);
 void totems_playlist_move(Totems *t, int32_t up);
 // In a playlist view in the playlist's own order: take row `from` of search
-// `seq` out and put it where row `to` is (both of one playlist). Nothing
-// after another search, or while the view is by name.
-void totems_playlist_move_to(Totems *t, uint32_t seq, uint32_t from, uint32_t to);
+// `seq` out and put it where row `to` is (both of one playlist). 1 if it
+// was done: the rows between have moved by one, and each place in the
+// playlist has the row that now stands there. 0 after another search, while
+// the view is by name, or for rows of two playlists (a notice says so).
+int32_t totems_playlist_move_to(Totems *t, uint32_t seq, uint32_t from, uint32_t to);
 // A playlist view by name (1) or in the playlist's own order (0, as at the
 // start). Search again after it.
 void totems_playlist_order(Totems *t, int32_t by_name);
