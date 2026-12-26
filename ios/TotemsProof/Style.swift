@@ -2,7 +2,8 @@ import SwiftUI
 
 /// Totems' dark theme: the tokens of docs/STYLE_GUIDE.md §4.
 enum Pal {
-    static let bg = Color(hex: 0x1F1F1F)          // content: the waveform
+    static let bgHex: UInt32 = 0x1F1F1F
+    static let bg = Color(hex: bgHex)             // content: the waveform
     static let listBg = Color(hex: 0x2B2B2B)      // the list and the search box
     static let frame = Color(hex: 0x1B1B1B)       // everything round the content
     static let text = Color(hex: 0xE6E6E6)
@@ -13,10 +14,11 @@ enum Pal {
     static let accent = Color(hex: 0x3A9BEF)      // waveform not yet played, the ▶ marker
     static let wavePlayed = Color(hex: 0x55606C)
     // [Liam, 2026-12-26] The phone's waveform in purple, from the mock-ups.
-    static let wavePeak = Color(hex: 0x5A3FB0)        // the peaks, not yet played
-    static let waveLoud = Color(hex: 0xB497FF)        // the loudness inside them
-    static let wavePlayedPeak = Color(hex: 0x3F4750)
-    static let wavePlayedLoud = Color(hex: 0x7A8795)
+    // (Numbers: the strip is a picture, WaveStrip.swift.)
+    static let wavePeakHex: UInt32 = 0x5A3FB0         // the peaks, not yet played
+    static let waveLoudHex: UInt32 = 0xB497FF         // the loudness inside them
+    static let wavePlayedPeakHex: UInt32 = 0x3F4750
+    static let wavePlayedLoudHex: UInt32 = 0x7A8795
     static let waveOut = Color(hex: 0x3A3E43)     // under the analyser's curve
     static let playhead = Color.white             // and its crown
     static let crown = Color(hex: 0xFF8C1A)       // the desktop crown's orange: here a sync's warnings

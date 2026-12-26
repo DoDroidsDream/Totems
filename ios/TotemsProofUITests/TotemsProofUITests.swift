@@ -41,8 +41,26 @@ final class TotemsProofUITests: XCTestCase {
         XCTAssert(row("Kick 808.wav").waitForExistence(timeout: 15), "the demo sounds were not indexed")
     }
 
+    /// What the app says at the right end of its name's line; with nothing
+    /// to say, how many files are in the list (the name's own value: the
+    /// screen shows no counts).
     private var status: String {
-        app.staticTexts["status"].label
+        let said = app.staticTexts["status"]
+        return said.exists ? said.label : counts
+    }
+
+    private var counts: String {
+        app.staticTexts["heading"].value as? String ?? ""
+    }
+
+    /// One of Playback's ticks, looked up in its pop-out: "on" or "off".
+    private func ticked(_ option: String) -> String {
+        app.buttons["playback"].tap()
+        let entry = app.buttons[option]
+        XCTAssert(entry.waitForExistence(timeout: 3), "no '\(option)' under Playback")
+        let on = entry.value as? String ?? ""
+        closePopOut()
+        return on
     }
 
     private func type(_ text: String) {
@@ -93,7 +111,8 @@ final class TotemsProofUITests: XCTestCase {
         let field = app.textFields["Search"]
         field.tap()
         field.typeText("kick | sweep | tone")
-        wait("three files found") { self.app.staticTexts["status"].label.hasPrefix("3 of ") }
+        wait("three files found") { self.counts.hasPrefix("3 of ") }
+        XCTAssertFalse(app.staticTexts["status"].exists, "something is said: \(status)")
         XCTAssertFalse(row("Snare Noise.wav").exists)
         field.typeText("\n")
 
@@ -148,16 +167,40 @@ final class TotemsProofUITests: XCTestCase {
         shot("7-ended")
     }
 
+    /// The keys are the last row: with the keyboard up they stand on it, and
+    /// the screen is upright however the phone is held.
+    func testTheKeysStandOnTheKeyboard() {
+        start()
+        let (screen, stop) = (app.windows.firstMatch.frame, app.buttons["stop"])
+        let below = stop.frame.maxY
+        XCTAssertGreaterThan(below, screen.maxY - 40, "something is under the keys: \(stop.frame) in \(screen)")
+        app.textFields["Search"].tap()
+        let keyboard = app.keyboards.firstMatch
+        XCTAssert(keyboard.waitForExistence(timeout: 5), "no keyboard (the simulator's hardware keyboard is on)")
+        Thread.sleep(forTimeInterval: 1)
+        shot("50-keyboard")
+        XCTAssertLessThan(stop.frame.maxY, below - 100, "the keys stayed under the keyboard")
+        XCTAssertFalse(app.staticTexts["status"].exists, "something is said: \(status)")
+        app.textFields["Search"].typeText("\n")
+        wait("the keyboard gone") { abs(stop.frame.maxY - below) < 1 }
+
+        XCUIDevice.shared.orientation = .landscapeLeft
+        defer { XCUIDevice.shared.orientation = .portrait }
+        Thread.sleep(forTimeInterval: 2)
+        shot("51-held-sideways")
+        XCTAssertEqual(app.windows.firstMatch.frame.size, screen.size, "the screen turned")
+        XCTAssertEqual(stop.frame.maxY, below, accuracy: 1)
+    }
+
     /// Autoplay Next: when a file ends the next row plays, down to the last,
     /// also with the app out of sight; the tick is kept between runs.
     func testAutoplayNext() {
         start()
-        XCTAssertEqual(app.staticTexts["modes"].label, "")
+        XCTAssertEqual(ticked("autoplayNext"), "off")
         pick("playback", "Autoplay Next")
         XCTAssertEqual(app.buttons["autoplayNext"].value as? String, "on")
         shot("9-playback-menu")
         closePopOut()
-        XCTAssertEqual(app.staticTexts["modes"].label, "Autoplay Next")
 
         row("Kick 808.wav").tap()
         wait("the kick") { self.player.file == "Kick 808.wav" && self.player.state == 1 }
@@ -182,10 +225,10 @@ final class TotemsProofUITests: XCTestCase {
         app.launchEnvironment["TOTEMS_TEST_RESET"] = nil
         app.launch()
         XCTAssert(row("Kick 808.wav").waitForExistence(timeout: 15))
-        XCTAssertEqual(app.staticTexts["modes"].label, "Autoplay Next")
+        XCTAssertEqual(ticked("autoplayNext"), "on")
         pick("playback", "Autoplay Next")
         closePopOut()
-        XCTAssertEqual(app.staticTexts["modes"].label, "")
+        XCTAssertEqual(ticked("autoplayNext"), "off")
     }
 
     /// + is for the file that was selected when it was opened: the next one
@@ -305,7 +348,7 @@ final class TotemsProofUITests: XCTestCase {
         shot("35-loop-key-off")
         loopKey.tap()
         XCTAssertEqual(loopKey.value as? String, "on")
-        XCTAssertEqual(app.staticTexts["modes"].label, "Loop Playlist")
+        XCTAssertEqual(ticked("loopPlaylist"), "on")
         XCTAssert(app.buttons["next"].frame.maxX <= loopKey.frame.minX + 0.5, "the key is right of Next")
         shot("35-loop-key-on")
         row("Snare Noise.wav").tap()
@@ -320,7 +363,7 @@ final class TotemsProofUITests: XCTestCase {
         app.buttons["shufflePlaylist"].tap()
         closePopOut()
         XCTAssertEqual(loopKey.value as? String, "off")
-        XCTAssertEqual(app.staticTexts["modes"].label, "Shuffle")
+        XCTAssertEqual(ticked("shufflePlaylist"), "on")
         row("Kick 808.wav").tap()
         wait("the kick") { self.player.file == "Kick 808.wav" }
         wait("the other one, and no more") { self.player.file == "Snare Noise.wav" && self.player.state == 3 }
@@ -422,7 +465,7 @@ final class TotemsProofUITests: XCTestCase {
         XCTAssert(row("Kick 808.wav").waitForExistence(timeout: 15), "the demo sounds were not indexed")
         let list = app.scrollViews.firstMatch
         let top = list.buttons.firstMatch.label
-        try XCTSkipUnless(app.staticTexts["status"].label.hasPrefix("17 of "), "not the 17 files this was written for")
+        try XCTSkipUnless(counts.hasPrefix("17 of "), "not the 17 files this was written for")
         XCTAssertFalse(row("Tone 440.wav").isHittable)
         list.swipeUp()
         wait("the last row in view") { self.row("Tone 440.wav").isHittable }
@@ -440,7 +483,7 @@ final class TotemsProofUITests: XCTestCase {
         let field = app.textFields["Search"]
         field.tap()
         field.typeText(".mp3\n")
-        wait("the search") { self.app.staticTexts["status"].label.contains(" of ") && !self.row("Kick 808.wav").exists }
+        wait("the search") { self.counts.contains(" of ") && !self.row("Kick 808.wav").exists }
         let track = app.buttons.matching(NSPredicate(format: "label CONTAINS '.mp3'")).firstMatch
         try XCTSkipUnless(track.exists, "no MP3 in Documents")
         track.tap()
@@ -464,11 +507,11 @@ final class TotemsProofUITests: XCTestCase {
         XCTAssert(app.buttons["playback"].waitForExistence(timeout: 15))
         let until = Date().addingTimeInterval(45)
         // (An empty folder gets the four demo sounds: then there is no library.)
-        while !status.contains(" of 5000 files"), !status.contains(" of 4 files"), Date() < until {
+        while !status.contains(" of 5,000 files"), !status.contains(" of 4 files"), Date() < until {
             usleep(200_000)
         }
         try XCTSkipIf(status.contains(" of 4 files"), "no big library in tmp/Big/Documents: \(status)")
-        XCTAssert(status.contains(" of 5000 files"), "the library was not read within 45 s: \(status)")
+        XCTAssert(status.contains(" of 5,000 files"), "the library was not read within 45 s: \(status)")
         let list = app.scrollViews.firstMatch
         let top = list.buttons.firstMatch.label
         for _ in 0..<6 {
@@ -496,7 +539,7 @@ final class TotemsProofUITests: XCTestCase {
         let field = app.textFields["Search"]
         field.tap()
         field.typeText(".mp3\n")
-        wait("the search") { self.app.staticTexts["status"].label.contains(" of ") && !self.row("Kick 808.wav").exists }
+        wait("the search") { self.counts.contains(" of ") && !self.row("Kick 808.wav").exists }
         let track = app.buttons.matching(NSPredicate(format: "label CONTAINS '.mp3'")).firstMatch
         try XCTSkipUnless(track.exists, "no MP3 in Documents")
         track.tap()
@@ -1056,7 +1099,7 @@ final class TotemsProofUITests: XCTestCase {
         app.buttons["sync"].tap()
         XCTAssert(ticked.waitForExistence(timeout: 10))
         XCTAssertFalse(app.buttons["pair"].exists)
-        // What a sync would do, then the sync: the status line tells it.
+        // What a sync would do, then the sync: the name's line tells it.
         let counts = app.staticTexts["sync-counts"]
         XCTAssert(counts.waitForExistence(timeout: 10))
         XCTAssert(counts.label.hasPrefix("5 new"), counts.label)
@@ -1065,7 +1108,7 @@ final class TotemsProofUITests: XCTestCase {
         if ProcessInfo.processInfo.environment["SYNC_SLOW"] == "1" {
             // A PC that sends slowly (TEST_RUNNER_SYNC_SLOW): the progress,
             // and Stop. What came stays, and the next sync fetches the rest.
-            wait("the progress, in the status line", within: 20) { self.status.hasPrefix("Getting ") && self.status.contains(" MB") }
+            wait("the progress, in the name's line", within: 20) { self.status.hasPrefix("Getting ") && self.status.contains(" MB") }
             XCTAssertFalse(ticked.exists, "the panel stayed open")
             if ProcessInfo.processInfo.environment["SYNC_GONE"] == "1" {
                 // The PC goes away in the middle (whoever runs the test stops
@@ -1085,7 +1128,7 @@ final class TotemsProofUITests: XCTestCase {
             app.buttons["sync-go"].tap()
             wait("the rest, fetched", within: 120) { self.status.hasPrefix("Synced  ·  ") && self.status.hasSuffix("  ·  0 removed") }
         } else {
-            wait("the sync, told in the status line", within: 60) { self.status.hasPrefix("Synced  ·  5 new  ·  0 removed") }
+            wait("the sync, told in the name's line", within: 60) { self.status.hasPrefix("Synced  ·  5 new  ·  0 removed") }
         }
         XCTAssertFalse(ticked.exists, "the panel stayed open")
         shot("29-sync-done")

@@ -33,6 +33,8 @@ targets:
       path: TotemsProof/Info.plist
       properties:
         CFBundleDisplayName: Totems
+        # [Liam, 2026-12-27] "Lock totems to portrait."
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         # What iOS shows before any code runs: the frame's grey. Left to iOS
         # it was white on a phone in Light mode, a flash at every start.
         UILaunchScreen:

@@ -22,7 +22,6 @@ struct ContentView: View {
     /// The selected file (`status.shown`) that Add was opened for.
     @State private var addFor: UInt32 = 0
     @Environment(\.displayScale) private var scale
-    @Environment(\.scenePhase) private var phase
 
     private enum Field { case search, name }
 
@@ -53,20 +52,10 @@ struct ContentView: View {
     private static let headingHeight: CGFloat = 40
     /// The heading and the search box under it.
     private let searchHeight: CGFloat = 50 + headingHeight
-    /// [Liam, 2026-12-26] The row of keys "slightly bigger vertically ...
-    /// by extending it downwards and pushing the file count number down a
-    /// little bit": it was 44, and the 8 more are taken from under the
-    /// status line (`sink`), so that nothing above the keys moves.
+    /// [Liam, 2026-12-26] The row of keys "slightly bigger vertically": it
+    /// was 44. [Liam, 2026-12-27] The last row there is: the line of counts
+    /// under it is gone, and the keys end where the keyboard begins.
     private let transportHeight: CGFloat = 52
-    /// The room under the screen's safe area, where the home bar is (a
-    /// keyboard is not counted: the keys would jump as it came and went).
-    @State private var foot: CGFloat = 0
-    /// How far the status line stands down into that room; with none
-    /// there, the 8 points come out of the list.
-    private var sink: CGFloat {
-        min(8, foot)
-    }
-    private let statusHeight: CGFloat = 22
 
     init(root: URL, settings: UserDefaults, suite: String?) {
         _engine = StateObject(wrappedValue: Engine(root: root, settings: settings))
@@ -80,7 +69,7 @@ struct ContentView: View {
 
     /// As high as the section may be here: the list keeps three rows above it.
     private var panelHeightMost: CGFloat {
-        max(Self.panelLeast, room - searchHeight - transportHeight - statusHeight - min(waveHeight, waveHeightMost) - 3 * 65)
+        max(Self.panelLeast, room - searchHeight - transportHeight - min(waveHeight, waveHeightMost) - 3 * 65)
     }
 
     /// The section itself (the line under the list is between it and the
@@ -128,7 +117,7 @@ struct ContentView: View {
 
     /// As tall as the waveform may be here: the list keeps three rows.
     private var waveHeightMost: CGFloat {
-        max(Self.waveHeights.lowerBound, min(Self.waveHeights.upperBound, room - searchHeight - transportHeight - statusHeight - 3 * 65))
+        max(Self.waveHeights.lowerBound, min(Self.waveHeights.upperBound, room - searchHeight - transportHeight - 3 * 65))
     }
 
     /// The waveform's top edge, wider than its line so that a finger finds
@@ -175,7 +164,6 @@ struct ContentView: View {
                 .overlay(alignment: .top) { waveEdge }
             line
             transport
-            statusBar
         }
         .background(GeometryReader { all in
             Color.clear
@@ -183,48 +171,43 @@ struct ContentView: View {
                 .onChange(of: all.size.height) { room = all.size.height }
         })
         .overlay { popOuts }
-        .padding(.bottom, -sink)
-        // Outside the sinking, so that it measures the same whatever `sink` is.
-        .background(GeometryReader { all in
-            Color.clear
-                .onAppear { foot = all.safeAreaInsets.bottom }
-                .onChange(of: all.safeAreaInsets.bottom) { foot = all.safeAreaInsets.bottom }
-        }.ignoresSafeArea(.keyboard, edges: .bottom))
         .background(Pal.frame.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .onAppear {
             engine.run()
             engine.search("")
         }
-        // Back in front: files and playlists may have been copied in meanwhile.
-        .onChange(of: phase) { _, now in
-            engine.front(now == .active, seen: now != .background)
-            // A sync needs the app in front (docs: Phone Sync): the next one carries on.
-            if now == .background {
-                sync.stop()
-            }
-            // Behind, music that plays goes on to the next file though + is
-            // open; back in front + is for a file that is no longer the
-            // selected one, and goes. Not with a name half typed (a
-            // dictation keyboard changes apps to listen), nor for a sound
-            // that had ended: then the next one still waits.
-            if popOut == .add(all: false), !engine.ticking {
-                if now == .background {
-                    if engine.status.state != 3, newName == nil {
-                        engine.waitForAdd(false)
-                    }
-                } else if now == .active {
-                    if engine.status.shown == addFor {
-                        engine.waitForAdd(true)
-                    } else {
-                        close()
-                    }
-                }
-            }
-        }
+        .modifier(Phases(changed: phase))
         .onChange(of: sync.progress == nil) { _, over in
             if over {
                 engine.playlistsWritten()
+            }
+        }
+    }
+
+    /// Back in front: files and playlists may have been copied in meanwhile.
+    private func phase(_ now: ScenePhase) {
+        engine.front(now == .active, seen: now != .background)
+        // A sync needs the app in front (docs: Phone Sync): the next one carries on.
+        if now == .background {
+            sync.stop()
+        }
+        // Behind, music that plays goes on to the next file though + is
+        // open; back in front + is for a file that is no longer the
+        // selected one, and goes. Not with a name half typed (a
+        // dictation keyboard changes apps to listen), nor for a sound
+        // that had ended: then the next one still waits.
+        if popOut == .add(all: false), !engine.ticking {
+            if now == .background {
+                if engine.status.state != 3, newName == nil {
+                    engine.waitForAdd(false)
+                }
+            } else if now == .active {
+                if engine.status.shown == addFor {
+                    engine.waitForAdd(true)
+                } else {
+                    close()
+                }
             }
         }
     }
@@ -235,15 +218,65 @@ struct ContentView: View {
     }
 
     /// [Liam, 2026-12-26, to try] The app's name in Jacquard 12, on the
-    /// search box's left side.
+    /// search box's left side; at the right side what there is to say.
     private var heading: some View {
-        Text("Totems")
-            .font(Face.heading(36))
-            .foregroundColor(Pal.text)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(height: Self.headingHeight, alignment: .bottom)
-            .padding(.horizontal, wavePad)
-            .accessibilityIdentifier("heading")
+        HStack(alignment: .lastTextBaseline, spacing: 10) {
+            Text("Totems")
+                .font(Face.heading(36))
+                .foregroundColor(Pal.text)
+                .fixedSize()
+                .accessibilityIdentifier("heading")
+                // The counts are heard and tested here: nothing shows them.
+                .accessibilityValue("\(engine.found) of \(engine.status.files) files")
+            Spacer(minLength: 0)
+            said
+        }
+        .frame(height: Self.headingHeight, alignment: .bottom)
+        .padding(.horizontal, wavePad)
+    }
+
+    /// [Liam, 2026-12-27: "I don't think we need the file count or the
+    /// search time at the bottom ... we remove that completely"] What was
+    /// said in that line and is no count still has to be said when it
+    /// happens: why a file won't play, what the last command did (with its
+    /// Undo), the files ticked, a sync that runs. It stands here, in the
+    /// empty half of the name's line: seen with the keyboard up too, over
+    /// nothing, and nothing moves as it comes and goes.
+    @ViewBuilder
+    private var said: some View {
+        if let (text, isError) = saying {
+            HStack(alignment: .lastTextBaseline, spacing: 10) {
+                Text(text)
+                    .foregroundColor(isError ? Pal.error : syncing ? Pal.text : Pal.dim)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.trailing)
+                    .truncationMode(.middle)
+                    .minimumScaleFactor(0.8)
+                    .accessibilityIdentifier("status")
+                if syncing {
+                    word("Stop", Pal.text, id: "sync-stop") { sync.stop() }
+                } else if engine.notice?.undoes == true, engine.status.undo != 0 {
+                    word("Undo", Pal.prompt, id: "undo") { engine.undoRemove() }
+                } else if engine.ticking, engine.message.isEmpty, engine.notice == nil {
+                    word("Clear", Pal.prompt, id: "clear") { engine.clearTicks() }
+                }
+            }
+            .font(.system(size: 12).monospacedDigit())
+        }
+    }
+
+    /// A word that is touched, with more room for the finger than it has itself.
+    private func word(_ title: String, _ colour: Color, id: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .foregroundColor(colour)
+                .fixedSize()
+                .padding(12)
+                .contentShape(Rectangle())
+                .padding(-12)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(id)
     }
 
     private var searchBox: some View {
@@ -565,58 +598,21 @@ struct ContentView: View {
             Spacer(minLength: 4)
             TimeLabel(playhead: engine.playhead, state: Int(engine.status.state), length: engine.length, file: engine.current?.name)
             // Ctrl+P and the other playlist keys; the Playback menu.
-            key(.add, "add", width: 40) { open(.add(all: false)) }
-            key(.menu, "playback", width: 40) { open(.playback) }
+            key(.add, "add", width: 40, flashes: false) { open(.add(all: false)) }
+            key(.menu, "playback", width: 40, flashes: false) { open(.playback) }
         }
         .frame(height: transportHeight)
         .padding(.leading, wavePad)
         .padding(.trailing, wavePad - 8)
     }
 
-    private func key(_ kind: TransportIcon.Kind, _ name: String, width: CGFloat = 46, colour: Color = Pal.text, _ action: @escaping () -> Void) -> some View {
+    /// `flashes`: a playback key, which lights up as it is pressed.
+    private func key(_ kind: TransportIcon.Kind, _ name: String, width: CGFloat = 46, colour: Color = Pal.text, flashes: Bool = true, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
             TransportIcon(kind: kind).fill(colour).frame(width: width, height: transportHeight).contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(KeyFlash(on: flashes))
         .accessibilityIdentifier(name)
-    }
-
-    private var statusBar: some View {
-        HStack(spacing: 10) {
-            Text(statusText.0)
-                .foregroundColor(statusText.1 ? Pal.error : syncing ? Pal.text : Pal.dim)
-                .lineLimit(1)
-                .accessibilityIdentifier("status")
-            if syncing {
-                // Its Stop is at the far end, below.
-            } else if engine.notice?.undoes == true, engine.status.undo != 0 {
-                Button("Undo") { engine.undoRemove() }
-                    .buttonStyle(.plain)
-                    .foregroundColor(Pal.prompt)
-                    .accessibilityIdentifier("undo")
-            } else if engine.ticking, engine.message.isEmpty, engine.notice == nil {
-                Button("Clear") { engine.clearTicks() }
-                    .buttonStyle(.plain)
-                    .foregroundColor(Pal.prompt)
-                    .accessibilityIdentifier("clear")
-            }
-            Spacer(minLength: 0)
-            if syncing {
-                Button("Stop") { sync.stop() }
-                    .buttonStyle(.plain)
-                    .foregroundColor(Pal.text)
-                    .accessibilityIdentifier("sync-stop")
-            } else {
-                Text(modes)
-                    .foregroundColor(Pal.dim)
-                    .lineLimit(1)
-                    .layoutPriority(1)
-                    .accessibilityIdentifier("modes")
-            }
-        }
-        .font(.system(size: 12).monospacedDigit())
-        .frame(height: statusHeight, alignment: .top)
-        .padding(.horizontal, wavePad)
     }
 
     // ------------------------------------------------------------ pop-outs
@@ -666,11 +662,11 @@ struct ContentView: View {
                     case .playback:
                         playbackPopOut
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                            .padding(.bottom, transportHeight + statusHeight)
+                            .padding(.bottom, transportHeight)
                     case .add(let all):
                         addPopOut(all: all)
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
-                            .padding(.bottom, transportHeight + statusHeight)
+                            .padding(.bottom, transportHeight)
                     }
                 }
                 .padding(.horizontal, wavePad)
@@ -818,9 +814,10 @@ struct ContentView: View {
         return engine.rootName + folder.dropFirst(root.count)
     }
 
-    /// The status bar's words, and whether they are an error: why the file
-    /// won't play, else what the last command said, else the counts.
-    private var statusText: (String, Bool) {
+    /// What there is to say, and whether it is an error: why the file won't
+    /// play, else what the last command said, else what goes on. Mostly
+    /// nothing.
+    private var saying: (String, Bool)? {
         if !engine.message.isEmpty {
             return (engine.message, true)
         }
@@ -836,42 +833,21 @@ struct ContentView: View {
         if !sync.result.isEmpty {
             return (sync.result, sync.resultIsError)
         }
-        var parts = ["\(engine.found) of \(engine.status.files) files", String(format: "%.2f ms", Double(engine.searchMicros) / 1000)]
+        // (A playlist names files that aren't here: the list is short of them.)
         if engine.missing > 0 {
-            parts.append("\(engine.missing) missing")
+            return ("\(engine.missing) missing", false)
         }
-        if engine.status.scanning != 0 {
-            parts.append("indexing…")
+        // Only while there is nothing to see yet: the folders are looked
+        // through again at every return to the app.
+        if engine.status.scanning != 0, engine.status.files == 0 {
+            return ("indexing…", false)
         }
-        return (parts.joined(separator: "  ·  "), false)
+        return nil
     }
 
-    /// A sync runs and the status line is its: "Getting 4 of 9 …", and Stop.
+    /// A sync runs and what is said is its: "Getting 4 of 9 …", and Stop.
     private var syncing: Bool {
         sync.progress != nil && engine.message.isEmpty && engine.notice == nil && !engine.ticking
-    }
-
-    /// What happens when this file ends, if anything but stopping: the
-    /// Playback ticks that count here. Loop wins; the playlist ones count in
-    /// a playlist view only.
-    private var modes: String {
-        let on = engine.options
-        if on.contains(.loop) {
-            return "Loop"
-        }
-        var parts: [String] = []
-        if on.contains(.autoplayNext) {
-            parts.append("Autoplay Next")
-        }
-        if !engine.lists.isEmpty {
-            if on.contains(.shufflePlaylist) {
-                parts.append("Shuffle")
-            }
-            if on.contains(.loopPlaylist) {
-                parts.append("Loop Playlist")
-            }
-        }
-        return parts.joined(separator: "  ·  ")
     }
 
     /// When the last sync ended: the time today, else the day.
@@ -880,6 +856,18 @@ struct ContentView: View {
         return at.formatted(Calendar.current.isDateInToday(at) ? .dateTime.hour().minute() : .dateTime.day().month())
     }
 
+}
+
+/// The app comes to the front, is active, is left. The word is taken here
+/// and not by the screen itself: what reads it in its environment is worked
+/// out again at each, and that is just when iOS moves the whole app.
+private struct Phases: ViewModifier {
+    @Environment(\.scenePhase) private var phase
+    let changed: (ScenePhase) -> Void
+
+    func body(content: Content) -> some View {
+        content.onChange(of: phase) { _, now in changed(now) }
+    }
 }
 
 /// Where the file is at and how long it is, in the transport. A view of
@@ -903,6 +891,25 @@ private struct TimeLabel: View {
             .accessibilityIdentifier("time")
             // For the UI test: the state, the position, the length and the file.
             .accessibilityValue(String(format: "%d %.2f %.2f %@", state, at, length, file ?? ""))
+    }
+}
+
+/// [Liam, 2026-12-27] "The subtle, very subtle blue flash" of `Landed`, on
+/// a playback key as it is pressed: there at the touch, as long as the
+/// finger is, and gone within the second after it.
+private struct KeyFlash: ButtonStyle {
+    /// (Not on + and ≡, which open a menu.)
+    let on: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        let lit = on && configuration.isPressed
+        configuration.label
+            .overlay {
+                Pal.accent
+                    .opacity(lit ? Landed.most : 0)
+                    .animation(lit ? nil : .linear(duration: Landed.time), value: lit)
+                    .allowsHitTesting(false)
+            }
     }
 }
 

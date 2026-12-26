@@ -52,7 +52,8 @@ enum PlayOption: UInt32, CaseIterable {
     }
 }
 
-/// A line for the status bar, as the desktop's: gone after 2 s, an error after 5.
+/// What the last command did, as the desktop's status bar says it: gone
+/// after 2 s, an error after 5.
 struct Notice: Equatable {
     let text: String
     let isError: Bool
@@ -74,7 +75,7 @@ final class Playhead: ObservableObject {
 
 /// The waveform's columns as they are read: for the strip alone.
 final class WaveFeed: ObservableObject {
-    struct Columns {
+    struct Columns: Equatable {
         /// (min, max) for each of the strip's columns; the first `filled` are read.
         var wave: [Float] = []
         /// The loudness (RMS, 0...1) of each of the strip's columns.
@@ -94,7 +95,6 @@ final class Engine: ObservableObject {
     @Published var missing = 0
     /// The playlists every result comes from: not empty in a playlist view (a `pl:` search).
     @Published var lists: [String] = []
-    @Published var searchMicros = 0
     /// Why the search or the file failed.
     @Published var message = ""
     @Published var notice: Notice?
@@ -338,7 +338,9 @@ final class Engine: ObservableObject {
         if s.state != old.state || s.loading != old.loading {
             audioLog.note("engine state=\(s.state) loading=\(s.loading) at=\(String(format: "%.2f", s.position))", session: true)
         }
-        if s.index_version != old.index_version || s.files != old.files || s.scanning != old.scanning
+        // (Whether the folders are being looked through is worth a new screen
+        // only while there is no file to show: they are at every return.)
+        if s.index_version != old.index_version || s.files != old.files || (s.scanning != old.scanning && s.files == 0)
             || s.state != old.state || s.loading != old.loading
             || s.duration != old.duration || s.undo != old.undo || s.seq != old.seq || s.row != old.row
             || s.shown != old.shown || s.playlists != old.playlists || s.playlists_ready != old.playlists_ready
@@ -558,7 +560,7 @@ final class Engine: ObservableObject {
                 guard mine == self.asked else { return }
                 (self.unanswered, self.sameList) = (false, again && CACurrentMediaTime() > self.followUntil)
                 if head[0] == "ok", head.count >= 5 {
-                    (self.hits, self.found, self.searchMicros) = (rows, Int(head[1]) ?? 0, Int(head[2]) ?? 0)
+                    (self.hits, self.found) = (rows, Int(head[1]) ?? 0)
                     (self.seq, self.missing, self.lists) = (UInt32(head[3]) ?? 0, Int(head[4]) ?? 0, Array(head[5...]))
                     self.good = text
                     if text == self.query {
@@ -1166,7 +1168,8 @@ final class Engine: ObservableObject {
         if on, heldForOther, Self.otherIsDone {
             goOn("in front again, the microphone is free")
         }
-        frames.run(on && panel == .spectrum)
+        // (Also while iOS moves the app in or out: it froze at that.)
+        frames.run(seen && panel == .spectrum)
     }
 
     // The section above the waveform.

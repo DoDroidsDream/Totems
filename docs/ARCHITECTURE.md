@@ -169,22 +169,33 @@ peaks in it.
   where the finger was and brings the level back over 0.25 s, evenly in dB (`scrubBack`; left
   to the core's 30 ms glide it was back in under 0.1 s). [Liam, on his phone: "I like this
   scrub now", then "Fade the track back in ... slightly slower ... Not much more but just a
-  little bit more".] The columns are two views that stay as drawn until the file's columns
-  change (`WaveColumns`: what is to come, and over it what has played, uncovered as far as
-  the playhead), so the strip's 2,340 bars are not drawn again 30 times a second as it plays. A file that ends under the finger waits for it to lift; [Liam, 2026-12-26] its top edge is dragged to make it taller or
+  little bit more".] The columns are two pictures, made when the file's columns change
+  (`WaveColumns`: what is to come, and over it what has played, uncovered as far as the
+  playhead; `WavePicture` fills them pixel by pixel), so nothing is drawn as it plays. A file that ends under the finger waits for it to lift; [Liam, 2026-12-26] its top edge is dragged to make it taller or
   shorter, as on the desktop: 32 to 400 points, never so tall that the list has fewer than
   three rows, kept between runs; the edge takes a finger 24 points high and draws nothing); previous / play or pause / stop / next, and right of Next [Liam, 2026-12-26] a key for Loop
   Playlist (the same setting as the menu's tick; Totems' blue while it's on, white while it's off); `+` (Ctrl+P's menu: "Add
   to" or "Add 3 to", the playlists, "New…", "All N Results…", and in a playlist view Remove, Move
-  Up, Move Down, Undo Remove); `≡` (the Playback menu's ticks, kept between runs); the status bar (counts,
-  notices with Undo, and on the right the ticks that count for this list).
-- **The row of keys** is 52 points high [Liam, 2026-12-26: "slightly bigger vertically ... by
-  extending it downwards and pushing the file count number down a little bit"; it was 44]. The
-  8 points are taken from under the status line: the whole screen stands 8 points down into
-  the room the home bar has (`sink`; measured without a keyboard's share, so the keys do not
-  jump as one comes and goes; on a phone with no such room they come out of the list).
-  Nothing above the keys moves. **Not seen with a keyboard up**: the simulator's tests type
-  without one on the screen.
+  Up, Move Down, Undo Remove); `≡` (the Playback menu's ticks, kept between runs). The five
+  playback keys light up as they are pressed [Liam, 2026-12-27: "the subtle, very subtle blue
+  flash" of a row that was moved, "when the user presses any one of the playback keys"]: the
+  same faint blue (`Landed`: 16 % of the accent) over the key from the touch on, gone 0.8 s
+  after the finger (`KeyFlash`). Not `+` and `≡`, which open a menu.
+- **The keys are the last row** [Liam, 2026-12-27: "I don't think we need the file count or the
+  search time at the bottom ... we remove that completely. When the keyboard's up, the playback
+  keys will sit nicely in line with the top of the iOS keyboard"]. The status line under them is
+  gone, with the counts, the search time and the ticks that count for this list (those are in
+  `≡`, and Loop Playlist has its key). 52 points high (his, 2026-12-26; they were 44), they end
+  where the safe area does: at the home bar's room, or on the keyboard's top edge (seen in the
+  simulator with its keyboard up). What has to be said at times is said at the right end of the
+  name's line, over nothing and moving nothing (`said` in `ContentView`): why a file won't
+  play, what the last command did, with its Undo, "3 selected" with Clear, a sync's progress
+  with Stop and how it ended, "2 missing" in a playlist view, and "indexing…" only while there
+  is no file at all (it came and went at every return to the app). Two lines at most, then cut
+  in the middle. The counts are the name's accessibility value: heard, and read by the UI tests.
+- **Upright only** [Liam, 2026-12-27: "Lock totems to portrait"]:
+  `UISupportedInterfaceOrientations` in `ios/project.yml`. On its side the phone had room for
+  four rows, and for none with the keyboard up.
 - **What is worked out again as a file plays** [Liam, 2026-12-26, with a recording: the app
   "when entering and exiting, is also pretty laggy"; in the recording the screen stood still for
   100, 133 and 83 ms each time Totems came on]. `Engine` is the one object the whole screen
@@ -196,7 +207,7 @@ peaks in it.
   file is read). `status` is published when anything but the position changes, so
   **`status.position` is stale: read `playhead.position`.** In the strip nothing is drawn again
   as the playhead moves: the played tones are cut off at it by a frame (it was a mask) and the
-  mark is a small Canvas drawn once and moved (`PlayMark`). In the background the playhead is
+  mark is a picture that is moved (`PlayMark`). In the background the playhead is
   not sent to the views at all, and the columns once, when all are read (asking
   `totems_wave` goes on there: it is also what has the file read and its true length told
   to the player). Measured in the simulator with `sample`, a long MP3 playing while the app
@@ -205,13 +216,35 @@ peaks in it.
   on leaving is 6 points both times and the test's questions 1, so the app's own share went
   from about 24 % to about 6 %; `ContentView.body` from 231 samples to 6, RenderBox's drawing
   from 695 to 164. The phone build is now made with `-configuration Release` (it was Debug).
-  **Not seen on a phone**: whether the stops on coming on are gone. `LateFrames` writes a line
-  in the audio log (`late: the screen waited N ms`) whenever the main thread keeps the screen
-  waiting more than 50 ms while the app is on it, the wait for the first frame included, and
+  `LateFrames` writes a line in the audio log (`late: the screen waited N ms`) whenever the
+  main thread keeps the screen waiting more than 50 ms in the first 4 s after the app came on,
+  the wait for the first frame included, and
   `wave: N s of sound read in M ms` says how long a file's waveform took: both are there to
   be read off his phone. A second model read the change before it went on his phone and found
   that skipping `totems_wave` in the background (the first version) left a file started
   there without waveform or true length; that is mended above.
+- **What was drawn as the app came and went** [Liam, 2026-12-27, of the build with all that:
+  "There is still an awkward lag when entering or exiting the app ... I feel like it hasn't
+  improved at all"]. It hadn't: the simulator had been asked about the main thread, and the time
+  went on the graphics chip. A trace of his phone (Animation Hitches, 45 s, 11 times in and out,
+  with his yes) had 50 hitches, 2.9 s of standing still, the same ones at every visit: some 65
+  to 100 ms as Totems came on, 100 ms as it became active, up to 100 ms as a swipe away began.
+  SwiftUI draws a `Canvas` again whenever anything in its environment changes, and whether the
+  app is active is in it: the waveform's two, 2,340 bars each, took the chip 68 ms a time
+  (62 draws, 3.8 s in all), and the compositor waited for them to show the app at all. So the
+  strip is a picture now, made by the processor (`WavePicture`): moving it costs nothing, and
+  a file being read, which had the bars drawn anew up to 30 times a second at that price, only
+  fills pixels. Against the old drawing it differs in 51 of 262,908 pixels, at the ends of
+  bars. **What reads `scenePhase` is worked out again at each change of it**, so only a
+  modifier does (`Phases`); it had been the whole screen. And whether the folders are being
+  looked through (at every return) is published only while there is no file. A second trace of
+  his phone (45 s, 5 times in and out): **no draw of Totems' own on the graphics chip** and 8
+  hitches, 3 of them on coming on (83, 17 and 17 ms, the 83 a frame of iOS's own that took the
+  chip 39 ms) and none on leaving: from some 265 ms of standing still a visit to 23. The
+  others: 100 ms as `≡` was opened for the first time, 33 ms after a stop of 505 ms as
+  Spectrum was, and three of one or two frames. (The stop: the analyser's `Canvas` is the
+  first of a run now, and iOS readies the graphics chip for it there and then, which it
+  used to do as the app was opened. To be mended.)
 - **The list stays where it is when it is only read again.** While files come in (a sync, a
   cable copy) or a playlist changes, the same search is asked again, several times a second.
   It is then asked for as many rows as the list has (`search(_:again:)`; it was 500, and a
@@ -235,8 +268,8 @@ peaks in it.
   once and was not asked again, which is what puts the length right ("One length for a file").
   Now a length from the player that is not the one read has the waveform asked for once more.
   "No preview" is asked again once a second (the core tries a file again when its time has
-  come). What the engine says is wrong (`totems_error`) leaves the status line when it is
-  no longer so; it stayed until another row was touched, over the counts and a sync's Stop.
+  come). What the engine says is wrong (`totems_error`) goes when it is no longer so; it stayed
+  until another row was touched, over a sync's Stop.
 - **The phone keeps no finer peaks** (`Waves::wanting(_, Want { fine: false, power: true })`
   in `ios/ffi`): its strip never zooms, and the 64 waves kept held 34 MB of them (67 at
   most; the core's figures, e405375).
@@ -481,7 +514,7 @@ peaks in it.
   The phone's screens are as mocked up: a row "Sync with PC…" under the playlists, a panel in
   the pop-outs' style, the code in six boxes, what a sync would do before it runs ("9 new · 212
   MB · 3 to remove", and each playlist of the phone's that the PC's replaces), then the panel
-  goes and the status line tells it ("Getting 4 of 9 · 96 of 212 MB", Stop; "Synced · 9 new · 3
+  goes and the name's line tells it ("Getting 4 of 9 · 96 of 212 MB", Stop; "Synced · 9 new · 3
   removed"). The PC is the hub: nothing is chosen on the phone.
   - **Finding and pairing.** The network is touched only once that row is: iOS asks about the
     local network when sync is asked for, not at launch. `NWBrowser` finds `_totems._tcp`; a
@@ -577,8 +610,7 @@ peaks in it.
     managed to play back a track", to the PC's session). Not read off the phone: how many of
     the stand-in's five files it removed. From the Mac only Bonjour was checked (the PC's
     name, port, `v=1`, id): the Mac's shell is kept off the local network by macOS.
-  - **Known, not changed** (from a reading of the code, 2026-12-26; Liam's to decide):
-    the phone on its side has room for four rows and none with the keyboard up;
+  - **Known, not changed** (from a reading of the code, 2026-12-26):
     another PC's code is asked for only after the old PC has been let go (`change(to:)`), so a
     wrong tap on a PC in the list unpairs the phone; and the phone cannot tell the PC from a
     machine that answers in its place ("Home networks only", below).
@@ -604,7 +636,7 @@ Found on 2026-12-25, on a Mac and in the iPhone simulator (iOS 26.5); what has r
 since is said where it was checked.
 Not checked: whether a cable copy (Finder, Apple Devices) keeps the Unicode form of a name with
 accents; if it doesn't, a playlist's line no longer finds that file.
-The UI tests (`ios/TotemsProofUITests`: search and transport, Autoplay Next also from the home
+The UI tests (`ios/TotemsProofUITests`: search and transport, the keys on the keyboard's edge and the screen upright with the phone on its side, Autoplay Next also from the home
 screen, playlists with Loop Playlist and Shuffle Playlist, ticking several files, the list
 scrolling, a playlist's order (the `#` column, a row dragged up and down, by name), a long playlist crossed in one drag if 30 files and a playlist of them are in `tmp/Long/Documents`, names too long for a row if such files are in `tmp/Names/Documents`, a long MP3, the waveform's height, a library of 5,000 files if one is in `tmp/Big/Documents`, the app left and come back to while a file plays, the section above the waveform (one or the other, its height, a 440 Hz tone called out as A-4 over the curve), Album Artwork if a FLAC with a 300 × 200 picture and one without are in `tmp/Covers/Documents` (shown whole, gone on the file without, back again), a tree written by `export::run`, changing to another PC if two serve (`TEST_RUNNER_SYNC_PC`, `_SYNC_OTHER`, `_SYNC_OTHER_CODE`), pairing and a whole sync with a PC if one serves and
 `TEST_RUNNER_SYNC_CODE` gives its code, with `TEST_RUNNER_SYNC_SLOW=1` also progress and Stop, with `TEST_RUNNER_SYNC_NOT_READY=1` a PC that answers 503, with `TEST_RUNNER_SYNC_BACK=1` one that goes and comes back; the stand-in must be named MacTest, or as `TEST_RUNNER_SYNC_PC` says: a test types its code into no other PC, since one typed it into the real one) run in a folder and with

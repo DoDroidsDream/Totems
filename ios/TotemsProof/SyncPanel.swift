@@ -4,7 +4,7 @@ import SwiftUI
 /// the first time, and from then on what it would send.
 struct SyncPanel: View {
     @ObservedObject var sync: Sync
-    /// A sync has been started: the panel goes, the status line shows it.
+    /// A sync has been started: the panel goes, the name's line shows it.
     var started: () -> Void = {}
     @State private var code = ""
     /// "Type an address…" once it has become an entry box.

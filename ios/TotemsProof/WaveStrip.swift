@@ -1,3 +1,4 @@
+import CoreGraphics
 import SwiftUI
 
 /// The waveform strip: the whole file, purple turning grey as it plays, a
@@ -37,15 +38,16 @@ struct WaveStrip: View {
     var body: some View {
         GeometryReader { geo in
             let width = max(geo.size.width, 1)
+            let high = Int((geo.size.height * scale).rounded())
             let (columns, s) = (feed.columns, engine.status)
             ZStack(alignment: .topLeading) {
                 // What is still to come, whole; over it what has played, as
                 // far as the playhead. Neither is drawn again as it moves.
-                WaveColumns(wave: columns.wave, loud: columns.loud, filled: columns.filled, peak: Pal.wavePeak, inner: Pal.waveLoud, scale: scale)
+                WaveColumns(columns: columns, high: high, tones: .toCome, scale: scale)
                     .equatable()
                 // Not stopped; the mark not while loading, nor once the sound has ended.
                 Played(playhead: engine.playhead, columns: columns, live: engine.current != nil && s.state != 0,
-                       marked: s.state != 3 && s.loading == 0, length: engine.length, finger: finger, width: width, scale: scale)
+                       marked: s.state != 3 && s.loading == 0, length: engine.length, finger: finger, width: width, high: high, scale: scale)
                 if columns.failed {
                     Text("No preview")
                         .font(.system(size: 12))
@@ -103,16 +105,18 @@ private struct Played: View {
     let length: Double
     let finger: CGFloat?
     let width: CGFloat
+    let high: Int
     let scale: CGFloat
 
     var body: some View {
         let x = place
         ZStack(alignment: .topLeading) {
-            WaveColumns(wave: columns.wave, loud: columns.loud, filled: columns.filled, peak: Pal.wavePlayedPeak, inner: Pal.wavePlayedLoud, scale: scale)
-                .equatable()
-                .frame(width: width)
-                .frame(width: x ?? 0, alignment: .leading)
-                .clipped()
+            if let x {
+                WaveColumns(columns: columns, high: high, tones: .played, scale: scale)
+                    .equatable()
+                    .frame(width: x, alignment: .leading)
+                    .clipped()
+            }
             if let x, marked {
                 PlayMark(scale: scale)
                     .equatable()
@@ -140,65 +144,145 @@ private struct PlayMark: View, Equatable {
     let scale: CGFloat
 
     var body: some View {
-        Canvas { context, size in
-            let (px, x) = (1 / scale, Self.lead)
-            context.fill(Path(CGRect(x: x, y: 0, width: px, height: size.height)), with: .color(Pal.playhead))
-            // The crown, flush under the strip's top line. [Liam, 2026-12-26]
-            // White like the line, "with a very thin black outline like it
-            // has now" (it was the desktop's orange). A small play mark, a tenth smaller than the square it was
-            // (6 points), with its back on the playhead: it never leaves
-            // the line. The square was kept whole inside the strip, so at
-            // the file's start and end it stood beside the line ("gets
-            // pushed"); the mark runs out over the strip's right edge
-            // instead, in the last 5 points.
-            let side: CGFloat = 5.4
-            var crown = Path()
-            crown.move(to: CGPoint(x: x, y: 0))
-            crown.addLine(to: CGPoint(x: x + side, y: side / 2))
-            crown.addLine(to: CGPoint(x: x, y: side))
-            crown.closeSubpath()
-            context.stroke(crown, with: .color(Pal.line), style: StrokeStyle(lineWidth: 2 * px, lineJoin: .miter))
-            context.fill(crown, with: .color(Pal.playhead))
+        ZStack(alignment: .topLeading) {
+            Pal.playhead
+                .frame(width: 1 / scale)
+                .offset(x: Self.lead)
+            if let crown = Self.crown(scale) {
+                Image(decorative: crown, scale: scale)
+            }
         }
+        .frame(maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    /// The crown, flush under the strip's top line. [Liam, 2026-12-26]
+    /// White like the line, "with a very thin black outline like it has
+    /// now" (it was the desktop's orange). A small play mark, a tenth
+    /// smaller than the square it was (6 points), with its back on the
+    /// playhead: it never leaves the line. The square was kept whole inside
+    /// the strip, so at the file's start and end it stood beside the line
+    /// ("gets pushed"); the mark runs out over the strip's right edge
+    /// instead, in the last 5 points.
+    private static func crown(_ scale: CGFloat) -> CGImage? {
+        let (side, px, x): (CGFloat, CGFloat, CGFloat) = (5.4, 1 / scale, lead)
+        let (wide, high) = (Int((width * scale).rounded(.up)), Int(((side + 1) * scale).rounded(.up)))
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let c = CGContext(data: nil, width: wide, height: high, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) else { return nil }
+        // From the top down, in points.
+        c.translateBy(x: 0, y: CGFloat(high))
+        c.scaleBy(x: scale, y: -scale)
+        let shape = CGMutablePath()
+        shape.addLines(between: [CGPoint(x: x, y: 0), CGPoint(x: x + side, y: side / 2), CGPoint(x: x, y: side)])
+        shape.closeSubpath()
+        c.addPath(shape)
+        c.setStrokeColor(gray: 0, alpha: 1)
+        c.setLineWidth(2 * px)
+        c.setLineJoin(.miter)
+        c.strokePath()
+        c.addPath(shape)
+        c.setFillColor(gray: 1, alpha: 1)
+        c.fillPath()
+        return c.makeImage()
     }
 }
 
 /// The file's columns in one pair of tones: the peaks, and inside them the
-/// loudness. [Liam, 2026-12-26: "sluggish"] A view of its own that is
-/// equal to itself until the columns change, so that the 2,340 bars of a
-/// phone's strip are drawn when the file is read and not 30 times a second
-/// as it plays: the playhead's move only uncovers more of the played tones.
+/// loudness. A view of its own that is equal to itself until the columns
+/// change, so that the 2,340 bars of a phone's strip are drawn when the
+/// file is read and not as it plays: the playhead's move only uncovers more
+/// of the played tones.
+///
+/// [Liam, 2026-12-27: "There is still an awkward lag when entering or
+/// exiting the app ... I feel like it hasn't improved at all", and "no
+/// progress on the waveform drawing speed as well"] A picture, worked out
+/// by the processor. It was a `Canvas`, and a trace of his phone showed
+/// what that did: a Canvas is drawn again whenever anything in its
+/// environment changes, and the app's coming to the front, being active
+/// and being left are such changes; and the paths of 2,340 bars took the
+/// phone's graphics chip 70 ms, twice (what is to come and what has
+/// played). The whole screen, iOS's own animation with it, waited for
+/// that: 0.1 s at each of the three. A picture is made once and shown.
 struct WaveColumns: View, Equatable {
-    let wave: [Float]
-    let loud: [Float]
-    let filled: Int
-    let peak: Color
-    let inner: Color
+    let columns: WaveFeed.Columns
+    /// The strip's height in pixels.
+    let high: Int
+    let tones: WavePicture.Tones
     let scale: CGFloat
 
     var body: some View {
-        Canvas { context, size in
-            let px = 1 / scale
-            let (mid, half) = (size.height / 2, size.height / 2 - 4)
-            /// From `lo` to `hi` (1 is the strip's full height), on whole pixels.
-            func column(_ x: CGFloat, _ lo: CGFloat, _ hi: CGFloat) -> CGRect {
-                let y0 = ((mid - hi * half) * scale).rounded() / scale
-                let y1 = max(((mid - lo * half) * scale).rounded() / scale, y0 + px)
-                return CGRect(x: x, y: y0, width: px, height: y1 - y0)
-            }
-            var (peaks, inners) = (Path(), Path())
-            // A column a pixel; the loudness of each beside its peaks.
-            for x in 0..<min(filled, wave.count / 2, loud.count) {
-                let (lo, hi) = (CGFloat(wave[x * 2]), CGFloat(wave[x * 2 + 1]))
-                peaks.addRect(column(CGFloat(x) * px, lo, hi))
-                // The loudness never stands out of the peaks.
-                let level = min(CGFloat(loud[x]) * WaveLook.loudGain, hi, -lo)
-                if level > 0 {
-                    inners.addRect(column(CGFloat(x) * px, -level, level))
-                }
-            }
-            context.fill(peaks, with: .color(peak))
-            context.fill(inners, with: .color(inner))
+        if let picture = WavePicture.make(columns, high: high, tones: tones, scale: scale) {
+            Image(decorative: picture, scale: scale)
         }
+    }
+}
+
+/// The strip's pixels.
+enum WavePicture {
+    /// 0xRRGGBB each: the strip's ground, the peaks, the loudness in them.
+    struct Tones: Equatable {
+        let ground: UInt32
+        let peak: UInt32
+        let loud: UInt32
+
+        static let toCome = Tones(ground: Pal.bgHex, peak: Pal.wavePeakHex, loud: Pal.waveLoudHex)
+        static let played = Tones(ground: Pal.bgHex, peak: Pal.wavePlayedPeakHex, loud: Pal.wavePlayedLoudHex)
+    }
+
+    /// The columns read so far, a pixel wide each, as high as the strip;
+    /// nil with none. Row by row, each pixel one of the three tones.
+    static func make(_ columns: WaveFeed.Columns, high: Int, tones: Tones, scale: CGFloat) -> CGImage? {
+        let wide = min(columns.wave.count / 2, columns.loud.count)
+        let filled = min(columns.filled, wide)
+        guard filled > 0, high > 0, high < 8192 else { return nil }
+        let mid = Float(high) / 2
+        let half = mid - Float(4 * scale)
+        // Each column's peaks and loudness: the first row, and how many. The
+        // ones not read yet have none.
+        var (peakFrom, peakRows) = ([Int32](repeating: 0, count: wide), [UInt32](repeating: 0, count: wide))
+        var (loudFrom, loudRows) = (peakFrom, peakRows)
+        for x in 0..<filled {
+            // (Within the strip whatever a file holds: a float file can go
+            // past full level, and a number too big for a row stops the app.)
+            func within(_ v: Float) -> Float { v > -1 ? (v < 1 ? v : 1) : -1 }
+            let (lo, hi) = (within(columns.wave[x * 2]), within(columns.wave[x * 2 + 1]))
+            // (Never thinner than a pixel: silence is a line.)
+            func rows(_ lo: Float, _ hi: Float) -> (Int32, UInt32) {
+                let from = Int32((mid - hi * half).rounded())
+                return (from, UInt32(max(Int32((mid - lo * half).rounded()) - from, 1)))
+            }
+            (peakFrom[x], peakRows[x]) = rows(lo, hi)
+            // The loudness never stands out of the peaks.
+            let level = min(columns.loud[x] * Float(WaveLook.loudGain), hi, -lo)
+            if level > 0 {
+                (loudFrom[x], loudRows[x]) = rows(-level, level)
+            }
+        }
+        let bytes = wide * high * 4
+        guard let memory = malloc(bytes) else { return nil }
+        let pixels = memory.assumingMemoryBound(to: UInt32.self)
+        let (ground, peak, loud) = (tones.ground | 0xFF00_0000, tones.peak | 0xFF00_0000, tones.loud | 0xFF00_0000)
+        peakFrom.withUnsafeBufferPointer { pf in peakRows.withUnsafeBufferPointer { pn in
+            loudFrom.withUnsafeBufferPointer { lf in loudRows.withUnsafeBufferPointer { ln in
+                for y in 0..<Int32(high) {
+                    let row = pixels + Int(y) * wide
+                    for x in 0..<wide {
+                        // (One comparison for "from ... and within": below it, the difference is a huge number.)
+                        let inPeak = UInt32(bitPattern: y &- pf[x]) < pn[x]
+                        let inLoud = UInt32(bitPattern: y &- lf[x]) < ln[x]
+                        let under = inPeak ? peak : ground
+                        row[x] = inLoud ? loud : under
+                    }
+                }
+            } }
+        } }
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let provider = CGDataProvider(dataInfo: nil, data: memory, size: bytes, releaseData: { _, data, _ in free(UnsafeMutableRawPointer(mutating: data)) }) else {
+            free(memory)
+            return nil
+        }
+        return CGImage(width: wide, height: high, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: wide * 4, space: space,
+                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+                       provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
     }
 }
