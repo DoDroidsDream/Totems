@@ -161,6 +161,8 @@ pub struct Player {
     /// The chosen device couldn't be opened (unplugged): playing through the
     /// system default until it's back.
     pub on_fallback: bool,
+    /// The output was put to rest (`rest_output`) and not woken since.
+    resting: bool,
 }
 
 type Opened = Result<(cpal::Stream, Output, bool), String>;
@@ -272,6 +274,7 @@ impl Player {
             device,
             opening: Some(opening),
             on_fallback: false,
+            resting: false,
         }
     }
 
@@ -296,6 +299,7 @@ impl Player {
         self.shared.stream_id.fetch_add(1, SeqCst);
         self.shared.dead.store(false, SeqCst);
         self.on_fallback = false;
+        self.resting = false; // a new stream runs
         let got = build_output(self.shared.clone(), self.device.as_deref());
         self.opened(got);
     }
@@ -366,7 +370,9 @@ impl Player {
         if self.opening.as_ref().is_some_and(|rx| !rx.is_empty()) {
             self.finish_opening();
         }
-        if self.stream.is_none() || !self.shared.dead.load(SeqCst) {
+        // Not while it rests: an open starts the output, which is what the
+        // rest was to prevent. The next play opens a dead one.
+        if self.stream.is_none() || self.resting || !self.shared.dead.load(SeqCst) {
             return;
         }
         // A device that keeps failing is retried once a second, not per frame.
@@ -377,8 +383,8 @@ impl Player {
         self.reopen();
     }
 
-    /// Start the output again if the system stopped it without a word. An
-    /// iPhone does: when another app takes the audio session whole (an
+    /// Start the output again: after `rest_output`, or if the system stopped
+    /// it without a word. An iPhone does: when another app takes the audio session whole (an
     /// interruption: a dictation keyboard, a call), cpal stops the audio
     /// unit, and starts it again only if the system later says the
     /// interruption has ended and playback may resume. When that never comes
@@ -396,10 +402,45 @@ impl Player {
         if self.opening.as_ref().is_some_and(|rx| !rx.is_empty()) {
             self.finish_opening();
         }
-        match &self.stream {
-            Some(stream) => stream.play().map_err(|e| e.to_string()),
-            None => Ok(()),
+        if let Some(stream) = &self.stream {
+            stream.play().map_err(|e| e.to_string())?;
         }
+        self.resting = false;
+        Ok(())
+    }
+
+    /// Stop the output while nothing plays, so that the system has its audio
+    /// back. On an iPhone a running audio unit holds the app's audio session,
+    /// playing or silent, and another app that wants the microphone waits for
+    /// it: a dictation keyboard listened 1.03 to 1.30 s after it was asked
+    /// with Totems' session active, 0.20 to 0.23 s without (the phone app's
+    /// log against Liam's recordings, 2026-12-26). The phone app calls this
+    /// when nothing has played for a few seconds, and then lets its session
+    /// go. The desktop never does: its stream runs from start to exit, so
+    /// that a sound starts with no wait.
+    ///
+    /// The stream is kept, and `wake_output` starts it again. Until then it
+    /// plays nothing, and the player starts nothing by itself: a sound asked
+    /// for without a wake says Playing with a still playhead, and an output
+    /// that dies while it rests is not opened again by `poll` (an open starts
+    /// a unit, and on a phone that takes the session back from whoever has
+    /// it), only by the next play. So the caller wakes it before it asks for
+    /// sound, once its session is active.
+    ///
+    /// Err, and nothing is rested, while a sound is playing or about to.
+    /// With no output there is nothing to rest.
+    pub fn rest_output(&mut self) -> Result<(), String> {
+        if self.opening.as_ref().is_some_and(|rx| !rx.is_empty()) {
+            self.finish_opening();
+        }
+        if self.state() == State::Playing {
+            return Err("A sound is playing".into());
+        }
+        if let Some(stream) = &self.stream {
+            stream.pause().map_err(|e| e.to_string())?;
+            self.resting = true;
+        }
+        Ok(())
     }
 
     fn ensure_output(&mut self) {
@@ -2162,6 +2203,73 @@ mod tests {
         let _ = std::fs::remove_file(&p);
     }
 
+    /// A rested output plays nothing and is not opened again behind the
+    /// caller's back; `wake_output` starts it from the same spot. A sound
+    /// that plays can't be rested. Skipped without a sound card.
+    #[test]
+    fn a_rested_output_plays_nothing_until_it_is_woken() {
+        let p = tmp("rest-output.wav");
+        write_wav(&p, 48000, &tone(48000, 8.0, 440.0));
+        let mut player = Player::new(Arc::new(|| {}), None);
+        if player.device_error.is_some() {
+            return;
+        }
+        player.set_volume_db(MIN_DB);
+        player.play(p.clone(), 1.0);
+        // Asked for and not yet heard, then heard: refused, and it plays on.
+        assert!(player.rest_output().is_err(), "rested a sound about to play");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(player.rest_output().is_err(), "rested a playing sound");
+        assert!(!player.resting);
+        let before = player.position();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(player.position() > before + 0.1, "a refused rest stopped the sound");
+
+        // Paused: it rests. (WASAPI stops on the stream's own thread.)
+        player.toggle_pause();
+        std::thread::sleep(Duration::from_millis(100));
+        player.rest_output().unwrap();
+        assert!(player.resting);
+        std::thread::sleep(Duration::from_millis(300));
+        let at = player.position();
+        // Asked to go on without a wake: nothing plays.
+        player.toggle_pause();
+        assert_eq!(player.state(), State::Playing);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(player.position(), at, "a rested output played");
+        // It dies meanwhile (headphones gone): not opened again while it rests.
+        let id = player.shared.stream_id.load(SeqCst);
+        player.shared.dead.store(true, SeqCst);
+        player.poll();
+        assert_eq!(player.shared.stream_id.load(SeqCst), id, "opened again while resting");
+        assert!(player.resting);
+        player.shared.dead.store(false, SeqCst);
+
+        // Woken: on from the same spot.
+        player.wake_output().unwrap();
+        assert!(!player.resting);
+        std::thread::sleep(Duration::from_millis(500));
+        let woken = player.position();
+        assert!(woken > at + 0.25 && woken < at + 0.75, "plays on from the same spot: {at} then {woken}");
+        // Awake, a dead output is opened again as it always was.
+        player.shared.dead.store(true, SeqCst);
+        player.poll();
+        assert_eq!(player.shared.stream_id.load(SeqCst), id + 1);
+
+        // Nothing loaded: it rests too. Dead by the time a sound is asked
+        // for, that play opens a new one, and a new one runs.
+        let mut player = Player::new(Arc::new(|| {}), None);
+        player.set_volume_db(MIN_DB);
+        player.rest_output().unwrap();
+        assert!(player.resting);
+        player.shared.dead.store(true, SeqCst);
+        player.play(p.clone(), 1.0);
+        assert!(!player.resting && !player.shared.dead.load(SeqCst));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(player.position() > 1.2, "the new output plays: {}", player.position());
+        let _ = std::fs::remove_file(&p);
+    }
+
     /// B32: a device lost while paused dropped the sound but kept the
     /// pause: Space then showed ▶ with a frozen playhead and no sound.
     #[test]
@@ -2688,6 +2796,7 @@ mod tests {
             reopened_at: Some(std::time::Instant::now()),
             device: None,
             on_fallback: false,
+            resting: false,
         };
         // A 0.5–1.0 s selection was looping and had reached 0.8 s.
         let was = Current { generation: 1, path: path.clone(), requested_pos: 0.5, load_gen: 1, end: Some(1.0), range_start: Some(0.5) };

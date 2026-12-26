@@ -756,6 +756,21 @@ plays what is there; it is past the end only when the seek fails.
   opened again, since an open would take the session back from the app that has it. Seen on
   a phone on 2026-12-26 after interruptions that ended with the word to resume (same place);
   one that is not given back has not been seen.
+- **An output at rest:** [Liam, 2026-12-26, to the Mac session: "It should let go of audio
+  when it isn't playing anything."] On an iPhone a running audio unit holds the app's audio
+  session, playing or silent, and another app that wants the microphone waits for it: a
+  dictation keyboard listened 1.03 to 1.30 s after it was asked with Totems' session active,
+  0.20 to 0.23 s without (the phone app's log against his recordings). `Player::rest_output`
+  stops the stream we hold (cpal's `Stream::pause`) and keeps it; `wake_output` starts it
+  again. It refuses while a sound plays or is about to. While it rests the player starts
+  nothing by itself: a sound asked for without a wake says Playing with a still playhead, and
+  `poll` does not open a dead output again (headphones that drop out reach a paused stream as
+  an error too, and an open would start a unit and take the session back); the next play
+  opens a dead one, and an open ends the rest. The phone app rests when nothing has played
+  for a few seconds and wakes before anything it starts. The desktop never rests: its stream
+  runs from start to exit and plays silence, so that a sound starts with no wait (the
+  no-handshake switch above is untouched). Tested on a real output on Windows; on a phone it
+  is the Mac session's to see.
 - **At start-up** the output opens on a thread of its own (`Player::start`), so the first frame
   doesn't wait for it. `Player::poll` takes it in; a sound asked for sooner waits for it
   (`ensure_output`), and no second open starts meanwhile (`finish_opening`).
