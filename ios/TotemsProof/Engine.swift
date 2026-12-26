@@ -174,6 +174,9 @@ final class Engine: ObservableObject {
     /// When the waveform was first asked for; -1: asked for again, not timed.
     private var waveFrom = 0.0
     private var waveAsked = 0.0
+    private var reasks = 0
+    /// Two lengths no further apart than this are one (seconds).
+    private static let sameLength = 0.0005
     /// The selected file's folder, by its name: the lock screen's second line.
     private var by = ""
     /// What the engine last said was wrong, if `message` is that.
@@ -335,13 +338,21 @@ final class Engine: ObservableObject {
         if s.selection != old.selection {
             readTicked()
         }
-        if s.duration > 0, s.duration != length {
+        if s.state != old.state || s.loading != old.loading {
+            reasks = 0
+        }
+        // (The same length is not the same number: the player's is the
+        // header's, the waveform's is frames by rate, and for one MP3 the
+        // two were 0.1 ns apart for good.)
+        if s.duration > 0, abs(s.duration - length) > Self.sameLength {
             length = s.duration
             // The player has another length than the one read: it has
             // loaded the file again (played again) and says what the
             // header says, which for an MP3 without a table is a guess.
-            // Asked for once more, the waveform has it put right.
-            if waveDone {
+            // Asked for once more, the waveform has it put right. Not
+            // without end, should the two never agree.
+            if waveDone, reasks < 3 {
+                reasks += 1
                 (waveDone, waveFrom) = (false, -1)
             }
         }
@@ -402,7 +413,7 @@ final class Engine: ObservableObject {
         guard let hit, hit != current else { return }
         strip.columns = WaveFeed.Columns()
         length = 0
-        (current, waveDone, waveFrom) = (hit, false, 0)
+        (current, waveDone, waveFrom, reasks) = (hit, false, 0, 0)
         by = (hit.folder as NSString).lastPathComponent
         message = ""
         readArtwork()
@@ -490,7 +501,7 @@ final class Engine: ObservableObject {
             }
             waveFrom = 0
         }
-        if w.duration > 0, w.duration != length {
+        if w.duration > 0, abs(w.duration - length) > Self.sameLength {
             length = w.duration
         }
     }
