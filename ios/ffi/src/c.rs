@@ -14,6 +14,16 @@ pub unsafe extern "C" fn totems_start(root: *const c_char) -> *mut Totems {
 }
 
 /// # Safety
+/// `root` is a NUL-terminated string or NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn totems_start_resting(root: *const c_char) -> *mut Totems {
+    match text(root) {
+        Some(r) => Box::into_raw(Box::new(start_with(Path::new(&r), true))),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// # Safety
 /// `t` came from `totems_start` and isn't used again.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn totems_free(t: *mut Totems) {

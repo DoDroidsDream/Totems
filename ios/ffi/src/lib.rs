@@ -216,11 +216,17 @@ fn fmt_int(n: usize) -> String {
 }
 
 pub fn start(root: &Path) -> Totems {
+    start_with(root, false)
+}
+
+/// `resting`: the output is at rest from the start (`Player::start_resting`),
+/// as after `rest_output`: it takes no audio session until it is woken.
+pub fn start_with(root: &Path, resting: bool) -> Totems {
     let since = SystemTime::now();
     let quiet: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
     let dir = root.join("Playlists");
     let mut inner = Inner {
-        player: Player::start(quiet.clone(), None),
+        player: if resting { Player::start_resting(quiet.clone(), None) } else { Player::start(quiet.clone(), None) },
         query: String::new(),
         index: None,
         rows: Vec::new(),

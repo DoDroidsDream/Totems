@@ -369,7 +369,14 @@ peaks in it.
   Stop end a hold. **Not seen on a phone yet**: the simulator has no other app to take the
   audio.
   **The audio is let go while nothing plays** [Liam, 2026-12-26: "It should let go of audio
-  when it isn't playing anything"; the figures that led to it are below]. `Engine.rest`: once
+  when it isn't playing anything"; the figures that led to it are below]. **From the start,
+  too:** the app opens with its output at rest (`totems_start_resting`, the core's
+  `Player::start_resting`, `a08530e`) and its session not active, and takes the audio at the
+  first thing played; it used to take it on opening, from whatever was playing, for the 5 s
+  until the rest. In the simulator the UI suite plays from that rest in every test. **Not
+  heard on a phone: whether another app's music now plays on when Totems is opened** (the
+  output's unit is still made at launch, only not started; if making it alone stops the
+  music, the core makes it at the first wake instead). `Engine.rest`: once
   nothing has played for 5 s in front (`restAfter`) or 0.5 s in the background, not under a
   finger on the waveform and not while a file is held, the core's output is stopped
   (`totems_output_rest`, `Player::rest_output`, `5543926`) and the session made inactive,
@@ -567,8 +574,10 @@ settings of their own: `xcodebuild test -project ios/TotemsProof.xcodeproj -sche
 - **Paths are compared as on Windows** (`playlist::key`: case folded). An iPhone's disk tells
   `Kick.wav` from `kick.wav`; a playlist can't hold both.
 - **The core builds for `aarch64-apple-ios` and `-sim` as it is.**
-- **cpal never sets up the audio session.** The app must set the category (`.playback`) and
-  activate it before `Player::start`, or the mute switch silences Totems.
+- **cpal never sets up the audio session.** The app must set the category (`.playback`), or
+  the mute switch silences Totems, and make the session active before the output runs: before
+  `Player::start`, or, as the phone does, before the first `wake_output` after
+  `Player::start_resting`.
 - **Something must call `Player::poll`**: a route change (headphones out) kills the stream, and
   only `poll` opens it again.
 - **The core's watcher (`notify`'s kqueue on iOS) holds every file and folder open**, one

@@ -1001,6 +1001,48 @@ fn the_output_is_woken_through_the_c_interface() {
     done(&dir, t);
 }
 
+/// An engine started at rest plays nothing until it is woken: a file asked
+/// for says it plays and stands still; woken, it plays from its start.
+#[test]
+fn at_rest_from_the_start_through_the_c_interface() {
+    let dir: PathBuf = std::env::temp_dir().join(format!("totems-ffi-resting-{}", std::process::id())).join("Documents");
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    assert_eq!(unsafe { totems_seed_demo(c(dir.to_str().unwrap()).as_ptr()) }, 4);
+    let t = unsafe { totems_start_resting(c(dir.to_str().unwrap()).as_ptr()) };
+    wait("the index", Duration::from_secs(10), || {
+        let st = poll(t);
+        st.scanning == 0 && st.files == 4 && st.playlists_ready == 1
+    });
+    let sound = {
+        let mut g = unsafe { &*t }.lock();
+        g.player.finish_opening();
+        g.player.set_volume_db(-40.0);
+        g.player.device_error.is_none()
+    };
+    let (seq, _, names) = search(t, "sweep");
+    assert_eq!(names, ["Sweep Up.wav"]);
+    assert_eq!(unsafe { totems_play(t, seq, 0) }, 1);
+    if sound {
+        // 0.4 s of a sound 2 s long: nothing of it has gone by.
+        let until = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < until {
+            let st = poll(t);
+            assert!(st.position < 0.01 && st.state != 3, "it played at rest: {} s, state {}", st.position, st.state);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(unsafe { totems_output_wake(t) }, 1);
+        wait("the sweep to play once woken", Duration::from_secs(5), || {
+            let st = poll(t);
+            st.state == 1 && st.loading == 0 && st.position > 0.1
+        });
+        assert!(poll(t).position < 1.5, "it did not start from its start");
+    } else {
+        eprintln!("no audio output: a start at rest not checked");
+    }
+    assert!(unsafe { totems_start_resting(std::ptr::null()) }.is_null(), "no folder");
+    done(&dir, t);
+}
+
 /// The output is put to rest and woken again through the C interface, and
 /// a file plays after it as before.
 #[test]

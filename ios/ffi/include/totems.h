@@ -33,6 +33,11 @@ typedef struct {
 // never does): nothing watches the files, the folders' dates are looked at
 // twice a second.
 Totems *totems_start(const char *root);
+// As totems_start, with the output at rest from the start, as after
+// totems_output_rest: on an iPhone the app that opens takes the audio from
+// no other until it plays. totems_output_wake before the first sound, with
+// the session active; a file played without it says it plays and stands still.
+Totems *totems_start_resting(const char *root);
 // 0: the app is no longer in front, and nothing is looked at; 1: it is
 // again, and the folders are looked at at once. In front at the start.
 void totems_front(Totems *t, int32_t on);

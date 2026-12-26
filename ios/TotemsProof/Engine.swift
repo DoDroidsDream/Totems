@@ -236,17 +236,24 @@ final class Engine: ObservableObject {
         (rootPath, rootName) = (root.path, root.lastPathComponent)
         #if os(iOS)
         // cpal opens the output but never sets the session up: without this
-        // the mute switch silences playback.
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback)
-        try? session.setActive(true)
+        // the mute switch silences playback. The category only: the session
+        // is made active when something is played (`startOutput`), and the
+        // engine's output starts at rest. [Liam, 2026-12-26: "It should let
+        // go of audio when it isn't playing anything."] Opening the app took
+        // the audio from whatever was playing, for the 5 s until the rest.
+        try? AVAudioSession.sharedInstance().setCategory(.playback)
+        taken = true
         #endif
         try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let listed = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
         if listed.isEmpty {
             _ = totems_seed_demo(root.path)
         }
+        #if os(iOS)
+        core = totems_start_resting(root.path)!
+        #else
         core = totems_start(root.path)!
+        #endif
         // If the app ever stops answering, tmp/totems-stall.txt says what
         // the engine was doing.
         totems_watch(core, FileManager.default.temporaryDirectory.appendingPathComponent("totems-stall.txt").path)
