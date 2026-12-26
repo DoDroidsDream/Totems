@@ -107,14 +107,16 @@ peaks in it.
   searches go in together, in the order ticked (the desktop: list order). While any is ticked
   nothing moves on when a file ends, as on the desktop with several rows selected.
 - **The screen:** search box with a `pl:` button (File › Playlists as a pop-out: a touch searches
-  one); the list. [Liam, 2026-12-26, approved on his phone] As on the desktop, the search box's
-  left and right sides go on down as two black lines one pixel wide (the style guide's columns L
-  and A, 12 points in), from under the gap below the box to the waveform's top line; names and
-  folders stay between them, 6 points in, and a selected row is lit between them. Outside is the
-  frame's grey with no line across it: the gutter on the left holds the playing marker, the tick
+  one); the list. [Liam, 2026-12-26, approved on his phone] As on the desktop, the list stands
+  between the search box's left and right sides (the style guide's columns L and A, 12 points
+  in), from under the gap below the box to the waveform's top line; names and folders stay
+  between them, 6 points in, and a selected row is lit between them ("always keep this
+  positioning the same"). The two sides were first drawn down as black lines one pixel wide; he
+  had the lines taken out and the positions kept, so the edge is only the list's grey against
+  the frame's. Outside is the frame's grey with no line across it: the gutter on the left holds the playing marker, the tick
   boxes (10 points there) and a playlist's numbers. The section above the waveform and the
   waveform itself still run from screen edge to screen edge. A name too long for its row has no
-  three dots: it is drawn whole as far as 6 points before the right line and fades out over its
+  three dots: it is drawn whole as far as 6 points before the list's right side and fades out over its
   last 24 points; the folder under it fades at the right too, never at the left. `≡` › File
   Path, ticked at first and kept between runs: unticked, a row is its name alone, in line with
   its number, and 36 points high instead of 44 (his figure, after 28 and 32);
@@ -167,7 +169,7 @@ peaks in it.
   (`totems_playlist_order`). Under `#` every row says its place in its playlist, from 1, in
   either order (the third field of a row's line; with several playlists in view, its place in the
   first that holds it; the desktop has no such column). The number stands in the grey gutter
-  left of the list's left line, where the playing marker and the tick boxes are, in 9-point
+  left of the list's left side, where the playing marker and the tick boxes are, in 9-point
   digits (made smaller still for a playlist of a hundred or more: the gutter is 12 points and
   no wider), and the file that plays shows the marker in its place. [Liam, 2026-12-26, on his
   phone] It was a column of its own three times, each "too wide" (26 points, 28, then 20 with a
@@ -188,7 +190,7 @@ peaks in it.
     recording of the simulator's screen (`testPlaylistOrder`, each frame's four rows read back):
     before, one frame of the old order at a drop; after, none at any of three drops.
   - **A drop shows where.** [Liam, 2026-12-26] The row put down "should very, very, very subtly
-    flash blue": Totems' blue at 16 % over it, between the two lines, fading evenly to nothing
+    flash blue": Totems' blue at 16 % over it, between the list's two sides, fading evenly to nothing
     in 0.8 s (`Landed`). Measured the same way: the row is 45,61,73 in the first frame after a
     drop and the list's 43,43,43 again about 0.75 s later, at each of three drops.
   - The press is UIKit's `UILongPressGestureRecognizer` on the rows as a whole

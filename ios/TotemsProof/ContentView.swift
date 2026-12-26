@@ -128,11 +128,12 @@ struct ContentView: View {
     var body: some View {
         VStack(spacing: 0) {
             searchBox
-            // [Liam, 2026-12-26] As on the desktop: the search box's left
-            // and right sides go on down as two black lines (its columns L
-            // and A), from here under the gap below the box to the
-            // waveform, and the names and folders stay between them. No
-            // line crosses the grey outside them.
+            // [Liam, 2026-12-26] As on the desktop, the names and folders
+            // stay between the search box's left and right sides (its
+            // columns L and A), "always": the list's own grey stands
+            // between them and the frame's grey outside. The two black
+            // lines that were drawn down them he had taken out again; no
+            // line crosses the grey outside.
             line.padding(.horizontal, wavePad)
             if engine.inPlaylist {
                 orderHeader
@@ -210,24 +211,13 @@ struct ContentView: View {
         .padding(.vertical, 6)
     }
 
-    /// One of the two lines the list stands between: the search box's left
-    /// side (column L) or its right side (column A), in the same pixel
-    /// column as that side.
-    private func side(_ edge: Alignment) -> some View {
-        Pal.line
-            .frame(width: 1 / scale)
-            .padding(edge == .leading ? .leading : .trailing, wavePad)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: edge)
-            .allowsHitTesting(false)
-    }
-
     /// A row's height. [Liam, 2026-12-26] With File Path unticked a row is
     /// its name alone and stands close round it.
     private var rowHeight: CGFloat {
         engine.showPath ? 44 : 36
     }
 
-    /// From a side line to the text beside it.
+    /// From the list's side (the search box's) to the text beside it.
     private let namePad: CGFloat = 6
 
     /// [Liam, 2026-12-26] In a playlist view: what the list is in order of.
@@ -242,8 +232,6 @@ struct ContentView: View {
         }
         .frame(height: 30)
         .background(Pal.frame)
-        .overlay { side(.leading) }
-        .overlay { side(.trailing) }
     }
 
     private func orderKey(_ title: String, on: Bool, id: String, width: CGFloat?, before: CGFloat, _ action: @escaping () -> Void) -> some View {
@@ -361,9 +349,6 @@ struct ContentView: View {
                     withAnimation(.linear(duration: 0.12)) { proxy.scrollTo(row, anchor: edge) }
                 }
             }
-            // The two lines, over the rows and on down under the last one.
-            .overlay { side(.leading) }
-            .overlay { side(.trailing) }
             // A lifted row moves, not the list under it.
             .scrollDisabled(reorder.lift != nil)
             .scrollDismissesKeyboard(.immediately)
@@ -374,7 +359,7 @@ struct ContentView: View {
                     section(panel)
                 }
             }
-            // Under the last row: the list between the lines, the grey outside.
+            // Under the last row: the list between the search box's sides, the grey outside.
             .background(Pal.listBg.padding(.horizontal, wavePad))
             .background(Pal.frame)
             // The list follows the file that plays next. Not after a row was
@@ -422,7 +407,7 @@ struct ContentView: View {
                 .background(Pal.frame)
                 // The name, and under it the folder if File Path is ticked:
                 // without it the name stands in line with the number.
-                // Between the two lines, and lit between them: the ticked
+                // Between the search box's two sides, and lit between them: the ticked
                 // rows, or else the file last played; a lifted row too.
                 VStack(alignment: .leading, spacing: 1) {
                     fading(hit.name, size: 16, color: Pal.text)
