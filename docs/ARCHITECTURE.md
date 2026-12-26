@@ -125,7 +125,15 @@ peaks in it.
   boxes (10 points there) and a playlist's numbers. The section above the waveform and the
   waveform itself still run from screen edge to screen edge. A name too long for its row has no
   three dots: it is drawn whole as far as 6 points before the list's right side and fades out over its
-  last 24 points; the folder under it fades at the right too, never at the left. `≡` › File
+  last 24 points; the folder under it fades at the right too, never at the left. **The fade is
+  the row's own colour laid over the text's end, clear to solid, and not a mask**
+  (`fading(_:font:color:over:)`): [Liam, 2026-12-26, of entering and leaving the app: "a bit
+  jagged or sticky, kind of stuttery"] a mask is composited off screen in every frame in which
+  the system moves or scales the whole app, and there were two a row: a count of the layers
+  on a screen of 13 rows with folders gave 217 layers with 26 masks, and gives 139 with none
+  now; the list is the same picture to within 3 of 255 in one value. So no `.mask`, `.blur`
+  or `.shadow` on anything there is one of per row. A lifted row is see-through as one group
+  (`compositingGroup`), or the fade would show on it as a patch. `≡` › File
   Path, ticked at first and kept between runs: unticked, a row is its name alone, in line with
   its number, and 36 points high instead of 44 (his figure, after 28 and 32);
   the waveform strip (from screen edge to screen edge [Liam, 2026-12-26]; the playhead's crown is
@@ -157,6 +165,13 @@ peaks in it.
   to" or "Add 3 to", the playlists, "New…", "All N Results…", and in a playlist view Remove, Move
   Up, Move Down, Undo Remove); `≡` (the Playback menu's ticks, kept between runs); the status bar (counts,
   notices with Undo, and on the right the ticks that count for this list).
+- **The row of keys** is 52 points high [Liam, 2026-12-26: "slightly bigger vertically ... by
+  extending it downwards and pushing the file count number down a little bit"; it was 44]. The
+  8 points are taken from under the status line: the whole screen stands 8 points down into
+  the room the home bar has (`sink`; measured without a keyboard's share, so the keys do not
+  jump as one comes and goes; on a phone with no such room they come out of the list).
+  Nothing above the keys moves. **Not seen with a keyboard up**: the simulator's tests type
+  without one on the screen.
 - **What is worked out again as a file plays** [Liam, 2026-12-26, with a recording: the app
   "when entering and exiting, is also pretty laggy"; in the recording the screen stood still for
   100, 133 and 83 ms each time Totems came on]. `Engine` is the one object the whole screen

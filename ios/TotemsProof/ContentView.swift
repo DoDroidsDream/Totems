@@ -46,7 +46,19 @@ struct ContentView: View {
     private static let headingHeight: CGFloat = 40
     /// The heading and the search box under it.
     private let searchHeight: CGFloat = 50 + headingHeight
-    private let transportHeight: CGFloat = 44
+    /// [Liam, 2026-12-26] The row of keys "slightly bigger vertically ...
+    /// by extending it downwards and pushing the file count number down a
+    /// little bit": it was 44, and the 8 more are taken from under the
+    /// status line (`sink`), so that nothing above the keys moves.
+    private let transportHeight: CGFloat = 52
+    /// The room under the screen's safe area, where the home bar is (a
+    /// keyboard is not counted: the keys would jump as it came and went).
+    @State private var foot: CGFloat = 0
+    /// How far the status line stands down into that room; with none
+    /// there, the 8 points come out of the list.
+    private var sink: CGFloat {
+        min(8, foot)
+    }
     private let statusHeight: CGFloat = 22
 
     init(root: URL, settings: UserDefaults, suite: String?) {
@@ -163,6 +175,13 @@ struct ContentView: View {
                 .onChange(of: all.size.height) { room = all.size.height }
         })
         .overlay { popOuts }
+        .padding(.bottom, -sink)
+        // Outside the sinking, so that it measures the same whatever `sink` is.
+        .background(GeometryReader { all in
+            Color.clear
+                .onAppear { foot = all.safeAreaInsets.bottom }
+                .onChange(of: all.safeAreaInsets.bottom) { foot = all.safeAreaInsets.bottom }
+        }.ignoresSafeArea(.keyboard, edges: .bottom))
         .background(Pal.frame.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .onAppear {
@@ -352,7 +371,12 @@ struct ContentView: View {
                 if let lift = reorder.lift {
                     GeometryReader { all in
                         Floating(finger: reorder.finger, up: lift.grab + all.frame(in: .global).minY) {
+                            // The rows under a lifted one show through it:
+                            // through the whole of it alike (as one group,
+                            // or the fade at a name's end would show as a patch).
                             row(lift.row, lifted: true)
+                                .compositingGroup()
+                                .opacity(0.85)
                         }
                     }
                     .clipped()
@@ -399,6 +423,7 @@ struct ContentView: View {
     private func row(_ i: Int, lifted: Bool = false) -> some View {
         if i < engine.hits.count {
             let (hit, current, ticked) = (engine.hits[i], engine.isCurrent(i), engine.ticked.contains(i))
+            let ground = (engine.ticking ? ticked : current) || lifted ? Pal.sel : Pal.listBg
             HStack(spacing: 0) {
                 // The gutter, the grey left of the search box's left side,
                 // as on the desktop: the playing marker; while files are
@@ -432,14 +457,14 @@ struct ContentView: View {
                 // Between the search box's two sides, and lit between them: the ticked
                 // rows, or else the file last played; a lifted row too.
                 VStack(alignment: .leading, spacing: 1) {
-                    fading(hit.name, font: Face.name(18), color: Pal.text)
+                    fading(hit.name, font: Face.name(18), color: Pal.text, over: ground)
                     if engine.showPath {
-                        fading(place(hit.folder), font: .system(size: 12), color: Pal.dim)
+                        fading(place(hit.folder), font: .system(size: 12), color: Pal.dim, over: ground)
                     }
                 }
                 .padding(.horizontal, namePad)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                .background((engine.ticking ? ticked : current) || lifted ? Pal.sel : Pal.listBg)
+                .background(ground)
                 .overlay {
                     if let landed, landed.row == i, !lifted {
                         Landed().id(landed.move)
@@ -448,8 +473,6 @@ struct ContentView: View {
                 Pal.frame.frame(width: wavePad)
             }
             .frame(height: rowHeight)
-            // The rows under a lifted one show through it.
-            .opacity(lifted ? 0.85 : 1)
             .contentShape(Rectangle())
         }
     }
@@ -458,7 +481,15 @@ struct ContentView: View {
     /// that runs off the screen: a text too long for the row is drawn whole
     /// as far as the search box's right edge, fading out over its last 24
     /// points. Only ever at the right: a folder too long loses its end.
-    private func fading(_ text: String, font: Font, color: Color) -> some View {
+    ///
+    /// [Liam, 2026-12-26: "a bit jagged or sticky, kind of stuttery when
+    /// entering or exiting"] The fade is the row's own colour (`ground`)
+    /// laid over the text's end, clear to solid: the same picture as a
+    /// mask that lets the text go, which it was. A mask is worked out
+    /// again by the phone for every frame in which the app is moved or
+    /// scaled as a whole, and there were two a row (26 on a screen of 13
+    /// rows with their folders): as the app came on or went.
+    private func fading(_ text: String, font: Font, color: Color, over ground: Color) -> some View {
         Text(text)
             .font(font)
             .foregroundColor(color)
@@ -466,10 +497,11 @@ struct ContentView: View {
             .fixedSize(horizontal: true, vertical: false)
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             .clipped()
-            .mask(HStack(spacing: 0) {
-                Color.black
-                LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing).frame(width: 24)
-            })
+            .overlay(alignment: .trailing) {
+                LinearGradient(colors: [ground.opacity(0), ground], startPoint: .leading, endPoint: .trailing)
+                    .frame(width: 24)
+                    .allowsHitTesting(false)
+            }
     }
 
     private var transport: some View {
