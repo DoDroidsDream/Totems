@@ -678,7 +678,9 @@ settings of their own: `xcodebuild test -project ios/TotemsProof.xcodeproj -sche
   and dropping a query recurse per level on the search thread's 2 MiB stack.
 - The search prefilter scans `lower` with `memmem` over 16k-entry chunks in parallel, then
   evaluates the full AST on candidates. It looks for the longest required name word, or a
-  wildcard term's longest literal (`*_0123.wav` → `_0123.wav`).
+  wildcard term's longest literal (`*_0123.wav` → `_0123.wav`). A word with an apostrophe is
+  looked for in each way of writing it (`query::word`), and by its longest part without one
+  (`don`) here.
 - A path term (one with a `\`, `path:`, Match Path) is asked of each folder once (`folder_hits`),
   then only of the names: a match can only run on into a name from the folder's last `/`. The
   first 32 path terms of a query get such a table; the rest are looked for in whole paths.
@@ -792,18 +794,34 @@ settings of their own: `xcodebuild test -project ios/TotemsProof.xcodeproj -sche
 - **A file that was never read is never written over.** The `playlists` thread knows the files it
   has read or written (`Files::known`); a save to any other file that exists is refused
   (`Done::Exists`), and that file is read and shown instead.
+  Each is known with the print of what it said (`fnv64` of its bytes): one that says something
+  else by the time it is saved was changed by another program or by a sync, and is refused the
+  same way. The print is of the bytes, not the date, so a sync client that writes the same file
+  again refuses nothing. A phone's sync writes playlists too: both hold `playlist::writing`
+  from the look to the end of the write. (Another program's change between those two can still
+  be lost.)
+  What a share that drops out calls a failed save can have been done: if our own text is there, the
+  file is still ours.
   A read counts only once the UI has taken it in (`Io::accept`): a reload the UI dropped as stale
-  (`pl_edits`) grants nothing and is asked for again.
+  (`pl_edits`) grants nothing and is asked for again. Two reads can be under way at once, and a
+  save go through between them: each read has its number (`Files::loads`), and says nothing of a
+  file written after it.
   A file that couldn't be read and has no copy in memory is not known either (`Seen::forget`), and
   one that couldn't be made out stays so through a read that failed. If the folder goes while
   playlists are in memory, all of them are saved again, so one edit can't leave a folder of one.
+- **A name is one playlist** (`name_key`: case and the ending don't count). Of `Kicks.m3u8`,
+  `kicks.m3u8` (two files on an iPhone's disk) and `Kicks.m3u` the app shows one, the first by
+  file name (`Playlists::tidy`), so none is made beside another: a save to a file that isn't there is
+  refused if one of its name is (`spelled_otherwise`: a sync has just brought it), and a sync
+  leaves one file (`phone::found`, "Phone Sync").
 - **Nothing is edited until the folder has been read** (`App::pl_read`, `playlists_ready`), at
   start-up and after the folder is changed.
 - **What can't be read stays as it is in memory:** one file (`Playlists::keep`) or the whole folder
   (`Done::NotLoaded`). A folder that isn't there counts as empty only if there is nothing in memory
   and its parent exists (an unplugged drive is a failed read, not an empty folder).
 - **A failed save is kept by the thread** and tried again every 2 s, before a reload and at exit;
-  until it succeeds a reload returns the unsaved text, not the file. At exit `on_exit` waits for
+  until it succeeds a reload returns the unsaved text, not the file, unless another program has
+  changed the file meanwhile: then the edit goes, with a notice, and the file is shown. At exit `on_exit` waits for
   the queue, 3 s at most.
 - **The desktop writes full paths** (`Io::save`). `Io::save_relative` writes a file in the
   playlists' folder, or in the folder that one is in, from there (`../Kicks/a.wav`), which
@@ -1021,10 +1039,12 @@ His three decisions (2026-12-26), each a test in `sync/phone.rs`:
 - **Only what sync itself wrote is ever removed from a phone.** `phone::Kept` is that list: a
   text file of the app's own, a line added as each file is placed (before the rename, so a crash
   can't leave a file no sync ever removes). A file that was on the phone already (cable, the
-  Files app) is never put in it, even when the PC offers the same file.
+  Files app) is never put in it, even when the PC offers the same file. One exception: a
+  playlist by the name of one of the PC's is that playlist, whoever made it, and is left as one
+  file (`found`, below). The sounds it named stay.
 - **The PC's playlists win**, and the phone says so before it runs (`Todo::replaced`,
-  `dropped_changed`). A playlist made on the phone is never touched. Nothing goes from the phone
-  to the PC. `Todo::nothing` is true only when a sync would change no file, no playlist and
+  `dropped_changed`). A playlist made on the phone is never touched, unless the PC has one of
+  its name: then the PC's wins, as above. Nothing goes from the phone to the PC. `Todo::nothing` is true only when a sync would change no file, no playlist and
   nothing in `Kept` (the phone's Sync button goes by it): a playlist whose order alone changed
   on the PC is in `Todo::written`.
 - **But a playlist's order is the phone's to change** (`phone::fate`).
@@ -1035,9 +1055,10 @@ His three decisions (2026-12-26), each a test in `sync/phone.rs`:
   - One the phone has put in another order keeps it. The files the PC took out go; the ones it
     added come at the end, in the PC's order. The PC putting its own list in another order
     changes nothing on the phone, and nothing is written (`Todo::nothing` stays true).
-  - Which files are in it stays the PC's to say: a file put in on the phone comes out and one
-    taken out comes back, at the end. Those two are what `Todo::replaced` names now; a change of
-    order alone never is.
+  - Which files are in it stays the PC's to say: a file put in on the phone comes out, one
+    taken out comes back, at the end, and so does a playlist deleted there (with the Files app).
+    Those are what `Todo::replaced` names, with a playlist that is several files (below); a
+    change of order alone never is.
   - Put back in the PC's order by hand, it follows the PC again (`Todo::adopted`, if the PC's
     order had changed meanwhile).
   - The PC taking its tick away takes the playlist off the phone, in whatever order it was
@@ -1050,10 +1071,9 @@ His three decisions (2026-12-26), each a test in `sync/phone.rs`:
     PC's change if that list says so, else the phone's. A `Kept` written before 2026-12-26 has
     fingerprints alone: the order is kept all the same, and until the first sync writes the
     lists down, any file that comes or goes is named as replaced.
-  - Limits: a file named twice keeps both lines only while the PC names it twice. A file that
-    changed on the PC in a folder the PC also respelled loses its place (it is a new file to the
-    phone: at the end). A sync killed between its moves and its end, after a respelling, puts
-    such a playlist back in the PC's order.
+  - Limits: a file named twice keeps both lines only while the PC names it twice. Where a sync is
+    killed as `finish` writes the playlists (milliseconds) and the PC then changes one of them,
+    what the first sync wrote in it is taken for a change made on the phone, and named.
 - Synced sounds are left out of the phone's iCloud backup, playlists stay in it (`ios/`).
 
 The protocol, version 1 (**change neither side alone**; `sync/round_trip_tests.rs` runs both
@@ -1092,7 +1112,13 @@ What must stay true:
   unplugged), there are no playlists in memory, and an empty manifest is the PC's word that
   nothing is ticked: the phone would show every synced file as one to remove, and a tap on
   Sync would remove them. Found by reading on 2026-12-26 (the Mac session's sweep); before,
-  the server answered with an empty manifest from its first moment. A folder that is not
+  the server answered with an empty manifest from its first moment. One ticked playlist whose
+  file can't be read (`App::pl_lost`: a sync client has it open, or a save to it was refused
+  and it isn't read again yet) holds the offer back the same way, since a manifest without it
+  says it was un-ticked; the folder is looked in again every second (`LOOK_AGAIN`) until it can be read or its
+  tick is cleared, also while the window is minimised (`App::logic`). The window names the file
+  where it counts the others, and has a row for it, with no number, to clear the tick by; the app
+  itself has no such playlist, and without the row nothing but the file ended it. A folder that is not
   there, on a drive that is, has no playlists and is an empty manifest, as it should be.
 - **A place the PC names is a place in the phone's tree, or it is refused** (`phone::parts`,
   `name_ok`): no `..`, nothing in `Playlists`, and no control character. A line end in a name
@@ -1121,6 +1147,27 @@ What must stay true:
   spells another way can't take its new file with it; a file whose place changed by case alone
   is moved, not fetched again. Playlists come last and name only files that are there, also
   after a sync that was stopped.
+- **A sync undoes nothing on the phone that the plan didn't name.** The phone stays in use while
+  one runs, so `finish` reads each playlist again: one changed since the plan, in a way this sync
+  would undo, stays as it is (`Sync::leave`), and the next plan names it (`replaced`,
+  `dropped_changed`). A file whose folder the PC respelled is the same file in a playlist,
+  however its line spells it (`phone::Places`; an Undo on the phone puts an old line back). Taken
+  for two, one taken out on the phone came back unsaid.
+  `phone_model_tests.rs` holds this against random histories of a PC and a phone, the phone
+  edited at any moment of a sync; `SYNC_MODEL_SEEDS=1500` tries 3,000 of them (2.5 minutes in a
+  debug build).
+- **The phone's files of one name are one playlist, the PC's if it has one of that name**
+  (`phone::found`, by `playlist::name_key`: `Kicks.m3u8` or `Kicks.m3u` for the PC's `kicks`). The
+  plan reads the one the app shows. `finish` gives it the PC's spelling and removes the others,
+  which the plan has named (`replaced`); one that has come since stays till the next. So a
+  playlist the PC renames from `kicks` to `Kicks` keeps the order it was given on the phone: it
+  was taken for a new one.
+- **A moved file is listed before it is moved** (`Sync::clear`), like a fetched one before it is
+  there (`place`): a sync killed in between leaves no file that no later sync removes.
+- Limit: accents. A folder whose name the PC has in the other Unicode form by now (composed or
+  decomposed: `é` as one character or two) is another folder here and the same one to an
+  iPhone's disk. The sync that sees it first removes its files, and the next one fetches them.
+  Read in the code by the Mac session (2026-12-27), not seen.
 - **`place` refuses a file that isn't the size the manifest says** (changed on the PC meanwhile,
   or cut short): it is fetched again next time.
 - **Nothing on the UI thread.** `App::pump_sync` looks at one setting a frame while Phone Sync
@@ -1249,7 +1296,8 @@ has been new audio since the last one.
 - **Repaints only while something moves:** `Spectrum::show` returns true while a sound plays or
   the curve, the peak line or a trace is still falling (about 2 s at most), and only then is the
   next frame asked for, 12 ms on. Paused or stopped, it comes to rest at zero repaints. Minimised,
-  no frame is drawn, so it does no work; only `App::logic` runs, for the player.
+  no frame is drawn, so it does no work; only `App::logic` runs, for the player (and for a
+  playlist file that Phone Sync waits for).
 - **A sample that is no number** (NaN or infinite, from a broken float file) is read as 0 by
   `Tap::latest`, on the UI thread. One in an FFT makes all of it NaN: the curve fell to nothing
   for 170 ms.

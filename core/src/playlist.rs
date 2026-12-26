@@ -13,9 +13,10 @@
 //! never written over (`Io`).
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
-use std::collections::HashSet;
+use crate::sync::fnv64;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -53,8 +54,13 @@ pub fn clean_name(s: &str) -> String {
 
 /// Playlists are called the same if this is the same: case and spaces at
 /// the ends don't count (`Kicks .m3u8` is `pl:kicks`).
-fn name_key(name: &str) -> String {
+pub fn name_key(name: &str) -> String {
     crate::index::lower(name.trim())
+}
+
+/// Whether a file in the playlists' folder is a playlist, by its name.
+pub(crate) fn is_list(file: &Path) -> bool {
+    file.extension().is_some_and(|e| e.eq_ignore_ascii_case("m3u8") || e.eq_ignore_ascii_case("m3u"))
 }
 
 /// The paths in an M3U / M3U8 file: comments (`#…`) and blank lines
@@ -119,9 +125,9 @@ pub fn to_m3u_relative(paths: &[PathBuf], dir: &Path) -> String {
 
 const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
 
-/// A playlist file's text, and whether all of it could be read: UTF-8,
-/// UTF-16 with its mark (Notepad's "Unicode"), or (an old `.m3u`) the
-/// Windows ANSI code page.
+/// A playlist file's text without its mark, and whether all of it could be
+/// read: UTF-8, UTF-16 with its mark (Notepad's "Unicode"), or (an old
+/// `.m3u`) the Windows ANSI code page.
 fn decode(bytes: &[u8]) -> (String, bool) {
     let units = |two: fn([u8; 2]) -> u16| {
         let units: Vec<u16> = bytes[2..].chunks_exact(2).map(|b| two([b[0], b[1]])).collect();
@@ -136,7 +142,7 @@ fn decode(bytes: &[u8]) -> (String, bool) {
     if bytes.starts_with(&[0xfe, 0xff]) {
         return units(u16::from_be_bytes);
     }
-    match std::str::from_utf8(bytes) {
+    match std::str::from_utf8(bytes.strip_prefix(UTF8_BOM).unwrap_or(bytes)) {
         Ok(text) => (text.to_string(), true),
         Err(_) => ansi::decode(bytes),
     }
@@ -225,7 +231,10 @@ pub struct Loaded {
 #[derive(Debug, Default)]
 pub struct Seen {
     dir: PathBuf,
-    read: Vec<PathBuf>,
+    /// Which of the thread's reads this was (`Files::loads`).
+    load: u64,
+    /// Each with the print of what it said (`fnv64`).
+    read: Vec<(PathBuf, u64)>,
     /// There, but not read: as before.
     unread: Vec<PathBuf>,
     /// Files with something in them that couldn't be made out: shown, but
@@ -236,7 +245,7 @@ pub struct Seen {
 impl Seen {
     /// `dir` with no playlist in it that the UI shows.
     pub fn nothing(dir: PathBuf) -> Seen {
-        Seen { dir, ..Default::default() }
+        Seen { dir, load: u64::MAX, ..Default::default() }
     }
 
     /// Files that couldn't be read and that the UI has no copy of either
@@ -250,10 +259,10 @@ impl Playlists {
     /// Every `.m3u8` / `.m3u` in `dir`. An error: the folder can't be read.
     pub fn load(dir: &Path) -> std::io::Result<Loaded> {
         let (mut lists, mut unread, mut unclear) = (Vec::new(), Vec::new(), Vec::new());
+        let mut prints = HashMap::new();
         for e in std::fs::read_dir(dir)? {
             let file = e?.path();
-            let ext = file.extension().and_then(|x| x.to_str()).unwrap_or("").to_ascii_lowercase();
-            if ext != "m3u8" && ext != "m3u" {
+            if !is_list(&file) {
                 continue;
             }
             match std::fs::read(&file) {
@@ -262,16 +271,18 @@ impl Playlists {
                     if !whole {
                         unclear.push(file.clone());
                     }
+                    prints.insert(file.clone(), fnv64(&bytes));
                     lists.push(Playlist::new(file, parse_m3u(&text, dir)));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {} // just deleted
+                Err(_) if file.is_dir() => {}                            // a folder called so
                 Err(_) => unread.push(file),
             }
         }
         let mut pls = Playlists { dir: dir.to_path_buf(), lists };
         pls.tidy();
-        let read = pls.lists.iter().map(|l| l.file.clone()).collect();
-        let seen = Seen { dir: dir.to_path_buf(), read, unread: unread.clone(), unclear };
+        let read = pls.lists.iter().map(|l| (l.file.clone(), prints[&l.file])).collect();
+        let seen = Seen { dir: dir.to_path_buf(), load: 0, read, unread: unread.clone(), unclear };
         Ok(Loaded { pls, unread, seen })
     }
 
@@ -302,6 +313,13 @@ impl Playlists {
                 None => true,
             })
             .collect()
+    }
+
+    /// Whether the playlist `file` would be is shown from another file, one
+    /// that goes before it (`tidy`): nobody sees this one, read or not.
+    pub fn hides(&self, file: &Path) -> bool {
+        let name = name_key(&file.file_stem().unwrap_or_default().to_string_lossy());
+        self.lists.iter().any(|l| name_key(&l.name) == name && l.file.as_path() < file)
     }
 
     fn sort(&mut self) {
@@ -409,7 +427,9 @@ impl Playlist {
     /// Undo [`Playlist::remove_all`]: each path back where it was, in one
     /// pass. One that is in the list again by now stays where it is.
     pub fn put_back(&mut self, gone: Vec<(usize, PathBuf)>) {
-        let mut have: std::collections::HashSet<String> = self.paths.iter().map(|p| key(p)).collect();
+        // As it is now, without what this puts back: a file that was in the
+        // list twice comes back twice.
+        let have: std::collections::HashSet<String> = self.paths.iter().map(|p| key(p)).collect();
         let mut old = std::mem::take(&mut self.paths).into_iter();
         let mut out = Vec::with_capacity(old.len() + gone.len());
         for (k, (at, p)) in gone.into_iter().enumerate() {
@@ -417,7 +437,7 @@ impl Playlist {
                 let Some(o) = old.next() else { break };
                 out.push(o);
             }
-            if have.insert(key(&p)) {
+            if !have.contains(&key(&p)) {
                 out.push(p);
             }
         }
@@ -450,10 +470,10 @@ pub fn shuffled_row(row: Option<usize>, len: usize, looping: bool, played: impl 
 }
 
 /// The search for playlists `names`: `pl:A;B `, quoted if a name has a
-/// space or search syntax in it.
+/// space or search syntax in it (which curly quotes are).
 pub fn playlist_query(names: &[&str]) -> String {
     let body = names.join(";");
-    if body.contains(|c: char| c.is_whitespace() || "|<>!\"".contains(c)) {
+    if body.contains(|c: char| c.is_whitespace() || "|<>!\"\u{201c}\u{201d}\u{201e}".contains(c)) {
         format!("pl:\"{body}\" ")
     } else {
         format!("pl:{body} ")
@@ -477,9 +497,18 @@ pub enum Done {
     NotLoaded(u64, std::io::Error),
     /// Not saved, for now: it's tried again.
     Failed(String),
-    /// Not saved: the file there already is one we never read, or not all of
-    /// it (the words for that).
+    /// Not saved: the file there is one we never read, or not all of it, or
+    /// was changed since, or the playlist is there in another spelling (the
+    /// words for that).
     Exists(PathBuf, &'static str),
+}
+
+/// Held from the look at a playlist file to the end of its write. On a phone
+/// two hands write them, the `playlists` thread and the end of a sync
+/// (`sync::phone`): neither writes over what the other has just written.
+pub(crate) fn writing() -> MutexGuard<'static, ()> {
+    static WRITING: Mutex<()> = Mutex::new(());
+    WRITING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// How long until a failed save is tried again.
@@ -494,10 +523,15 @@ pub struct Io {
 /// The thread's own state.
 #[derive(Default)]
 struct Files {
-    /// The files a save may replace: written here, or read and shown.
-    known: HashSet<PathBuf>,
-    /// Those of them written since the last load, which can't have seen them.
-    written: Vec<PathBuf>,
+    /// The files a save may replace: written here, or read and shown. Each
+    /// with the print of what it said then (`fnv64`): one that says
+    /// something else by now was changed by another hand, and isn't replaced.
+    known: HashMap<PathBuf, u64>,
+    /// How often a folder has been read.
+    loads: u64,
+    /// The files written here, each with `loads` as it was then: the reads up
+    /// to that one saw it as it was before. More than one can be under way.
+    written: HashMap<PathBuf, u64>,
     /// The ones it mayn't after all (`Seen::unclear`).
     unclear: HashSet<PathBuf>,
     /// Saves that failed: the newest text of each file.
@@ -506,12 +540,13 @@ struct Files {
 
 impl Files {
     fn load(&mut self, dir: PathBuf, tag: u64) -> Done {
-        self.written.clear();
-        let Loaded { mut pls, unread, seen } = match Playlists::load(&dir) {
+        self.loads += 1;
+        let Loaded { mut pls, unread, mut seen } = match Playlists::load(&dir) {
             Ok(l) => l,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && could_be_made(&dir) => return Done::NoFolder(tag),
             Err(e) => return Done::NotLoaded(tag, e),
         };
+        seen.load = self.loads;
         // What isn't on the disk yet is newer than what is.
         for (file, text) in self.unsaved.iter().filter(|(f, _)| f.parent() == Some(&dir)) {
             pls.put(Playlist::new(file.clone(), parse_m3u(text, &dir)));
@@ -521,27 +556,57 @@ impl Files {
 
     /// The UI shows these files now, and none in `dir` it didn't see there.
     fn accept(&mut self, seen: Seen) {
-        self.known.retain(|f| f.parent() != Some(&seen.dir) || seen.unread.contains(f));
+        // Not as that read saw them: what was written since, and what is
+        // still to be written. Those stay known as they were, or not known.
+        self.written.retain(|_, loads| *loads >= seen.load);
+        let ours = self.written.keys().chain(self.unsaved.iter().map(|(f, _)| f));
+        let ours: Vec<(PathBuf, Option<u64>)> = ours.map(|f| (f.clone(), self.known.get(f).copied())).collect();
+        self.known.retain(|f, _| f.parent() != Some(&seen.dir) || seen.unread.contains(f));
         self.known.extend(seen.read);
-        self.known.extend(self.written.iter().cloned());
+        for (file, print) in ours {
+            match print {
+                Some(print) => self.known.insert(file, print),
+                None => self.known.remove(&file),
+            };
+        }
         // One that couldn't be read this time is no clearer than it was.
         self.unclear.retain(|f| seen.unread.contains(f));
         self.unclear.extend(seen.unclear);
     }
 
     fn save(&mut self, file: PathBuf, text: String) -> Option<Done> {
-        self.unsaved.retain(|(f, _)| *f != file);
+        let _writing = writing();
+        // The text of a save before this one that failed.
+        let before = self.unsaved.iter().position(|(f, _)| *f == file).map(|i| self.unsaved.remove(i).1);
         let saved = match file.try_exists() {
             Ok(true) if self.unclear.contains(&file) => return Some(Done::Exists(file, "has characters that can't be read")),
-            Ok(true) if !self.known.contains(&file) => return Some(Done::Exists(file, "is already there")),
-            // Nobody can tell what is there: not now.
-            Err(e) if !self.known.contains(&file) => Err(e),
-            _ => write_atomic(&file, &text),
+            Ok(true) => match (self.known.get(&file), std::fs::read(&file)) {
+                (None, _) => return Some(Done::Exists(file, "is already there")),
+                (Some(&was), Ok(now)) => {
+                    let print = fnv64(&now);
+                    // A share that drops out can call a save failed that was
+                    // done: then what is there is ours.
+                    let ours = || Some(decode(&now).0).is_some_and(|now| now == text || before.is_some_and(|b| now == b));
+                    if print != was && !ours() {
+                        // By another program, or by a sync that ended before
+                        // the folder was read again.
+                        return Some(Done::Exists(file, "was changed meanwhile"));
+                    }
+                    self.known.insert(file.clone(), print);
+                    write_atomic(&file, &text)
+                }
+                // Nobody can tell what is there: not now.
+                (_, Err(e)) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => write_atomic(&file, &text),
+            },
+            Ok(false) if spelled_otherwise(&file) => return Some(Done::Exists(file, "is already there")),
+            Ok(false) => write_atomic(&file, &text),
+            Err(e) => Err(e),
         };
         match saved {
-            Ok(()) => {
-                self.written.push(file.clone());
-                self.known.insert(file);
+            Ok(print) => {
+                self.written.insert(file.clone(), self.loads);
+                self.known.insert(file, print);
                 None
             }
             Err(e) => {
@@ -631,6 +696,17 @@ impl Io {
     }
 }
 
+/// Whether there is a file that is the same playlist as `file`, which isn't
+/// there, but for its case or its ending: `kicks.m3u8` beside `Kicks.m3u8`
+/// (two files on an iPhone's disk), or `Kicks.m3u`. A sync or another program
+/// has brought it since the folder was read. With both there, `tidy` would
+/// hide one.
+fn spelled_otherwise(file: &Path) -> bool {
+    let key = |f: &Path| name_key(&f.file_stem().unwrap_or_default().to_string_lossy());
+    let beside = file.parent().and_then(|dir| std::fs::read_dir(dir).ok()).into_iter().flatten().flatten();
+    beside.filter(|f| f.file_type().is_ok_and(|t| !t.is_dir())).map(|f| f.path()).any(|f| is_list(&f) && key(&f) == key(file))
+}
+
 /// Whether a folder that isn't there just hasn't been made yet: the one it
 /// would be in is there. If that is missing too, a drive may be unplugged.
 fn could_be_made(dir: &Path) -> bool {
@@ -642,17 +718,18 @@ fn could_be_made(dir: &Path) -> bool {
 
 /// Write via a temp file and a rename, so a crash or a full disk never
 /// leaves half a playlist.
-fn write_atomic(file: &Path, text: &str) -> std::io::Result<()> {
+fn write_atomic(file: &Path, text: &str) -> std::io::Result<u64> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let mut tmp = file.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
-    let old = std::fs::read(file).unwrap_or_default();
-    std::fs::write(&tmp, encode(text, &old)).and_then(|()| std::fs::rename(&tmp, file)).inspect_err(|_| {
+    let bytes = encode(text, &std::fs::read(file).unwrap_or_default());
+    let done = std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, file)).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
-    })
+    });
+    done.map(|()| fnv64(&bytes))
 }
 
 #[cfg(test)]
@@ -759,6 +836,12 @@ mod tests {
             l.put_back(gone);
             assert_eq!(l.paths, whole, "{pick:?}");
         }
+        // A file that is in the list twice comes back twice, each in its place.
+        let twice = vec![p(0), p(1), p(0), p(2), p(3)];
+        let mut l = Playlist { paths: twice.clone(), ..Default::default() };
+        let gone = l.remove_all(&[p(0), p(2)]);
+        l.put_back(gone);
+        assert_eq!(l.paths, twice);
         // Added again since, or the list shorter: no doubles, nothing lost.
         let mut l = Playlist { paths: whole.clone(), ..Default::default() };
         let gone = l.remove_all(&[p(2), p(6)]);
@@ -859,6 +942,80 @@ mod tests {
         assert!(pls.keep(&had, unread).is_empty());
         assert_eq!(pls, had);
         drop(lock);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Two reads can be under way at once (the window comes back to the front
+    /// and the Playlists window opens), and a save that had failed goes
+    /// through between them. The first one's answer said what was there
+    /// before it, and the next edit was refused as another program's.
+    #[test]
+    #[cfg(windows)]
+    fn a_read_from_before_a_save_says_nothing_of_the_file_it_wrote() {
+        let d = tmp_dir("two-reads");
+        let f = d.join("Mix.m3u8");
+        std::fs::write(&f, "/a.wav\n").unwrap();
+        let mut files = Files::default();
+        // As the thread does it.
+        let read = |files: &mut Files| {
+            assert!(files.retry(Some(&d)).is_empty());
+            let Done::Loaded(_, l) = files.load(d.clone(), 1) else { panic!("not loaded") };
+            l.seen
+        };
+        let seen = read(&mut files);
+        files.accept(seen);
+        let lock = hold(&f, 1); // it may be read, not replaced
+        assert!(matches!(files.save(f.clone(), "/a.wav\n/b.wav\n".into()), Some(Done::Failed(_))));
+        let first = read(&mut files);
+        drop(lock);
+        let second = read(&mut files);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "/a.wav\n/b.wav\n", "saved before the second read");
+        files.accept(first);
+        assert!(files.save(f.clone(), "/a.wav\n/b.wav\n/c.wav\n".into()).is_none());
+        files.accept(second);
+        assert!(files.save(f.clone(), "/c.wav\n".into()).is_none());
+        // What a read saw that came after is another's, if it isn't ours.
+        std::fs::write(&f, "/theirs.wav\n").unwrap();
+        assert!(matches!(files.save(f.clone(), "/d.wav\n".into()), Some(Done::Exists(..))));
+        let third = read(&mut files);
+        files.accept(third);
+        assert!(files.save(f.clone(), "/d.wav\n".into()).is_none());
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "/d.wav\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A share that drops out can say of a save that it failed when it was
+    /// done. What it wrote was then taken for another program's change: its
+    /// next try was refused, and so was an edit made meanwhile.
+    #[test]
+    #[cfg(windows)]
+    fn a_save_that_was_done_after_all_is_no_change_by_another() {
+        let d = tmp_dir("done-after-all");
+        let f = d.join("Mix.m3u8");
+        let failed = |files: &mut Files, text: &str| {
+            let lock = hold(&f, 1);
+            assert!(matches!(files.save(f.clone(), text.into()), Some(Done::Failed(_))));
+            drop(lock);
+        };
+        // Also one with a mark at its start, which a save leaves there.
+        for (edit, next_fails, mark) in [(false, false, ""), (true, false, ""), (true, true, ""), (false, false, "\u{feff}"), (true, true, "\u{feff}")] {
+            std::fs::write(&f, format!("{mark}/a.wav\n")).unwrap();
+            let mut files = Files::default();
+            let Done::Loaded(_, l) = files.load(d.clone(), 1) else { panic!("not loaded") };
+            files.accept(l.seen);
+            failed(&mut files, "/b.wav\n");
+            std::fs::write(&f, format!("{mark}/b.wav\n")).unwrap(); // it was done
+            if next_fails {
+                failed(&mut files, "/c.wav\n");
+            } else if edit {
+                assert!(files.save(f.clone(), "/c.wav\n".into()).is_none());
+            }
+            assert!(files.retry(None).is_empty() && files.unsaved.is_empty());
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), format!("{mark}{}", if edit { "/c.wav\n" } else { "/b.wav\n" }));
+            // Another's change is still another's.
+            std::fs::write(&f, "/theirs.wav\n").unwrap();
+            assert!(matches!(files.save(f.clone(), "/d.wav\n".into()), Some(Done::Exists(..))));
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1005,6 +1162,116 @@ mod tests {
             let text = "..\\sfx\\kick.wav\nD:\\x\\..\\y.wav\n";
             assert_eq!(keys(&parse_m3u(text, base)), keys(&[up.join("sfx").join("kick.wav"), PathBuf::from("D:\\y.wav")]));
         }
+    }
+
+    /// A playlist changed by another hand since it was read (another
+    /// program, or a sync on the phone) was written over by the next edit.
+    #[test]
+    fn a_file_changed_since_it_was_read_is_not_replaced() {
+        let d = tmp_dir("changed");
+        let f = d.join("Mix.m3u8");
+        std::fs::write(&f, "/a.wav\n").unwrap();
+        let mut files = Files::default();
+        let look = |files: &mut Files| match files.load(d.clone(), 1) {
+            Done::Loaded(_, l) => files.accept(l.seen),
+            _ => panic!("not loaded"),
+        };
+        look(&mut files);
+        // Our own saves, one after the other, and the same text written again
+        // (a sync client's copy: another date, nothing new in it).
+        for text in ["/a.wav\n/b.wav\n", "/a.wav\n/b.wav\n/c.wav\n"] {
+            assert!(files.save(f.clone(), text.into()).is_none());
+        }
+        let same = std::fs::read(&f).unwrap();
+        std::fs::write(&f, same).unwrap();
+        assert!(files.save(f.clone(), "/b.wav\n".into()).is_none());
+        // Changed: refused, and it stays as it is until it has been read.
+        std::fs::write(&f, "/theirs.wav\n").unwrap();
+        for _ in 0..2 {
+            assert!(matches!(files.save(f.clone(), "/ours.wav\n".into()), Some(Done::Exists(_, "was changed meanwhile"))));
+        }
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "/theirs.wav\n");
+        look(&mut files);
+        assert!(files.save(f.clone(), "/theirs.wav\n/ours.wav\n".into()).is_none());
+        // Gone: written anew, as before.
+        std::fs::remove_file(&f).unwrap();
+        assert!(files.save(f.clone(), "/a.wav\n".into()).is_none());
+        // A save that failed, and the file changed before it is tried again,
+        // also when the folder was read in between.
+        files.unsaved.push((f.clone(), "/late.wav\n".into()));
+        std::fs::write(&f, "/theirs.wav\n").unwrap();
+        look(&mut files);
+        assert!(matches!(files.retry(None).as_slice(), [Done::Exists(..)]));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "/theirs.wav\n");
+        // A new one whose save failed, and another hand's file of its name
+        // there since: a look at the folder doesn't make that one ours.
+        let new = d.join("New.m3u8");
+        files.unsaved.push((new.clone(), "/ours.wav\n".into()));
+        std::fs::write(&new, "/theirs.wav\n").unwrap();
+        look(&mut files);
+        assert!(matches!(files.retry(None).as_slice(), [Done::Exists(..)]));
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "/theirs.wav\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A sync that is writing playlists (on a phone) is waited for, and what
+    /// it wrote is seen.
+    #[test]
+    fn a_save_waits_for_a_sync_and_sees_what_it_wrote() {
+        let d = tmp_dir("waits");
+        let f = d.join("Mix.m3u8");
+        let mut files = Files::default();
+        assert!(files.save(f.clone(), "/a.wav\n".into()).is_none());
+        let sync = writing();
+        let save = std::thread::spawn({
+            let f = f.clone();
+            move || files.save(f, "/ours.wav\n".into())
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!save.is_finished());
+        std::fs::write(&f, "/the PC's.wav\n").unwrap();
+        drop(sync);
+        assert!(matches!(save.join().unwrap(), Some(Done::Exists(..))));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "/the PC's.wav\n");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The app adds to `Kicks`, which a sync has just called `kicks`, or makes
+    /// one that has just come: the two files were one playlist to it, and one
+    /// of them was never seen again.
+    #[test]
+    fn a_playlist_is_not_saved_beside_one_of_its_name() {
+        let d = tmp_dir("beside");
+        let apart = crate::sync::phone::tests::tells_case_apart(&d);
+        let mut files = Files::default();
+        let mut save = |name: &str| files.save(d.join(name), "/a.wav\n".into());
+        std::fs::write(d.join("Kicks.m3u"), "/theirs.wav\n").unwrap();
+        assert!(matches!(save("Kicks.m3u8"), Some(Done::Exists(..))) && matches!(save("kicks.m3u8"), Some(Done::Exists(..))));
+        assert!(!d.join("Kicks.m3u8").exists());
+        // Another name, and one of the program's own that was saved before.
+        assert!(save("Kicks 2.m3u8").is_none() && save("Mix.m3u8").is_none() && save("Mix.m3u8").is_none());
+        // Renamed since, by case alone. (One file, on a disk that ignores case.)
+        std::fs::rename(d.join("Mix.m3u8"), d.join("mix.m3u8")).unwrap();
+        assert_eq!(matches!(save("Mix.m3u8"), Some(Done::Exists(..))), apart);
+        // Deleted since: back it comes, as ever.
+        std::fs::remove_file(d.join("Kicks 2.m3u8")).unwrap();
+        assert!(save("Kicks 2.m3u8").is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// It can't be read, and isn't a playlist that couldn't be: the app said
+    /// so at every look.
+    #[test]
+    fn a_folder_called_like_a_playlist_is_none() {
+        let d = tmp_dir("folder");
+        std::fs::create_dir(d.join("Old.m3u8")).unwrap();
+        std::fs::write(d.join("Mix.m3u8"), "/a.wav\n").unwrap();
+        let l = Playlists::load(&d).unwrap();
+        assert_eq!((l.pls.lists.len(), l.unread), (1, vec![]));
+        // Nor does one keep a playlist of that name from being made.
+        std::fs::create_dir(d.join("Kicks.m3u")).unwrap();
+        assert!(Files::default().save(d.join("Kicks.m3u8"), "/a.wav\n".into()).is_none());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A read the UI dropped let its files be written over all the same.

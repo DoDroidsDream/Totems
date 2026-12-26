@@ -355,21 +355,23 @@ impl Default for Config {
 /// A transient status-bar message: errors stay 5 s in red, info 2 s in grey.
 struct Notice {
     text: String,
-    at: std::time::Instant,
+    /// When it was first drawn: one that comes while the window is minimised
+    /// waits for it.
+    shown: Option<std::time::Instant>,
     error: bool,
 }
 
 impl Notice {
     fn error(text: String) -> Self {
-        Self { text, at: std::time::Instant::now(), error: true }
+        Self { text, shown: None, error: true }
     }
     fn info(text: &str) -> Self {
-        Self { text: text.into(), at: std::time::Instant::now(), error: false }
+        Self { text: text.into(), shown: None, error: false }
     }
     /// Seconds left on screen, if any.
-    fn remaining(&self) -> Option<f32> {
+    fn remaining(&mut self) -> Option<f32> {
         let life = if self.error { 5.0 } else { 2.0 };
-        let left = life - self.at.elapsed().as_secs_f32();
+        let left = life - self.shown.get_or_insert_with(std::time::Instant::now).elapsed().as_secs_f32();
         (left > 0.0).then_some(left)
     }
 }
@@ -1030,6 +1032,11 @@ pub struct App {
     pl_edits: u64,
     /// `pl_edits` when the last reload was asked for.
     pl_asked: u64,
+    /// Playlist files that are there and in no list here: they couldn't be
+    /// read. And when the folder was last looked in with such a file in it;
+    /// None while it is looked in again for that alone (`pump_sync`).
+    pl_lost: Vec<PathBuf>,
+    pl_look: Option<std::time::Instant>,
     /// From the last search: playlist files not found, and the playlists
     /// its rows come from (what Delete and Alt+↑↓ edit).
     res_missing: usize,
@@ -1192,6 +1199,8 @@ impl App {
             pl_gen: 0,
             pl_edits: 0,
             pl_asked: 0,
+            pl_lost: Vec::new(),
+            pl_look: None,
             res_missing: 0,
             res_lists: Vec::new(),
             was_pl: false,
@@ -1499,27 +1508,39 @@ impl App {
     /// for: the edit is newer, and its save is queued behind the read.
     fn pump_playlists(&mut self) {
         use crate::playlist::{Done, Loaded};
+        // What Ctrl+P's menu has its highlight on.
+        let hot = self.pl_menu.as_ref().map(|m| self.pls.lists.get(m.hot).map(|l| l.name.clone()));
         while let Ok(done) = self.pl_io.rx.try_recv() {
+            let looked = matches!(done, Done::Loaded(..) | Done::NotLoaded(..) | Done::NoFolder(_));
             match done {
                 Done::Loaded(tag, Loaded { mut pls, unread, mut seen }) if tag == self.pl_edits => {
-                    let lost = pls.keep(&self.pls, unread);
+                    let mut lost = pls.keep(&self.pls, unread);
                     seen.forget(&lost);
                     self.pl_io.accept(seen);
-                    if let Some(f) = lost.first() {
+                    lost.retain(|f| !pls.hides(f));
+                    // Said already, if it was only looked for again.
+                    let again = self.pl_look.is_none() && lost == self.pl_lost;
+                    if let Some(f) = lost.first().filter(|_| !again) {
                         self.notice = Some(Notice::error(format!("Couldn't read {}", f.display())));
                     }
+                    self.pl_lost = lost;
                     self.pl_read = PlRead::Done;
-                    if pls != *self.pls {
+                    let changed = pls != *self.pls;
+                    if changed {
                         self.pls = Arc::new(pls);
                         self.pl_gen += 1;
                     }
-                    // Always: the indexer drops outside files no playlist
-                    // names any more (a cached index may hold some).
-                    self.indexer.set_extras(self.pls.all_paths());
+                    // Also if nothing has changed: the indexer drops outside
+                    // files no playlist names any more (a cached index may
+                    // hold some). But not at every look for a lost file.
+                    if changed || !again {
+                        self.indexer.set_extras(self.pls.all_paths());
+                    }
                 }
                 // No folder and nothing in memory: no playlists yet.
                 Done::NoFolder(tag) if tag == self.pl_edits && self.pls.lists.is_empty() => {
                     self.pl_read = PlRead::Done;
+                    self.pl_lost.clear();
                     // Nor any file there that may be written over, should
                     // the folder come back with some.
                     self.pl_io.accept(crate::playlist::Seen::nothing(self.playlist_dir()));
@@ -1536,7 +1557,10 @@ impl App {
                     if self.pl_read != PlRead::Done {
                         self.pl_read = PlRead::Failed;
                     }
-                    self.notice = Some(Notice::error(format!("Couldn't read the playlist folder: {e}")));
+                    // Not at every look for a lost file.
+                    if self.pl_look.is_some() || self.pl_lost.is_empty() {
+                        self.notice = Some(Notice::error(format!("Couldn't read the playlist folder: {e}")));
+                    }
                 }
                 // Edited since: look again, or what else changed on the disk
                 // would stay unseen until the window next gets the focus.
@@ -1551,11 +1575,20 @@ impl App {
                     self.notice = Some(Notice::error(format!("Not saved: {name} {why}")));
                     // Show that one instead of ours.
                     Arc::make_mut(&mut self.pls).lists.retain(|l| l.file != file);
+                    self.pl_lost.push(file);
                     self.pl_gen += 1;
                     self.pl_edits += 1;
                     self.reload_playlists();
                 }
             }
+            if looked {
+                self.pl_look = (!self.pl_lost.is_empty()).then(std::time::Instant::now);
+            }
+        }
+        // The rows may have moved under it: Enter would add to another
+        // playlist. If its own has gone, on "New…", which adds to none.
+        if let (Some(m), Some(name)) = (&mut self.pl_menu, hot) {
+            m.hot = name.and_then(|n| self.pls.position(&n)).unwrap_or(self.pls.lists.len());
         }
     }
 
@@ -1573,6 +1606,7 @@ impl App {
         self.pl_undo.clear();
         self.pls = Arc::new(Playlists { dir, lists: Vec::new() });
         self.pl_read = PlRead::Waiting;
+        self.pl_lost.clear();
         self.pl_gen += 1;
         self.reload_playlists();
     }
@@ -3100,7 +3134,8 @@ impl App {
             // corner (column L), not left of it: the frame's left side
             // stays clear all the way down.
             ui.add_space(WAVE_PAD);
-            let notice = self.notice.as_ref().and_then(|n| n.remaining().map(|left| (n, left)));
+            let left = self.notice.as_mut().and_then(Notice::remaining);
+            let notice = self.notice.as_ref().zip(left);
             let left = if let Some((n, left)) = notice {
                 ui.ctx().request_repaint_after(Duration::from_secs_f32(left));
                 let color = if n.error { Color32::from_rgb(0xC4, 0x2B, 0x1C) } else { p.dim };
@@ -4152,6 +4187,11 @@ impl eframe::App for App {
         if self.player.state() == State::Playing {
             ctx.request_repaint_after(next_look(self.player.time_left()));
         }
+        // No phone is told anything until this file can be read.
+        if self.cfg.sync_on && self.ticked_unread().is_some() {
+            self.pump_playlists();
+            self.pump_sync(ctx);
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -4172,7 +4212,7 @@ impl eframe::App for App {
         self.window_focused = focused;
         self.pump_playlists();
         self.pump_export();
-        self.pump_sync();
+        self.pump_sync(&ctx);
         if self.pl_menu.is_some() {
             self.playlist_menu_keys(&ctx);
         } else {
@@ -5128,6 +5168,10 @@ mod app_tests {
 
         /// Draw one frame of a visible window.
         fn frame(&mut self, events: Vec<Event>) {
+            self.draw(events);
+        }
+
+        fn draw(&mut self, events: Vec<Event>) -> egui::FullOutput {
             let mut raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 600.0))),
                 events,
@@ -5135,10 +5179,26 @@ mod app_tests {
             };
             let (app, frame) = (&mut self.app, &mut self.frame);
             eframe::App::raw_input_hook(app, &self.ctx, &mut raw);
-            let _ = self.ctx.run_ui(raw, |ui| {
+            self.ctx.run_ui(raw, |ui| {
                 eframe::App::logic(app, ui.ctx(), frame);
                 eframe::App::ui(app, ui, frame);
-            });
+            })
+        }
+
+        /// Where a frame draws `text`, if it does.
+        pub fn drawn(&mut self, text: &str) -> Option<egui::Rect> {
+            let shapes = self.draw(Vec::new()).shapes;
+            shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == text => Some(t.visual_bounding_rect()),
+                _ => None,
+            })
+        }
+
+        pub fn click(&mut self, pos: egui::Pos2) {
+            self.frame(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                self.frame(vec![Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+            }
         }
 
         /// Draw frames until `done`.
@@ -5158,17 +5218,13 @@ mod app_tests {
         }
 
         fn click_wave(&mut self, x: f32) {
-            let pos = self.on_wave(x);
-            self.frame(vec![Event::PointerMoved(pos)]);
-            for pressed in [true, false] {
-                self.frame(vec![Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
-            }
+            self.click(self.on_wave(x));
         }
 
         /// Minimised: `logic` runs when a repaint asked for is due, and not
         /// otherwise, until `done` or nothing more is due. Returns the rows
         /// played, starting with the current one, and how often it woke.
-        fn minimised_until(&mut self, done: impl Fn(&App) -> bool) -> (Vec<String>, usize) {
+        pub fn minimised_until(&mut self, done: impl Fn(&App) -> bool) -> (Vec<String>, usize) {
             let playing = |a: &App| a.player.current.as_ref().map(|c| (c.load_gen, c.path.file_stem().unwrap().to_string_lossy().into_owned()));
             let (mut seen, mut names, mut wakes) = (0, Vec::new(), 0);
             let t = Instant::now();
@@ -5703,6 +5759,29 @@ mod app_tests {
         r.app.list_focus = false;
         r.frame(vec![Event::Text("1".into())]);
         assert_eq!(r.app.query, "pl:t1", "and the search box after it closes");
+    }
+
+    /// A playlist that a sync client brought while the menu was open moved
+    /// the rows, and Enter added to the one that had come to the highlight.
+    #[test]
+    fn the_playlist_menus_highlight_stays_on_its_playlist() {
+        let Some(mut r) = Rig::new("menu-row", &[0.1; 3], |c| c.autoplay = false) else { return };
+        r.app.select(0, false, false);
+        r.app.list_focus = true;
+        r.frame(vec![]);
+        r.frame(vec![press(Key::P, CTRL)]);
+        let hot = |a: &App| a.pls.lists.get(a.pl_menu.as_ref().unwrap().hot).map(|l| l.name.clone());
+        assert_eq!(hot(&r.app).as_deref(), Some("t"));
+        let lists = r.dir.join("lists");
+        std::fs::write(lists.join("a.m3u8"), "").unwrap();
+        r.app.reload_playlists();
+        r.frames_until(|a| a.pls.lists.len() == 2);
+        assert_eq!(hot(&r.app).as_deref(), Some("t"));
+        // Gone: on "New…".
+        std::fs::remove_file(lists.join("t.m3u8")).unwrap();
+        r.app.reload_playlists();
+        r.frames_until(|a| a.pls.lists.len() == 1);
+        assert_eq!(hot(&r.app), None);
     }
 
     /// egui moved the keyboard on to the volume fader too: ↓ did nothing and

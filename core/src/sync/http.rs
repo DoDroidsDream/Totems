@@ -208,7 +208,7 @@ pub fn range(header: &str, size: u64) -> Option<Result<(u64, u64), ()>> {
         return Some(Err(()));
     }
     let end = if to.is_empty() { size - 1 } else { to.parse::<u64>().ok()?.min(size - 1) };
-    (end >= start).then_some(Ok((start, end - start + 1)))
+    (end >= start).then(|| Ok((start, end - start + 1)))
 }
 
 #[cfg(test)]

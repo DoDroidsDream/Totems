@@ -43,7 +43,8 @@ headings. It does two things, search and playback, and is built to be as fast as
   to wait and removes nothing. Files that are gone are hidden and counted ("3
   missing"); files outside the indexed folders still show, in `pl:` searches only. Edited
   elsewhere? Totems re-reads the folder when its window comes back to the front. A save that fails
-  (a synced drive that's busy) is tried again until it works. A 10,000-file
+  (a synced drive that's busy) is tried again until it works, or until another program has
+  changed the file, which is then shown instead. A 10,000-file
   playlist searches in under 1 ms over 1M files.
 - **Results update on every keystroke.** Names live in packed, pre-sorted buffers that are
   scanned in parallel with SIMD substring search. With 1,000,000 files on a 4-core machine, a
@@ -62,7 +63,7 @@ headings. It does two things, search and playback, and is built to be as fast as
 | `whoosh \| swish` | either (OR, binds tighter than AND) |
 | `!loop` | exclude |
 | `<rain \| wind> !city` | grouping |
-| `"door slam"` | exact phrase |
+| `"door slam"` | exact phrase (curly quotes `“ ”` work too; `don't` and `don’t` find each other) |
 | `*.wav`  `kick_??` | wildcards, matched against the whole name |
 | `foley\door` | a term with a path separator matches the full path |
 | `F:\Samples\Vol. 1\(03).wav` | a query starting with a drive or `\\server` is one literal path, so a pasted path (Ctrl+C, or Explorer's Copy as path) finds its file |

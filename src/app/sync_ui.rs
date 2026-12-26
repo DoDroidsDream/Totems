@@ -64,6 +64,11 @@ impl SyncUi {
     }
 }
 
+/// How often a ticked playlist's file that can't be read is tried again.
+/// Well under the 3 s after which a phone asks once more for a file it was
+/// refused: a second refusal counts as a failure, and four end its sync.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
+
 /// What a title bar needs beside its title and the two squares' widths (the
 /// × and the pad that centres the title), less the body's own margins.
 const TITLE_ROOM: f32 = 24.0;
@@ -103,8 +108,14 @@ fn phone_text(s: &PhoneStatus, now: chrono::DateTime<chrono::Local>) -> String {
 }
 
 impl App {
+    /// A ticked playlist whose file couldn't be read: a phone can't be told
+    /// what is in it. A sync client has it open, usually for a moment.
+    pub(super) fn ticked_unread(&self) -> Option<&PathBuf> {
+        self.pl_lost.iter().find(|file| !self.cfg.export_off.iter().any(|off| file.file_stem().is_some_and(|name| name == off.as_str())))
+    }
+
     /// Once a frame. With Phone Sync off, a look at one setting and no more.
-    pub(super) fn pump_sync(&mut self) {
+    pub(super) fn pump_sync(&mut self, ctx: &egui::Context) {
         if !self.cfg.sync_on {
             if self.sync.server.is_some() {
                 self.sync.stop();
@@ -148,15 +159,27 @@ impl App {
                 }
             }
         }
+        // Tried again until it can be read, or is un-ticked.
+        let lost = self.ticked_unread().is_some();
+        if let Some(looked) = self.pl_look.filter(|_| lost) {
+            match LOOK_AGAIN.checked_sub(looked.elapsed()) {
+                Some(wait) => ctx.request_repaint_after(wait),
+                None => {
+                    self.pl_look = None;
+                    self.reload_playlists();
+                }
+            }
+        }
         let Some(server) = &self.sync.server else { return };
         // The playlists as they now are, and which of them are ticked: the
         // server places their files on a thread of its own. Not before they
         // have been read: until then, and when their folder can't be read
         // (a drive that is unplugged), there are none in memory, and to a
         // phone an empty list means that nothing is ticked: it would remove
-        // every file it has from this PC. The server says it doesn't know.
+        // every file it has from this PC. A list that is short of one says
+        // that of that one. The server says it doesn't know.
         let same = matches!(&self.sync.offered, Some((pls, generation, off)) if *pls == Arc::as_ptr(&self.pls) as usize && *generation == self.pl_gen && *off == self.cfg.export_off);
-        if self.pl_read != super::PlRead::Done {
+        if lost || self.pl_read != super::PlRead::Done {
             if self.sync.offered.take().is_some() {
                 server.set_unknown();
             }
@@ -209,7 +232,10 @@ impl App {
         }
         let listening = self.sync.server.is_some();
         let address = self.sync.ip.zip(self.sync.server.as_ref()).map(|(ip, server)| format!("{ip}:{}", server.addr().port()));
-        let count = count_text(self.sync.count);
+        let count = match self.ticked_unread() {
+            Some(file) => format!("Couldn't read {}", file.file_name().unwrap_or_default().to_string_lossy()),
+            None => count_text(self.sync.count),
+        };
         let busy = self.export.busy();
         let now = chrono::Local::now();
 
@@ -225,7 +251,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_min_width(body_w);
                 // Not while an export copies: its count is of these ticks.
-                let clicked = playlist_ticks(ui, p, &self.pls.lists, &self.cfg.export_off);
+                let clicked = playlist_ticks(ui, p, &self.pls.lists, &self.pl_lost, &self.cfg.export_off);
                 if !busy {
                     toggled = clicked;
                 }
@@ -308,6 +334,101 @@ mod tests {
     fn pair(addr: std::net::SocketAddr, code: &str) -> (u16, String) {
         let (status, paired) = ask(addr, "POST", "/v1/pair", "", &format!(r#"{{"code":"{code}","name":"iPhone","device":"d1"}}"#));
         (status, paired.split(r#""token":""#).nth(1).map(|t| t[..64].to_string()).unwrap_or_default())
+    }
+
+    /// A playlist whose file can't be read just then was left out of what a
+    /// phone is offered, as if its tick had been cleared: the phone removed
+    /// it and its files.
+    #[test]
+    fn a_ticked_playlist_that_cant_be_read_holds_the_offer_back() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let Some(mut r) = Rig::new("sync-lost", &[0.1, 0.2], |c| c.sync_on = true) else { return };
+        r.frames_until(|a| a.results.len() == 2 && a.sync.offered.is_some());
+        let server = r.app.sync.server.as_ref().unwrap();
+        let (addr, code) = (server.addr(), server.show_code().unwrap());
+        let (_, token) = pair(addr, &code);
+        // The status, and which of the playlists are on offer.
+        let offer = || {
+            let (status, m) = ask(addr, "GET", "/v1/manifest", &token, "");
+            (status, ["t", "New", "Vox", "Duo"].into_iter().filter(|n| m.contains(&format!(r#""name":"{n}""#))).collect::<Vec<_>>())
+        };
+        assert_eq!(offer(), (200, vec!["t"]));
+        let make = |r: &Rig, name: &str| {
+            let file = r.dir.join("lists").join(format!("{name}.m3u8"));
+            std::fs::write(&file, crate::playlist::to_m3u(&r.app.pls.get("t").unwrap().paths)).unwrap();
+            // Open in another program that shares it with nobody.
+            std::fs::OpenOptions::new().read(true).share_mode(0).open(file).unwrap()
+        };
+        let held = make(&r, "New");
+        r.app.reload_playlists();
+        r.frames_until(|a| a.pl_lost.len() == 1 && a.sync.offered.is_none());
+        assert!(r.app.pl_read == crate::app::PlRead::Done && r.app.notice.take().unwrap().text.starts_with("Couldn't read"));
+        assert_eq!(offer(), (503, vec![]));
+        // Its tick cleared: the phone isn't to have it, read or not. It has a
+        // row in the window for that, though the app has no such playlist.
+        r.app.sync.show();
+        r.frames_until(|a| a.sync.count.is_some());
+        let name = r.drawn("New").expect("a row for it");
+        r.click(egui::pos2(name.left() - 10.0, name.center().y));
+        assert_eq!(r.app.cfg.export_off, ["New"]);
+        r.app.sync.open = false;
+        r.frames_until(|a| a.sync.offered.is_some());
+        assert_eq!(offer(), (200, vec!["t"]));
+        r.app.toggle_export_tick("New".into());
+        r.frames_until(|a| a.sync.offered.is_none());
+        // Looked for again by itself, without another word about it. (Asked
+        // for by the window coming back to the front, it is said again.)
+        let looked = r.app.pl_look;
+        r.frames_until(|a| a.pl_look.is_some() && a.pl_look != looked);
+        assert!(r.app.notice.is_none() && offer().0 == 503);
+        r.app.reload_playlists();
+        r.frames_until(|a| a.notice.is_some());
+        // The folder itself can't be read any more: said when the window
+        // comes to the front, not at every look.
+        let looked = r.app.pl_look;
+        r.frames_until(|a| a.pl_look.is_some() && a.pl_look != looked);
+        drop(held);
+        let (lists, away) = (r.dir.join("lists"), r.dir.join("away"));
+        std::fs::rename(&lists, &away).unwrap();
+        std::fs::write(&lists, "no folder").unwrap();
+        r.app.notice = None;
+        let looked = r.app.pl_look;
+        r.frames_until(|a| a.pl_look.is_some() && a.pl_look != looked);
+        assert!(r.app.notice.is_none() && r.app.pl_lost.len() == 1);
+        r.app.reload_playlists();
+        r.frames_until(|a| a.notice.as_ref().is_some_and(|n| n.text.starts_with("Couldn't read the playlist folder")));
+        std::fs::remove_file(&lists).unwrap();
+        std::fs::rename(&away, &lists).unwrap();
+        // Also with nobody at the window: minimised, `ui` isn't called. (The
+        // folder is read on another thread, which wakes the app when it has.)
+        let t = std::time::Instant::now();
+        while r.app.sync.offered.is_none() {
+            assert!(t.elapsed() < Duration::from_secs(10), "nobody looked again");
+            r.minimised_until(|a| a.sync.offered.is_some());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(offer(), (200, vec!["t", "New"]));
+
+        // A save that is refused takes the playlist out of memory until its
+        // file has been read: the same.
+        let held = make(&r, "Vox");
+        r.app.select(0, false, false);
+        r.app.add_to_playlist("Vox", false);
+        r.frames_until(|a| a.pls.get("Vox").is_none() && a.sync.offered.is_none());
+        assert_eq!(offer(), (503, vec![]));
+        drop(held);
+        r.frames_until(|a| a.sync.offered.is_some() && a.pl_lost.is_empty());
+        assert_eq!(offer(), (200, vec!["t", "New", "Vox"]));
+
+        // A second file of a playlist's name, which is never shown: nothing
+        // is missing without it.
+        std::fs::copy(r.dir.join("lists/Vox.m3u8"), r.dir.join("lists/Duo.m3u")).unwrap();
+        let _held = make(&r, "Duo");
+        r.app.notice = None;
+        r.app.reload_playlists();
+        r.frames_until(|a| a.pls.get("Duo").is_some());
+        assert_eq!((&r.app.pl_lost, r.app.notice.as_ref().map(|n| &n.text)), (&vec![], None));
+        assert_eq!(offer(), (200, vec!["t", "New", "Vox", "Duo"]));
     }
 
     /// The whole way through the app: the setting starts the server, a phone

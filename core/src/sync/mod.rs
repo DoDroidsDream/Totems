@@ -19,6 +19,8 @@ pub mod phone;
 pub mod server;
 
 #[cfg(test)]
+mod phone_model_tests;
+#[cfg(test)]
 mod round_trip_tests;
 
 /// The port the PC listens on, when it is free.

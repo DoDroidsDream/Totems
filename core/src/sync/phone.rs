@@ -15,14 +15,15 @@
 //!
 //! The PC is the master, with two limits. Only what sync itself wrote is ever
 //! removed: `Kept` is that list, and a file that was on the phone already
-//! (copied in by cable, or with the Files app) is never in it. And the order
-//! of a playlist is the phone's to change (`fate`): which files are in it
-//! stays the PC's to say.
+//! (copied in by cable, or with the Files app) is never in it. (Playlists by
+//! the name of one of the PC's are that one, whoever made them: `found`.) And
+//! the order of a playlist is the phone's to change (`fate`): which files are
+//! in it stays the PC's to say.
 
 use super::manifest::{File, List, Manifest};
 use super::{fnv64, same_date, secs, time};
 use crate::export::PLAYLISTS;
-use crate::playlist::{clean_name, parse_m3u, to_m3u_relative};
+use crate::playlist::{clean_name, is_list, name_key, parse_m3u, to_m3u_relative};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -99,6 +100,15 @@ impl Kept {
         kept
     }
 
+    /// The name the PC's playlist `name` is written down under: another
+    /// spelling (`kicks`), if the PC has changed that since. `name`, if it
+    /// isn't written down.
+    fn name_of(&self, name: &str) -> String {
+        let key = name_key(name);
+        let other = || self.playlists.keys().find(|k| name_key(k) == key);
+        if self.playlists.contains_key(name) { name.into() } else { other().map_or(name.into(), String::clone) }
+    }
+
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let mut text = format!("{KEPT_HEAD}\n");
         for rel in &self.files {
@@ -160,10 +170,13 @@ pub struct Todo {
     /// Of `written`, the ones where that undoes a change made on this phone
     /// to which files are in it: one put in comes out, one taken out comes
     /// back. (The order is the phone's to change; the files are the PC's.)
+    /// Also one that was deleted here and comes back, and one that is several
+    /// files here, of which one is kept (`found`).
     pub replaced: Vec<String>,
     /// Playlists that say already what the PC's says without sync having
     /// left them so (copied in by cable, or put back in the PC's order by
-    /// hand): from this sync on they follow the PC.
+    /// hand): from this sync on they follow the PC. Also those that only get
+    /// the PC's spelling of their name.
     pub adopted: Vec<String>,
     /// Playlists sync wrote that the PC no longer offers: they go. And of
     /// those, the ones changed on this phone since.
@@ -242,6 +255,7 @@ pub struct Sync {
     pub todo: Todo,
     /// `todo.fetch` by id.
     by_id: HashMap<String, usize>,
+    places: Places,
     /// The list of what sync wrote, open to add to.
     journal: Option<std::fs::File>,
     placed: usize,
@@ -254,7 +268,7 @@ impl Sync {
     /// folder) and the list in `kept_file`. Changes nothing.
     pub fn plan(manifest_json: &[u8], root: &Path, kept_file: &Path) -> Result<Sync, String> {
         let manifest = Manifest::parse(manifest_json)?;
-        let kept = Kept::load(kept_file);
+        let mut kept = Kept::load(kept_file);
         let mut todo = Todo::default();
 
         // Every place the PC lists, once.
@@ -272,10 +286,10 @@ impl Sync {
         // alone is that file, if it is the file the PC has: its folder was
         // respelled on the PC. It moves; it isn't removed and fetched again.
         let lower = crate::index::lower;
-        let respelled: HashMap<String, &String> = kept.files.iter().filter(|k| !want.contains_key(k.as_str())).map(|k| (lower(k), k)).collect();
+        let olds: HashMap<String, &String> = kept.files.iter().filter(|k| !want.contains_key(k.as_str())).map(|k| (lower(k), k)).collect();
         let (mut from, mut to): (HashSet<&str>, HashSet<&str>) = Default::default();
         for f in &files {
-            let Some(&old) = respelled.get(&lower(&f.rel)).filter(|_| !kept.files.contains(&f.rel)) else { continue };
+            let Some(&old) = olds.get(&lower(&f.rel)) else { continue };
             let is_it = if f.missing { at(root, old).is_file() } else { there(&at(root, old), f.size, f.mtime) };
             if is_it && from.insert(old.as_str()) {
                 to.insert(f.rel.as_str());
@@ -311,58 +325,57 @@ impl Sync {
         // the sync runs.
         let dir = root.join(PLAYLISTS);
         let ids: HashMap<&str, &File> = manifest.files.iter().map(|f| (f.id.as_str(), f)).collect();
-        let moved = moved(root, &todo.moves);
+        let places = Places::new(&files, &kept);
+        let mut found = found(&dir);
         let mut offered: HashSet<String> = HashSet::new();
         for list in &manifest.playlists {
-            let Some(name) = list_name(&list.name) else {
+            let Some(name) = list_name(&list.name).filter(|name| offered.insert(name_key(name))) else {
                 todo.unplaceable.push(format!("{PLAYLISTS}/{}", list.name));
                 continue;
             };
-            let now = std::fs::read(dir.join(format!("{name}.m3u8"))).ok();
+            let file = dir.join(format!("{name}.m3u8"));
+            let same = found.remove(&name_key(&name)).unwrap_or_else(|| vec![file.clone()]);
+            let was = kept.name_of(&name);
+            let now = std::fs::read(&same[0]).ok();
             let pc = listed(list, &ids, |f| if f.missing { to.contains(f.rel.as_str()) || at(root, &f.rel).is_file() } else { true });
             let pc: Vec<PathBuf> = pc.iter().map(|f| at(root, &f.rel)).collect();
-            let fate = fate(now.as_deref(), &kept, &name, &pc, root, &moved);
-            if fate.text.is_some() {
+            let fate = fate(now.as_deref(), &kept, &was, &pc, root, &places);
+            if fate.text.is_some() || same.len() > 1 {
                 todo.written.push(name.clone());
-                if fate.undone {
-                    todo.replaced.push(name.clone());
+                if fate.undone || same.len() > 1 {
+                    todo.replaced.push(name);
                 }
-            } else if fate.adopted {
-                todo.adopted.push(name.clone());
+            } else if fate.adopted || same[0] != file || was != name {
+                todo.adopted.push(name);
             }
-            offered.insert(name);
         }
-        for name in kept.playlists.keys() {
-            if offered.contains(name) {
-                continue;
-            }
+        for name in kept.playlists.keys().filter(|name| !offered.contains(&name_key(name))) {
             if let Ok(now) = std::fs::read(dir.join(format!("{name}.m3u8"))) {
                 todo.dropped.push(name.clone());
-                if !as_left(&now, &named(&now, root, &moved), base(&kept, name, root, &moved).as_deref(), kept.playlists.get(name)) {
+                if !as_left(&now, &named(&now, root, &places), base(&kept, name, root, &places).as_deref(), kept.playlists.get(name)) {
                     todo.dropped_changed.push(name.clone());
                 }
             }
         }
 
+        // Gone by another hand: one made here of that name is the phone's own.
+        kept.playlists.retain(|name, _| offered.contains(&name_key(name)) || dir.join(format!("{name}.m3u8")).exists());
+        kept.lists.retain(|name, _| kept.playlists.contains_key(name));
+
         // Playlists made on this phone that name a file about to go.
         if !todo.remove.is_empty() {
             let going: HashSet<PathBuf> = todo.remove.iter().map(|rel| at(root, rel)).collect();
+            let dropped: HashSet<PathBuf> = todo.dropped.iter().map(|name| dir.join(format!("{name}.m3u8"))).collect();
             let mut named: HashSet<PathBuf> = HashSet::new();
-            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-                let path = entry.path();
-                let stem = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-                let m3u8 = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("m3u8"));
-                if !m3u8 || offered.contains(&stem) || kept.playlists.contains_key(&stem) {
-                    continue;
-                }
-                let Ok(bytes) = std::fs::read(&path) else { continue };
+            for own in found.values().flatten().filter(|f| !dropped.contains(*f)) {
+                let Ok(bytes) = std::fs::read(own) else { continue };
                 named.extend(parse_m3u(&String::from_utf8_lossy(&bytes), &dir).into_iter().filter(|p| going.contains(p)));
             }
             todo.remove_named = named.len();
         }
 
         let by_id = todo.fetch.iter().enumerate().map(|(i, f)| (f.id.clone(), i)).collect();
-        Ok(Sync { root: root.into(), kept_file: kept_file.into(), kept, manifest, todo, by_id, journal: None, placed: 0, removed: 0, error: None })
+        Ok(Sync { root: root.into(), kept_file: kept_file.into(), kept, manifest, todo, by_id, places, journal: None, placed: 0, removed: 0, error: None })
     }
 
     /// The PC's name, as the manifest gives it.
@@ -379,13 +392,20 @@ impl Sync {
     /// Returns how many files were removed.
     pub fn clear(&mut self) -> usize {
         let root = self.root.clone();
+        // Listed before they are there, as in `place`: killed half-way, the
+        // rest is moved by the next sync, and none is left here for good.
+        self.kept.files.extend(self.todo.moves.iter().map(|(_, to)| to.clone()));
+        if !self.todo.moves.is_empty()
+            && let Err(e) = self.kept.save(&self.kept_file)
+        {
+            self.fail(format!("{}: {e}", self.kept_file.display()));
+        }
         for (from, to) in self.todo.moves.clone() {
             let (a, b) = (at(&root, &from), at(&root, &to));
             let moved = b.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::rename(&a, &b));
             match moved {
                 Ok(()) => {
                     self.kept.files.remove(&from);
-                    self.kept.files.insert(to);
                     tidy(&root, &a);
                 }
                 Err(e) => self.fail(format!("{from}: {e}")),
@@ -444,14 +464,26 @@ impl Sync {
     /// Step 4, also after a sync that was stopped: the PC's playlists, naming
     /// only files that are here (in the phone's order where it has given one:
     /// `fate`), and the list of what sync wrote, tidied.
+    ///
+    /// The phone stays in use while a sync runs. A playlist changed there
+    /// since the plan is left as it is, if this would undo the change: the
+    /// screen has not said so. The next sync says it first.
     pub fn finish(&mut self) -> Done {
+        let _writing = crate::playlist::writing();
         self.journal = None;
         let root = self.root.clone();
         let dir = root.join(PLAYLISTS);
-        // First what goes: on a disk that ignores case, a playlist the PC
-        // renamed from `mix` to `Mix` is the same file as its old self.
+        let places = std::mem::take(&mut self.places);
         for name in self.todo.dropped.clone() {
-            match std::fs::remove_file(dir.join(format!("{name}.m3u8"))) {
+            let file = dir.join(format!("{name}.m3u8"));
+            if !self.todo.dropped_changed.contains(&name)
+                && let Ok(now) = std::fs::read(&file)
+                && !as_left(&now, &named(&now, &root, &places), base(&self.kept, &name, &root, &places).as_deref(), self.kept.playlists.get(&name))
+            {
+                self.leave(&name, &[file], &places);
+                continue;
+            }
+            match std::fs::remove_file(&file) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => self.fail(format!("{name}: {e}")),
                 _ => {
                     self.kept.playlists.remove(&name);
@@ -459,21 +491,40 @@ impl Sync {
                 }
             }
         }
+        let mut found = found(&dir);
+        let mut offered: HashSet<String> = HashSet::new();
         let manifest = std::mem::take(&mut self.manifest);
         let ids: HashMap<&str, &File> = manifest.files.iter().map(|f| (f.id.as_str(), f)).collect();
         let mut here: HashMap<&str, bool> = HashMap::new();
-        let moved = moved(&root, &self.todo.moves);
         let mut playlists = 0;
         for list in &manifest.playlists {
-            let Some(name) = list_name(&list.name) else { continue };
+            let Some(name) = list_name(&list.name).filter(|name| offered.insert(name_key(name))) else { continue };
             let files = listed(list, &ids, |f| *here.entry(f.rel.as_str()).or_insert_with(|| at(&root, &f.rel).is_file()));
             let pc: Vec<PathBuf> = files.iter().map(|f| at(&root, &f.rel)).collect();
             let file = dir.join(format!("{name}.m3u8"));
-            let fate = fate(std::fs::read(&file).ok().as_deref(), &self.kept, &name, &pc, &root, &moved);
+            let same = found.remove(&name_key(&name)).unwrap_or_else(|| vec![file.clone()]);
+            let was = self.kept.name_of(&name);
+            let now = std::fs::read(&same[0]).ok();
+            let fate = fate(now.as_deref(), &self.kept, &was, &pc, &root, &places);
+            if (fate.undone || same.len() > 1) && !self.todo.replaced.contains(&name) {
+                self.leave(&was, &same, &places);
+                continue;
+            }
+            // One file is left of them, under the PC's name: the one that was
+            // shown. It is renamed last, as on a disk that ignores case that
+            // may be the name of one that goes.
+            for (i, other) in same.iter().enumerate().rev().filter(|(_, f)| **f != file) {
+                match if i == 0 { std::fs::rename(other, &file) } else { std::fs::remove_file(other) } {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => self.fail(format!("{}: {e}", other.display())),
+                    _ => {}
+                }
+            }
             let written = fate.text.map_or(Ok(()), |text| std::fs::create_dir_all(&dir).and_then(|()| write_whole(&file, text.as_bytes())));
             match written {
                 Ok(()) => {
                     // What the PC's list says now, whatever order the phone keeps it in.
+                    self.kept.playlists.remove(&was);
+                    self.kept.lists.remove(&was);
                     self.kept.playlists.insert(name.clone(), fingerprint(to_m3u_relative(&pc, &dir).as_bytes()));
                     self.kept.lists.insert(name, files.iter().map(|f| f.rel.clone()).collect());
                     playlists += 1;
@@ -481,16 +532,31 @@ impl Sync {
                 Err(e) => self.fail(format!("{}: {e}", file.display())),
             }
         }
-        self.manifest = manifest;
-        // Playlists sync wrote that are gone by another hand.
-        let offered: HashSet<String> = self.manifest.playlists.iter().filter_map(|l| list_name(&l.name)).collect();
-        let Kept { playlists: prints, lists, .. } = &mut self.kept;
-        prints.retain(|name, _| offered.contains(name) || dir.join(format!("{name}.m3u8")).exists());
-        lists.retain(|name, _| prints.contains_key(name));
+        (self.manifest, self.places) = (manifest, places);
         if let Err(e) = self.kept.save(&self.kept_file) {
             self.fail(format!("{}: {e}", self.kept_file.display()));
         }
         Done { new: self.placed, removed: self.removed, left: self.todo.fetch.len() - self.placed.min(self.todo.fetch.len()), playlists, error: self.error.clone() }
+    }
+
+    /// Leave a playlist, which is `files`, as the phone has it, and what was
+    /// written down of it at the last sync (under `name`), so that the next
+    /// one sees the change. Only the files the PC spells another way now are
+    /// named so, in both.
+    fn leave(&mut self, name: &str, files: &[PathBuf], places: &Places) {
+        let dir = self.root.join(PLAYLISTS);
+        for file in files {
+            let Ok(now) = std::fs::read(file) else { continue };
+            let ours = named(&now, &self.root, places);
+            if ours != parse_m3u(&String::from_utf8_lossy(&now), &dir)
+                && let Err(e) = write_whole(file, to_m3u_relative(&ours, &dir).as_bytes())
+            {
+                self.fail(format!("{name}: {e}"));
+            }
+        }
+        for rel in self.kept.lists.get_mut(name).into_iter().flatten() {
+            *rel = places.now(rel).to_string();
+        }
     }
 }
 
@@ -500,20 +566,57 @@ fn listed<'a>(list: &List, ids: &HashMap<&str, &'a File>, mut here: impl FnMut(&
     list.files.iter().filter_map(|id| ids.get(id.as_str()).copied()).filter(|&f| parts(&f.rel).is_some() && here(f)).collect()
 }
 
-/// Where this sync's moves take a file: the place it had → the one it gets.
-fn moved(root: &Path, moves: &[(String, String)]) -> HashMap<PathBuf, PathBuf> {
-    moves.iter().map(|(from, to)| (at(root, from), at(root, to))).collect()
+/// The playlists' files on the phone, by `name_key`: those of one key are one
+/// playlist to the app, which shows the first of them (`Playlists::tidy`).
+/// `Kicks.m3u8` and `kicks.m3u8` are two files on an iPhone's disk, `Kicks.m3u`
+/// is another one on any. If the PC has a playlist of that key, they are that
+/// playlist. (It was written beside them, and the app showed one, for good.)
+fn found(dir: &Path) -> HashMap<String, Vec<PathBuf>> {
+    let mut found: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten().filter(|f| f.file_type().is_ok_and(|t| !t.is_dir())) {
+        let file = f.path();
+        if is_list(&file) {
+            found.entry(name_key(&file.file_stem().unwrap_or_default().to_string_lossy())).or_default().push(file);
+        }
+    }
+    found.values_mut().for_each(|files| files.sort());
+    found
 }
 
-/// The files a playlist's text names, at the places they have after this
-/// sync's moves.
-fn named(now: &[u8], root: &Path, moved: &HashMap<PathBuf, PathBuf>) -> Vec<PathBuf> {
-    parse_m3u(&String::from_utf8_lossy(now), &root.join(PLAYLISTS)).into_iter().map(|p| moved.get(&p).cloned().unwrap_or(p)).collect()
+/// Where the PC has its files, and where sync put the ones it no longer
+/// lists. A place that differs from one of these by case alone is that file:
+/// a PC respells a folder now and then, and a playlist can name the old place
+/// long after (an Undo on the phone puts it back). The app takes the two for
+/// one as well.
+#[derive(Default)]
+struct Places(HashMap<String, String>);
+
+impl Places {
+    fn new(files: &[&File], kept: &Kept) -> Places {
+        let listed = || files.iter().map(|f| &f.rel);
+        // The later word wins: what is listed now, and that as it stands.
+        let known = kept.lists.values().flatten().chain(&kept.files).chain(listed()).map(|rel| (crate::index::lower(rel), rel.clone()));
+        Places(known.chain(listed().map(|rel| (rel.clone(), rel.clone()))).collect())
+    }
+
+    /// Where `rel` is now; `rel`, if it is none of these.
+    fn now<'a>(&'a self, rel: &'a str) -> &'a str {
+        self.0.get(rel).or_else(|| self.0.get(&crate::index::lower(rel))).map_or(rel, String::as_str)
+    }
 }
 
-/// The PC's list of `name` at the last sync, if sync wrote it down.
-fn base(kept: &Kept, name: &str, root: &Path, moved: &HashMap<PathBuf, PathBuf>) -> Option<Vec<PathBuf>> {
-    Some(kept.lists.get(name)?.iter().map(|rel| at(root, rel)).map(|p| moved.get(&p).cloned().unwrap_or(p)).collect())
+/// The files a playlist's text names, at the places they have now.
+fn named(now: &[u8], root: &Path, places: &Places) -> Vec<PathBuf> {
+    let place = |path: PathBuf| match path.strip_prefix(root) {
+        Ok(rel) => at(root, places.now(&rel.iter().map(|part| part.to_string_lossy()).collect::<Vec<_>>().join("/"))),
+        Err(_) => path,
+    };
+    parse_m3u(&String::from_utf8_lossy(now), &root.join(PLAYLISTS)).into_iter().map(place).collect()
+}
+
+/// The PC's list at the last sync, if one was written down under `name`.
+fn base(kept: &Kept, name: &str, root: &Path, places: &Places) -> Option<Vec<PathBuf>> {
+    Some(kept.lists.get(name)?.iter().map(|rel| at(root, places.now(rel))).collect())
 }
 
 /// Whether a playlist's file holds what sync left in it, the PC's files in
@@ -548,18 +651,20 @@ struct Fate {
 /// - One the phone has put in another order keeps that order. The files the
 ///   PC took out go, the ones it added come at the end in the PC's order.
 /// - Which files are in it stays the PC's to say: one put in on the phone
-///   comes out, one taken out comes back (`undone`: the screen says so first).
+///   comes out, one taken out comes back, and so does a playlist deleted on
+///   it (`undone`: the screen says so first).
 /// - Put back in the PC's order, it follows the PC again.
 ///
-/// `pc`: the PC's files that are (or will be) here, in the PC's order.
-fn fate(now: Option<&[u8]>, kept: &Kept, name: &str, pc: &[PathBuf], root: &Path, moved: &HashMap<PathBuf, PathBuf>) -> Fate {
+/// `name`: what it is written down under. `pc`: the PC's files that are (or
+/// will be) here, in the PC's order.
+fn fate(now: Option<&[u8]>, kept: &Kept, name: &str, pc: &[PathBuf], root: &Path, places: &Places) -> Fate {
     let dir = root.join(PLAYLISTS);
-    let Some(now) = now else { return Fate { text: Some(to_m3u_relative(pc, &dir)), undone: false, adopted: false } };
+    let Some(now) = now else { return Fate { text: Some(to_m3u_relative(pc, &dir)), undone: kept.playlists.contains_key(name), adopted: false } };
     // As its lines stand (a file this sync moves is named where it was),
     // and with every file where it will be.
     let lines = parse_m3u(&String::from_utf8_lossy(now), &dir);
-    let ours = named(now, root, moved);
-    let base = base(kept, name, root, moved);
+    let ours = named(now, root, places);
+    let base = base(kept, name, root, places);
     let left = as_left(now, &ours, base.as_deref(), kept.playlists.get(name));
     if lines == pc {
         return Fate { text: None, undone: false, adopted: !left };
@@ -755,24 +860,24 @@ pub(crate) mod tests {
     #[test]
     fn the_pcs_playlists_win_and_the_phones_own_are_left_alone() {
         let phone = Phone::new("playlists");
-        let m = manifest(vec![file("a", "F/a.wav", 10), file("b", "F/b.wav", 20)], &[("Mix", "a b"), ("Two", "b")]);
-        phone.sync(&m, &[("a", A), ("b", B)]);
+        let m = manifest(vec![file("a", "F/a.wav", 10), file("b", "F/b.wav", 20), file("c", "F/c.wav", 30)], &[("Mix", "a b"), ("Two", "b"), ("Old", "c")]);
+        phone.sync(&m, &[("a", A), ("b", B), ("c", C)]);
         let dir = phone.root.join(PLAYLISTS);
         // On the phone: Mix is edited, Two is edited, and a playlist is made.
         std::fs::write(dir.join("Mix.m3u8"), "#EXTM3U\r\n../F/b.wav\r\n").unwrap();
         std::fs::write(dir.join("Two.m3u8"), "#EXTM3U\r\n").unwrap();
         std::fs::write(dir.join("Mine.m3u8"), "#EXTM3U\r\n../F/b.wav\r\n../F/a.wav\r\n").unwrap();
 
-        // The PC still offers Mix, has un-ticked Two, and no longer lists b.
+        // The PC still offers Mix, has un-ticked Two and Old, and no longer lists b.
         let m = manifest(vec![file("a", "F/a.wav", 10)], &[("Mix", "a")]);
         let plan = Sync::plan(&serde_json::to_vec(&m).unwrap(), &phone.root, &phone.kept).unwrap();
         assert_eq!(plan.todo.replaced, ["Mix"]);
-        assert_eq!((plan.todo.dropped.as_slice(), plan.todo.dropped_changed.as_slice()), (&["Two".to_string()][..], &["Two".to_string()][..]));
-        assert_eq!((plan.todo.remove.as_slice(), plan.todo.remove_named), (&["F/b.wav".to_string()][..], 1), "Mine names the file that goes");
+        assert_eq!((plan.todo.dropped.as_slice(), plan.todo.dropped_changed.as_slice()), (&["Old".to_string(), "Two".to_string()][..], &["Two".to_string()][..]));
+        assert_eq!((plan.todo.remove.as_slice(), plan.todo.remove_named), (&["F/b.wav".to_string(), "F/c.wav".to_string()][..], 1), "Mine names one that goes, and Old goes too");
         assert_eq!(std::fs::read_to_string(dir.join("Mix.m3u8")).unwrap(), "#EXTM3U\r\n../F/b.wav\r\n", "a plan changes nothing");
 
         let (_, done) = phone.sync(&m, &[]);
-        assert_eq!((done.removed, done.playlists), (1, 1));
+        assert_eq!((done.removed, done.playlists), (2, 1));
         assert_eq!(phone.playlist("Mix"), [("F/a.wav".to_string(), true)]);
         assert!(!dir.join("Two.m3u8").exists());
         assert_eq!(phone.playlist("Mine"), [("F/b.wav".to_string(), false), ("F/a.wav".to_string(), true)], "the phone's own: untouched, and one file short");
@@ -795,6 +900,322 @@ pub(crate) mod tests {
     }
 
     const D: &[u8] = &[4; 40];
+
+    /// The phone stays in use while a sync runs. What is changed on it then
+    /// was undone at the end of the sync, and nobody was told.
+    #[test]
+    fn a_playlist_changed_while_a_sync_runs_is_left_for_the_next() {
+        let phone = Phone::new("meanwhile");
+        let mut m = manifest(vec![file("a", "F/kicks/a.wav", 10), file("b", "F/b.wav", 20)], &[("Mix", "a b"), ("Two", "a b"), ("Sort", "a b"), ("Same", "a")]);
+        phone.sync(&m, &[("a", A), ("b", B)]);
+        let dir = phone.root.join(PLAYLISTS);
+        let write = |name: &str, text: &str| std::fs::write(dir.join(format!("{name}.m3u8")), text).unwrap();
+        // The PC adds c to Mix, un-ticks Two, and respells a's folder.
+        m = manifest(vec![file("a", "F/Kicks/a.wav", 10), file("b", "F/b.wav", 20), file("c", "F/c.wav", 30)], &[("Mix", "a b c"), ("Sort", "a b c"), ("Same", "a")]);
+        let json = serde_json::to_vec(&m).unwrap();
+        let mut sync = Sync::plan(&json, &phone.root, &phone.kept).unwrap();
+        assert!(sync.todo.replaced.is_empty() && sync.todo.dropped_changed.is_empty(), "nothing to warn of");
+        assert_eq!((sync.todo.dropped.as_slice(), sync.todo.moves.len()), (&["Two".to_string()][..], 1));
+        sync.clear();
+        // Meanwhile, on the phone: a file of its own goes into Mix and into
+        // Two, and Sort is put in another order (which is the phone's to do).
+        phone.copy_in("Mine/x.wav", D, 1_700_000_000);
+        write("Mix", "#EXTM3U\r\n../F/kicks/a.wav\r\n../F/b.wav\r\n../Mine/x.wav\r\n");
+        write("Two", "#EXTM3U\r\n../F/kicks/a.wav\r\n../F/b.wav\r\n../Mine/x.wav\r\n");
+        write("Sort", "#EXTM3U\r\n../F/b.wav\r\n../F/kicks/a.wav\r\n");
+        let tmp = phone.dir.join("tmp").join("c");
+        std::fs::write(&tmp, C).unwrap();
+        sync.place("c", &tmp).unwrap();
+        let done = sync.finish();
+        assert_eq!((done.error, done.new), (None, 1));
+        // Both are still as the phone has them, with a where it has moved to.
+        assert_eq!(order(&phone, "Mix"), ["F/Kicks/a.wav", "F/b.wav", "Mine/x.wav"]);
+        assert_eq!(order(&phone, "Two"), ["F/Kicks/a.wav", "F/b.wav", "Mine/x.wav"]);
+        assert_eq!(order(&phone, "Sort"), ["F/b.wav", "F/Kicks/a.wav", "F/c.wav"]);
+        // The next sync says what it would undo, and then does it.
+        let next = Sync::plan(&json, &phone.root, &phone.kept).unwrap().todo;
+        assert_eq!((next.replaced.as_slice(), next.dropped_changed.as_slice()), (&["Mix".to_string()][..], &["Two".to_string()][..]));
+        assert_eq!((next.fetch.len(), next.remove.len(), next.moves.len()), (0, 0, 0));
+        phone.sync(&m, &[]);
+        assert_eq!(order(&phone, "Mix"), ["F/Kicks/a.wav", "F/b.wav", "F/c.wav"]);
+        assert!(!dir.join("Two.m3u8").exists() && phone.has("Mine/x.wav"));
+        assert!(Sync::plan(&json, &phone.root, &phone.kept).unwrap().todo.nothing());
+    }
+
+    /// The phone's own save of a playlist, under way as a sync ends, is
+    /// waited for and seen: it could be written over between the look and
+    /// the write.
+    #[test]
+    fn a_save_under_way_as_a_sync_ends_is_seen() {
+        let phone = Phone::new("under-way");
+        let files = || vec![file("a", "F/a.wav", 10), file("b", "F/b.wav", 20)];
+        phone.sync(&manifest(files(), &[("Mix", "a"), ("Two", "a")]), &[("a", A), ("b", B)]);
+        let json = serde_json::to_vec(&manifest(files(), &[("Mix", "a b")])).unwrap();
+        let mut sync = Sync::plan(&json, &phone.root, &phone.kept).unwrap();
+        sync.clear();
+        phone.copy_in("Mine/x.wav", D, 1_700_000_000);
+        let save = crate::playlist::writing();
+        let sync = std::thread::spawn(move || sync.finish());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!sync.is_finished());
+        for name in ["Mix", "Two"] {
+            std::fs::write(phone.root.join(PLAYLISTS).join(format!("{name}.m3u8")), "#EXTM3U\r\n../F/a.wav\r\n../Mine/x.wav\r\n").unwrap();
+        }
+        drop(save);
+        assert_eq!(sync.join().unwrap().error, None);
+        for name in ["Mix", "Two"] {
+            assert_eq!(order(&phone, name), ["F/a.wav", "Mine/x.wav"]);
+        }
+    }
+
+    /// A file in a folder the PC respelled that isn't moved but fetched again
+    /// (changed on the PC too, or deleted here): its old place was taken for
+    /// another file, so it came back into a playlist unsaid, and went to the
+    /// end of one the phone had put in its own order.
+    #[test]
+    fn a_file_fetched_again_under_another_spelling_is_the_same_file() {
+        let phone = Phone::new("spelled-anew");
+        let files = |a: File| vec![a, file("b", "F/b.wav", 20), file("c", "F/c.wav", 30)];
+        phone.sync(&manifest(files(file("a", "F/kicks/a.wav", 10)), &[("Mix", "a b"), ("Sort", "a b c")]), &[("a", A), ("b", B), ("c", C)]);
+        let dir = phone.root.join(PLAYLISTS);
+        // On the phone a is taken out of Mix, and Sort is put in another order.
+        std::fs::write(dir.join("Mix.m3u8"), "#EXTM3U\r\n../F/b.wav\r\n").unwrap();
+        std::fs::write(dir.join("Sort.m3u8"), "#EXTM3U\r\n../F/c.wav\r\n../F/kicks/a.wav\r\n../F/b.wav\r\n").unwrap();
+        let m = manifest(files(file("a", "F/Kicks/a.wav", 40)), &[("Mix", "a b"), ("Sort", "a b c")]);
+        let (todo, done) = phone.sync(&m, &[("a", D)]);
+        assert_eq!((todo.moves.len(), todo.replaced.as_slice(), done.error), (0, &["Mix".to_string()][..], None));
+        assert_eq!(order(&phone, "Mix"), ["F/b.wav", "F/Kicks/a.wav"]);
+        assert_eq!(order(&phone, "Sort"), ["F/c.wav", "F/Kicks/a.wav", "F/b.wav"]);
+        assert!(phone.sync(&m, &[]).0.nothing());
+    }
+
+    /// The phone's Undo, after a sync has moved the file that it puts back:
+    /// the line names the old place. The playlist was said to be changed on
+    /// the phone, and the file went to its end.
+    #[test]
+    fn an_old_spelling_put_back_is_the_same_file() {
+        let phone = Phone::new("put-back");
+        let m = |dir: &str| manifest(vec![file("a", &format!("F/{dir}/a.wav"), 10), file("b", "F/b.wav", 20), file("c", "F/c.wav", 30)], &[("Mix", "b a c")]);
+        phone.sync(&m("Kicks"), &[("a", A), ("b", B), ("c", C)]);
+        phone.sync(&m("kicks"), &[]);
+        put(&phone, "Mix", &["F/b.wav", "F/Kicks/a.wav", "F/c.wav"]);
+        let (todo, done) = phone.sync(&m("kicks"), &[]);
+        assert_eq!((todo.written.as_slice(), todo.replaced.len(), done.error), (&["Mix".to_string()][..], 0, None));
+        assert_eq!(order(&phone, "Mix"), ["F/b.wav", "F/kicks/a.wav", "F/c.wav"]);
+        assert!(plan(&phone, &m("kicks")).nothing());
+        // Nor is it changed where the PC lists the file no longer.
+        put(&phone, "Mix", &["F/b.wav", "F/Kicks/a.wav", "F/c.wav"]);
+        let todo = plan(&phone, &manifest(Vec::new(), &[]));
+        assert_eq!((todo.dropped, todo.dropped_changed.len()), (vec!["Mix".to_string()], 0));
+        let todo = plan(&phone, &manifest(vec![file("b", "F/b.wav", 20)], &[("Mix", "b")]));
+        assert_eq!((todo.written, todo.replaced.len()), (vec!["Mix".to_string()], 0));
+    }
+
+    /// A playlist deleted on the phone (the Files app) comes back, which the
+    /// screen says first. (It came back without a word.)
+    #[test]
+    fn a_playlist_deleted_on_the_phone_comes_back_and_is_named() {
+        let phone = Phone::new("deleted");
+        let m = |ids: &str| manifest(vec![file("a", "F/a.wav", 10), file("b", "F/b.wav", 20)], &[("Mix", ids), ("Two", "a")]);
+        let mix = vec!["Mix".to_string()];
+        assert!(phone.sync(&m("a"), &[("a", A), ("b", B)]).0.replaced.is_empty(), "new on this phone");
+        let file = phone.root.join(PLAYLISTS).join("Mix.m3u8");
+        std::fs::remove_file(&file).unwrap();
+        let (todo, _) = phone.sync(&m("a"), &[]);
+        assert_eq!((todo.replaced, todo.written, file.exists()), (mix.clone(), mix.clone(), true));
+        // While a sync runs: it stays away until the next has said so.
+        let mut sync = Sync::plan(&serde_json::to_vec(&m("a b")).unwrap(), &phone.root, &phone.kept).unwrap();
+        assert!(sync.todo.replaced.is_empty());
+        sync.clear();
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!((sync.finish().error, file.exists()), (None, false));
+        assert_eq!((plan(&phone, &m("a b")).replaced, plan(&phone, &m("a b")).written), (mix.clone(), mix));
+        phone.sync(&m("a b"), &[]);
+        assert!(file.exists() && plan(&phone, &m("a b")).nothing());
+    }
+
+    /// Whether `dir`, empty, can hold `a` beside `A`, as an iPhone's disk
+    /// can. Windows does it for a folder that is told to.
+    pub fn tells_case_apart(dir: &Path) -> bool {
+        #[cfg(windows)]
+        let _ = std::process::Command::new("fsutil").args(["file", "setCaseSensitiveInfo"]).arg(dir).arg("enable").output();
+        std::fs::write(dir.join("a"), "").unwrap();
+        let apart = !dir.join("A").exists();
+        std::fs::remove_file(dir.join("a")).unwrap();
+        apart
+    }
+
+    /// The PC's `kicks` and a `Kicks` made on the phone: one playlist to the
+    /// app, and two files on an iPhone's disk, of which it showed one.
+    #[test]
+    fn a_playlist_the_phone_spells_another_way_is_the_pcs() {
+        let m = manifest(vec![file("a", "F/a.wav", 10), file("b", "F/b.wav", 20)], &[("kicks", "a b")]);
+        // What the phone's says, and whether a sync names it as replaced.
+        for (i, (text, replaced)) in [("../F/b.wav\r\n../Mine/x.wav\r\n", true), ("../F/a.wav\r\n../F/b.wav\r\n", false), ("../F/b.wav\r\n../F/a.wav\r\n", false)].into_iter().enumerate() {
+            let phone = Phone::new(&format!("spelled-{i}"));
+            let dir = phone.root.join(PLAYLISTS);
+            std::fs::create_dir_all(&dir).unwrap();
+            if !tells_case_apart(&dir) {
+                return;
+            }
+            phone.copy_in("F/a.wav", A, 1_700_000_000);
+            phone.copy_in("F/b.wav", B, 1_700_000_000);
+            std::fs::write(dir.join("Kicks.m3u8"), format!("#EXTM3U\r\n{text}")).unwrap();
+            let (todo, done) = phone.sync(&m, &[]);
+            assert_eq!((todo.replaced.contains(&"kicks".to_string()), todo.nothing(), done.error), (replaced, false, None), "{i}");
+            assert_eq!(lists(&phone), ["kicks.m3u8"], "{i}");
+            // (The order is the phone's: its b stays first, a comes after.)
+            assert_eq!(order(&phone, "kicks"), if i == 1 { ["F/a.wav", "F/b.wav"] } else { ["F/b.wav", "F/a.wav"] }, "{i}");
+            assert!(phone.sync(&m, &[]).0.nothing(), "{i}");
+            // The PC respells it: the old file goes, and one is there.
+            let m = manifest(m.files.clone(), &[("KICKS", "a b")]);
+            assert_eq!((phone.sync(&m, &[]).1.error, lists(&phone)), (None, vec!["KICKS.m3u8".to_string()]), "{i}");
+        }
+    }
+
+    /// Files that are one playlist to the app, which shows the first of them:
+    /// the others stayed hidden for good, the PC's among them, and no plan
+    /// said so.
+    #[test]
+    fn several_files_that_are_one_playlist_end_as_one() {
+        let m = |name: &str, ids: &str| manifest(vec![file("a", "F/a.wav", 10), file("b", "F/b.wav", 20)], &[(name, ids)]);
+        let (kicks, pcs) = (vec!["kicks".to_string()], [("a", A), ("b", B)]);
+        for apart in [false, true] {
+            let phone = Phone::new(&format!("one-{apart}"));
+            let dir = phone.root.join(PLAYLISTS);
+            std::fs::create_dir_all(&dir).unwrap();
+            if apart && !tells_case_apart(&dir) {
+                return;
+            }
+            // `Kicks.m3u`, copied in.
+            std::fs::write(dir.join("Kicks.m3u"), "../F/b.wav\r\n../Mine/x.wav\r\n").unwrap();
+            let (todo, done) = phone.sync(&m("kicks", "a b"), &pcs);
+            assert_eq!((todo.replaced, done.error, lists(&phone)), (kicks.clone(), None, vec!["kicks.m3u8".to_string()]));
+            assert_eq!(order(&phone, "kicks"), ["F/b.wav", "F/a.wav"], "in the phone's order");
+            assert!(plan(&phone, &m("kicks", "a b")).nothing());
+
+            // Beside the PC's: from before a sync saw to it, or by the Files app.
+            std::fs::write(dir.join("KICKS.m3u"), "../F/a.wav\r\n../F/b.wav\r\n").unwrap();
+            assert_eq!(plan(&phone, &m("kicks", "a b")).replaced, kicks);
+            let (_, done) = phone.sync(&m("kicks", "a b"), &[]);
+            assert_eq!((done.error, lists(&phone)), (None, vec!["kicks.m3u8".to_string()]));
+            assert_eq!(order(&phone, "kicks"), ["F/a.wav", "F/b.wav"], "as the one the app showed has it");
+            assert!(plan(&phone, &m("kicks", "a b")).nothing());
+
+            // While a sync runs: both stay, and the next plan names it.
+            let begin = |m: Manifest| {
+                let mut sync = Sync::plan(&serde_json::to_vec(&m).unwrap(), &phone.root, &phone.kept).unwrap();
+                assert!(sync.todo.replaced.is_empty() && sync.todo.dropped_changed.is_empty());
+                sync.clear();
+                sync
+            };
+            let mut sync = begin(m("kicks", "a"));
+            std::fs::write(dir.join("Kicks.m3u"), "../F/b.wav\r\n../F/a.wav\r\n").unwrap();
+            assert_eq!((sync.finish().error, lists(&phone)), (None, vec!["Kicks.m3u".to_string(), "kicks.m3u8".to_string()]));
+            assert_eq!(order(&phone, "kicks"), ["F/a.wav", "F/b.wav"]);
+            assert_eq!(plan(&phone, &m("kicks", "a")).replaced, kicks);
+            phone.sync(&m("kicks", "a b"), &pcs);
+            assert_eq!((lists(&phone), order(&phone, "kicks")), (vec!["kicks.m3u8".to_string()], vec!["F/b.wav".to_string(), "F/a.wav".to_string()]));
+
+            put(&phone, "kicks", &["F/a.wav", "F/b.wav"]);
+            phone.sync(&m("kicks", "a b"), &[]);
+
+            // The PC respells it, and it is changed here meanwhile: the old
+            // one stays until the next plan has said so.
+            let mut sync = begin(m("Kicks", "a b"));
+            put(&phone, "kicks", &["F/b.wav"]);
+            assert_eq!(sync.finish().error, None);
+            assert_eq!((lists(&phone), order(&phone, "kicks")), (vec!["kicks.m3u8".to_string()], vec!["F/b.wav".to_string()]));
+            let (todo, done) = phone.sync(&m("Kicks", "a b"), &[]);
+            assert_eq!((todo.replaced, todo.dropped.len(), done.error, lists(&phone)), (vec!["Kicks".to_string()], 0, None, vec!["Kicks.m3u8".to_string()]));
+            assert_eq!(order(&phone, "Kicks"), ["F/b.wav", "F/a.wav"]);
+            assert!(plan(&phone, &m("Kicks", "a b")).nothing());
+
+            // Beside the PC's, and hidden by it.
+            std::fs::write(dir.join("kicks.m3u"), "../F/a.wav\r\n").unwrap();
+            let (todo, done) = phone.sync(&m("Kicks", "a b"), &[]);
+            assert_eq!((todo.replaced, done.error, lists(&phone)), (vec!["Kicks".to_string()], None, vec!["Kicks.m3u8".to_string()]));
+            assert_eq!(order(&phone, "Kicks"), ["F/b.wav", "F/a.wav"]);
+
+            // Both at once: an old spelling, and another file that is shown.
+            std::fs::write(dir.join("KICKS.m3u"), "../F/a.wav\r\n../F/b.wav\r\n").unwrap();
+            let (todo, done) = phone.sync(&m("kicks", "a b"), &[]);
+            assert_eq!((todo.replaced, done.error, lists(&phone)), (kicks.clone(), None, vec!["kicks.m3u8".to_string()]));
+            assert_eq!(order(&phone, "kicks"), ["F/a.wav", "F/b.wav"]);
+            assert!(plan(&phone, &m("kicks", "a b")).nothing());
+        }
+    }
+
+    /// The PC respells a playlist (`kicks`, now `Kicks`): it was a new one to
+    /// the phone, which lost the order it had given it.
+    #[test]
+    fn a_playlist_the_pc_respells_is_the_same_playlist() {
+        let phone = Phone::new("respelled-list");
+        let m = |name: &str, ids: &str| manifest(vec![file("a", "F/a.wav", 10), file("b", "F/b.wav", 20), file("c", "F/c.wav", 30)], &[(name, ids)]);
+        let kicks = |spelled: &str| vec![spelled.to_string()];
+        phone.sync(&m("kicks", "a b"), &[("a", A), ("b", B), ("c", C)]);
+        put(&phone, "kicks", &["F/b.wav", "F/a.wav"]);
+        // By its name alone, then with another file as well.
+        let (todo, _) = phone.sync(&m("Kicks", "a b"), &[]);
+        assert_eq!((todo.adopted, todo.written.len(), todo.dropped.len()), (kicks("Kicks"), 0, 0));
+        assert_eq!((lists(&phone), order(&phone, "Kicks")), (vec!["Kicks.m3u8".to_string()], vec!["F/b.wav".to_string(), "F/a.wav".to_string()]));
+        assert!(plan(&phone, &m("Kicks", "a b")).nothing());
+        let (todo, _) = phone.sync(&m("KICKS", "c a b"), &[("c", C)]);
+        assert_eq!((todo.written, todo.replaced.len(), todo.dropped.len()), (kicks("KICKS"), 0, 0));
+        assert_eq!((lists(&phone), order(&phone, "KICKS")), (vec!["KICKS.m3u8".to_string()], ["F/b.wav", "F/a.wav", "F/c.wav"].map(String::from).to_vec()));
+        // It is the PC's by its new name, also after a sync that was killed
+        // once the file had it: it goes when the PC drops it.
+        let dir = phone.root.join(PLAYLISTS);
+        std::fs::rename(dir.join("KICKS.m3u8"), dir.join("Kicks.m3u8")).unwrap();
+        let (todo, _) = phone.sync(&m("Kicks", "c a b"), &[]);
+        assert_eq!((todo.adopted, todo.written.len()), (kicks("Kicks"), 0));
+        assert!(plan(&phone, &m("Kicks", "c a b")).nothing());
+        let none = manifest(Vec::new(), &[]);
+        assert_eq!((phone.sync(&none, &[]).0.dropped, lists(&phone).len()), (kicks("Kicks"), 0));
+
+        // Of two that are one, a manifest's first is taken.
+        let two = manifest(vec![file("a", "F/a.wav", 10)], &[("kicks", "a"), ("Kicks", "")]);
+        let (todo, _) = phone.sync(&two, &[("a", A)]);
+        assert_eq!((todo.unplaceable, lists(&phone)), (kicks("Playlists/Kicks"), vec!["kicks.m3u8".to_string()]));
+        assert!(plan(&phone, &two).nothing());
+    }
+
+    /// The app is killed while a sync moves files whose folder the PC has
+    /// respelled: those it had moved were in no list, and stayed on the
+    /// phone when the PC dropped them.
+    #[test]
+    fn a_sync_killed_while_it_moves_files_leaves_none_for_good() {
+        for apart in [false, true] {
+            let phone = Phone::new(&format!("killed-{apart}"));
+            if apart && !tells_case_apart(&phone.root) {
+                return;
+            }
+            std::fs::create_dir(phone.root.join("F")).unwrap();
+            assert!(!apart || tells_case_apart(&phone.root.join("F")));
+            let m = |dir: &str| manifest(vec![file("a", &format!("F/{dir}/a.wav"), 10), file("b", &format!("F/{dir}/b.wav"), 20)], &[("Mix", "b a")]);
+            phone.sync(&m("Kicks"), &[("a", A), ("b", B)]);
+            // `clear` lists both at their new places, and has moved one.
+            let mut kept = Kept::load(&phone.kept);
+            kept.files.extend(["F/kicks/a.wav".to_string(), "F/kicks/b.wav".to_string()]);
+            kept.save(&phone.kept).unwrap();
+            std::fs::create_dir_all(phone.root.join("F/kicks")).unwrap();
+            std::fs::rename(phone.root.join("F/Kicks/a.wav"), phone.root.join("F/kicks/a.wav")).unwrap();
+
+            let (todo, done) = phone.sync(&m("kicks"), &[]);
+            assert_eq!((todo.fetch.len(), todo.remove.len(), todo.replaced.len(), done.error), (0, 0, 0, None));
+            assert!(phone.has("F/kicks/a.wav") && phone.has("F/kicks/b.wav") && plan(&phone, &m("kicks")).nothing());
+            assert!(!apart || !phone.root.join("F/Kicks").exists());
+            phone.sync(&manifest(Vec::new(), &[]), &[]);
+            assert!(!phone.root.join("F").exists(), "nothing of the PC's stays");
+        }
+    }
+
+    /// The playlists' files on the phone.
+    fn lists(phone: &Phone) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(phone.root.join(PLAYLISTS)).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        names
+    }
 
     /// The files a playlist on the phone names, in its order.
     fn order(phone: &Phone, name: &str) -> Vec<String> {

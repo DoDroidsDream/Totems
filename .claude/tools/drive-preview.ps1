@@ -114,7 +114,7 @@ try {
         [U]::ShowWindow($h, 9) | Out-Null; Start-Sleep -Milliseconds 400   # 9: restore
         $o = New-Object U+RECT; [U]::GetWindowRect($h, [ref]$o) | Out-Null; [U]::GetClientRect($h, [ref]$r) | Out-Null
         $w = [int]$w + ($o.R - $o.L) - $r.R; $t = [int]$t + ($o.B - $o.T) - $r.B
-        [U]::SetWindowPos($h, [IntPtr](-1), 100, 100, $w, $t, 0x10) | Out-Null; Start-Sleep -Milliseconds 600
+        [U]::SetWindowPos($h, [IntPtr](-1), $b.X + 40, $b.Y + 40, $w, $t, 0x10) | Out-Null; Start-Sleep -Milliseconds 600   # still on $Screen
         [U]::GetClientRect($h, [ref]$r) | Out-Null; "client $($r.R)x$($r.B)"
       }
       { $_ -in 'wheel', 'cwheel', 'swheel' } {

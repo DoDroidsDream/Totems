@@ -77,6 +77,25 @@ enum Tok {
     Word(String),
 }
 
+const fn curly(c: char) -> bool {
+    matches!(c, '\u{201c}' | '\u{201d}' | '\u{201e}')
+}
+
+const fn apostrophe(c: char) -> bool {
+    matches!(c, '\'' | '\u{2018}' | '\u{2019}')
+}
+
+/// Where a pair of curly quotes that opens at `c[at]` ends, if it is one. An
+/// iPhone's keyboard makes the quotes one types curly, and `“kick 01”` found
+/// nothing. They are quotes where a pair (the second may still be to come)
+/// stands round whole words, as in `“kick 01”` or `pl:“Ivory Keys”;Vox`:
+/// `ends` says what may follow it. Anywhere else, and between straight
+/// quotes, they are characters: `Take “Live”.wav` is a file's name.
+fn curly_end(c: &[char], at: usize, ends: impl Fn(char) -> bool) -> Option<usize> {
+    let end = c[at + 1..].iter().position(|&x| curly(x) || x == '"').map_or(c.len(), |n| at + 1 + n);
+    c.get(end + 1).is_none_or(|&x| ends(x)).then_some(end)
+}
+
 fn lex(q: &str) -> Vec<Tok> {
     let c: Vec<char> = q.chars().collect();
     let mut out = Vec::new();
@@ -118,13 +137,30 @@ fn lex(q: &str) -> Vec<Tok> {
                 i += 1;
                 continue;
             }
+            let names = is_pl(&w);
+            let ends = |x: char| x.is_whitespace() || x == '|' || x == '>' && depth > 0 || x == ';' && names;
+            // The app's own straight quote, closed on such a keyboard.
+            if in_q && curly(ch) && !c[i..].contains(&'"') && c.get(i + 1).is_none_or(|&x| ends(x)) {
+                in_q = false;
+                i += 1;
+                continue;
+            }
             if !in_q {
                 if ch.is_whitespace() || ch == '|' {
                     break;
                 }
+                if curly(ch)
+                    && (w.is_empty() || w.ends_with(':') || names && w.ends_with(';'))
+                    && let Some(end) = curly_end(&c, i, ends)
+                {
+                    w.extend(&c[i + 1..end]);
+                    quoted = true;
+                    i = end + 1;
+                    continue;
+                }
                 if ch == '>' && depth > 0 {
                     let next = c.get(i + 1);
-                    if next.is_none_or(|n| n.is_whitespace() || matches!(n, '|' | '>' | '<' | '!' | '"')) {
+                    if next.is_none_or(|n| n.is_whitespace() || matches!(n, '|' | '>' | '<' | '!' | '"') || curly(*n)) {
                         break;
                     }
                 }
@@ -253,8 +289,8 @@ impl Parser<'_> {
             Tok::Word(w) => {
                 let w = w.clone();
                 self.pos += 1;
-                match term(&w, self.opts, &mut self.pls) {
-                    Ok(t) => t.map(Node::Term),
+                match word(&w, self.opts, &mut self.pls) {
+                    Ok(n) => n,
                     Err(e) => {
                         // Nothing after it counts: 7 KB of regexes too big
                         // to compile took 22 s to be refused one by one.
@@ -388,6 +424,44 @@ fn term(word: &str, opts: &Options, pls: &mut Vec<Vec<String>>) -> Result<Option
     text_term(w, case, path, regex)
 }
 
+/// A word's term. With an apostrophe in it, one for each way of writing
+/// that: a file is called `don't`, and an iPhone's keyboard types `don’t`
+/// (and the other way round). As typed, all alike, or as such a keyboard
+/// makes them, `‘n’`.
+fn word(w: &str, opts: &Options, pls: &mut Vec<Vec<String>>) -> Result<Option<Node>, String> {
+    let t = term(w, opts, pls)?;
+    let (text, name) = match &t {
+        Some(Term::Text { finder, case, path, .. }) if w.contains(apostrophe) => (finder.needle(), !case && !path),
+        Some(Term::Glob { pat, case, path, .. }) if w.contains(apostrophe) => (&pat[..], !case && !path),
+        _ => return Ok(t.map(Node::Term)),
+    };
+    // What every way has in it, for the one quick look at all the names
+    // (`prefilter`; one letter finds too many). A wildcard, which isn't
+    // highlighted.
+    let text = String::from_utf8_lossy(text);
+    let same = text.split(|c| apostrophe(c) || matches!(c, '*' | '?')).max_by_key(|s| s.len()).filter(|s| name && s.len() > 1);
+    let same = same.map_or(Ok(None), |s| text_term(&format!("*{s}*"), false, false, false))?;
+
+    let mut after = false;
+    let typed = w.chars().map(|c| {
+        let mark = if after { '\u{2019}' } else { '\u{2018}' };
+        after = c.is_alphanumeric();
+        if apostrophe(c) { mark } else { c }
+    });
+    let mut ways = vec![w.to_string(), typed.collect()];
+    ways.extend(["'", "\u{2019}", "\u{2018}"].map(|mark| w.replace(apostrophe, mark)));
+    ways.sort();
+    ways.dedup();
+    let mut each = Vec::new();
+    for way in ways {
+        each.extend(term(&way, opts, pls)?.map(Node::Term));
+    }
+    Ok(Some(match same {
+        Some(same) => Node::And(vec![Node::Term(same), Node::Or(each)]),
+        None => Node::Or(each),
+    }))
+}
+
 /// A compiled query.
 pub struct Query {
     root: Option<Node>,
@@ -399,11 +473,14 @@ pub struct Query {
     paths: Option<(Vec<String>, bool)>,
 }
 
+fn is_pl(word: &str) -> bool {
+    word.get(..3).is_some_and(|h| h.eq_ignore_ascii_case("pl:"))
+}
+
 /// Does the query name a playlist (`pl:` at the start of a word)? Cheap,
 /// for the UI: a `pl:` search shows playlist order.
 pub fn mentions_playlist(q: &str) -> bool {
-    q.split(|c: char| c.is_whitespace() || matches!(c, '<' | '!' | '|' | '"'))
-        .any(|w| w.get(..3).is_some_and(|h| h.eq_ignore_ascii_case("pl:")))
+    q.split(|c: char| c.is_whitespace() || matches!(c, '<' | '!' | '|' | '"') || curly(c)).any(is_pl)
 }
 
 /// A `pl:` word at the start of the query, without its quotes
@@ -416,7 +493,7 @@ fn leading_pl(q: &str) -> Option<(String, &str)> {
         !quoted && c.is_whitespace()
     });
     let (w, rest) = q.split_at(end.unwrap_or(q.len()));
-    w.get(..3).is_some_and(|h| h.eq_ignore_ascii_case("pl:")).then(|| (w.replace('"', ""), rest.trim_start()))
+    is_pl(w).then(|| (w.replace('"', ""), rest.trim_start()))
 }
 
 /// The query as one literal Windows path (`F:\x y\z.wav`, `\\server\x`,
@@ -811,17 +888,12 @@ fn eval(n: &Node, ix: &Index, i: usize, b: &mut Bufs, t: Tables) -> bool {
 /// single SIMD pass over the packed name buffer: a word, or a wildcard
 /// term's longest literal (`*_0123.wav` looks for `_0123.wav`; 7.1 ms of
 /// matching every name became 0.6 ms over 2.3M files).
-fn prefilter(root: &Node) -> Option<&memmem::Finder<'static>> {
-    fn pick(n: &Node) -> Option<&memmem::Finder<'static>> {
-        match n {
-            Node::Term(Term::Text { finder, case: false, path: false, .. }) => Some(finder),
-            Node::Term(Term::Glob { lit: Some(lit), case: false, path: false, .. }) => Some(lit),
-            _ => None,
-        }
-    }
-    match root {
-        Node::And(v) => v.iter().filter_map(pick).max_by_key(|f| f.needle().len()),
-        n => pick(n),
+fn prefilter(n: &Node) -> Option<&memmem::Finder<'static>> {
+    match n {
+        Node::Term(Term::Text { finder, case: false, path: false, .. }) => Some(finder),
+        Node::Term(Term::Glob { lit: Some(lit), case: false, path: false, .. }) => Some(lit),
+        Node::And(v) => v.iter().filter_map(prefilter).max_by_key(|f| f.needle().len()),
+        _ => None,
     }
 }
 
@@ -857,10 +929,17 @@ struct Resolved {
     lists: Vec<String>,
 }
 
+/// The playlist called `name` but for how its apostrophes are written.
+fn any_apostrophe(pls: &Playlists, name: &str) -> Option<usize> {
+    let plain = |name: &str| crate::playlist::name_key(name).replace(apostrophe, "'");
+    let name = name.contains(apostrophe).then(|| plain(name))?;
+    pls.lists.iter().position(|l| plain(&l.name) == name)
+}
+
 fn resolve(ix: &Index, pls: &Playlists, names: &[String], missing: &mut usize, counted: &mut Vec<usize>) -> Resolved {
     let mut r = Resolved { order: Vec::new(), set: vec![0; ix.len().div_ceil(64)], lists: Vec::new() };
     let picked: Vec<usize> =
-        if names.is_empty() { (0..pls.lists.len()).collect() } else { names.iter().filter_map(|n| pls.position(n)).collect() };
+        if names.is_empty() { (0..pls.lists.len()).collect() } else { names.iter().filter_map(|n| pls.position(n).or_else(|| any_apostrophe(pls, n))).collect() };
     for li in picked {
         let l = &pls.lists[li];
         if r.lists.contains(&l.name) {
@@ -1098,6 +1177,83 @@ mod tests {
         );
         assert_eq!(hits(r#""f:\samples\big fish audio e-lab\vol. 1\!!x y.wav""#).len(), 1, "quoted, any case, with !");
         assert_eq!(hits(r"F:\Samples\Big Fish Audio e-Lab\Vol. 1").len(), 3, "a folder lists its files");
+    }
+
+    /// An iPhone's keyboard types curly quotes: `“kick 01”` and `don’t`
+    /// found nothing.
+    #[test]
+    fn curly_quotes_are_quotes_where_they_stand_for_them() {
+        for (q, want) in [
+            ("“kick 01”", r#""kick 01""#),
+            ("„kick 01“ x", r#""kick 01" x"#),
+            ("”kick 01” !“a b”|“c d”", r#""kick 01" !"a b"|"c d""#),
+            ("pl:“Ivory Keys” kick", r#"pl:"Ivory Keys" kick"#),
+            ("pl:“Ivory Keys”;Vox;“A b” x", r#"pl:"Ivory Keys";Vox;"A b" x"#),
+            ("<“a b”>", r#"<"a b">"#),
+            ("<a|b>“c d”", r#"<a|b>"c d""#),
+            // The second still to come; and one of each kind.
+            ("“kick 0", r#""kick 0""#),
+            ("“kick 01\" x", r#""kick 01" x"#),
+            ("pl:\"Ivory Keys” kick", r#"pl:"Ivory Keys" kick"#),
+            ("<pl:\"Ivory Keys;Vox”> kick", r#"<pl:"Ivory Keys;Vox"> kick"#),
+            ("“”", r#""""#),
+            ("“", r#""""#),
+            // Characters: inside a word, round a part of one, between straight quotes.
+            ("Track“Live”.wav", r#""Track“Live”.wav""#),
+            ("“Live”.wav", r#""“Live”.wav""#),
+            ("“Live”;x", r#""“Live”;x""#),
+            ("Hey!“Live” x", r#""Hey!“Live”" x"#),
+            (r#""a “b c” d" “e f”"#, r#""a “b c” d" "e f""#),
+        ] {
+            assert!(lex(q) == lex(want), "{q}");
+            assert!(Query::parse(q, &Options::default()).is_ok(), "{q}");
+        }
+        assert!(mentions_playlist("kick “pl:a b”") && mentions_playlist("pl:“a b”"));
+
+        let e = |name: &str| RawEntry { dir: 0, name: name.into(), size: 1, mtime: 0 };
+        let names = ["Kick 01.wav", "01 Kick.wav", "Don't.wav", "Don’t Go.wav", "Dont.wav", "Track “Live”.wav", "Rock ‘n’ Roll.wav", "Drum 'n' Bass.wav", "Don’t ‘Mix'.wav"];
+        let ix = Index::build(vec!["/lib/Don't".into()], names.map(e).into());
+        let opts = Options::default();
+        let hits = |q: &str, opts: &Options| {
+            let q = Query::parse(q, opts).unwrap();
+            search(&ix, &q, SortKey::Name, true).iter().map(|&i| ix.name(i as usize).to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(hits("“kick 01”", &opts), ["Kick 01.wav"]);
+        assert_eq!(hits("track “live”", &opts), ["Track “Live”.wav"]);
+        assert_eq!(hits("“Live”.wav", &opts), ["Track “Live”.wav"]);
+        for q in ["don't", "don’t", "DON‘T", "“don’t”", "don’t*", "*on't*"] {
+            assert_eq!(hits(q, &opts), ["Don't.wav", "Don’t Go.wav", "Don’t ‘Mix'.wav"], "{q}");
+        }
+        for q in ["'n'", "‘n’", "’n’", "*'n'*"] {
+            assert_eq!(hits(q, &opts), ["Drum 'n' Bass.wav", "Rock ‘n’ Roll.wav"], "{q}");
+        }
+        // Every file by its own name, however its marks are mixed.
+        for name in names {
+            assert!(hits(&format!("\"{name}\""), &opts).contains(&name.to_string()), "{name}");
+        }
+        assert_eq!(hits("!don’t kick", &opts).len(), 2);
+        assert_eq!(hits("path:don’t", &opts).len(), names.len(), "the folder's name");
+        assert_eq!(hits("don’t", &Options { match_case: true, ..Default::default() }).len(), 0);
+        assert_eq!(hits("Don’t", &Options { match_case: true, ..Default::default() }).len(), 3);
+        // As quick as another word: the names are looked through once, for `don`.
+        for q in ["don’t", "*don't*", "don’t 01"] {
+            let q = Query::parse(q, &opts).unwrap();
+            assert_eq!(prefilter(q.root.as_ref().unwrap()).unwrap().needle(), b"don");
+        }
+        assert_eq!(Query::parse("don’t", &opts).unwrap().highlights, ["don't", "don‘t", "don’t"]);
+
+        // A playlist's name, either way round; and each playlist by the search the app makes for it.
+        let lists = ["Don't Stop", "Rock ’n’ Roll", "“Live”", "Live", "„Tief“ 2", "A “b”"];
+        let list = |name: &str| crate::playlist::Playlist { name: name.into(), file: name.into(), paths: vec![ix.full_path(0)] };
+        let pls = Playlists { dir: "/p".into(), lists: lists.map(list).into() };
+        let found = |q: &str| search_in(&ix, &Query::parse(q, &opts).unwrap(), SortKey::Playlist, true, &pls).lists;
+        for (q, want) in [("pl:“don’t stop”", 0), ("pl:\"Don't Stop\"", 0), ("pl:\"rock 'n' roll\"", 1), ("pl:“rock ‘n’ roll”", 1), ("pl:“live”", 3)] {
+            assert_eq!(found(q), [lists[want]], "{q}");
+        }
+        for name in lists {
+            assert_eq!(found(&crate::playlist::playlist_query(&[name])), [name]);
+        }
+        assert_eq!(found(&crate::playlist::playlist_query(&["“Live”", "Live"])).len(), 2);
     }
 
     #[test]
@@ -1611,7 +1767,7 @@ mod bench {
             ("vendor7\\ rain", SortKey::Path), ("size:>40mb", SortKey::Size), ("zzzz", SortKey::Name),
             ("regex:^door_s.*7\\.flac$", SortKey::Name),
             ("\\Libraries\\Vendor7\\", SortKey::Name), ("path:vendor7 rain", SortKey::Name), ("!vendor7\\ door", SortKey::Name),
-            ("path:door", SortKey::Name), ("slam\\1", SortKey::Name), ("ext:wav", SortKey::Name), ("!door", SortKey::Name), ("size:>1mb", SortKey::Modified),
+            ("path:door", SortKey::Name), ("do'r", SortKey::Name), ("*do'r*", SortKey::Name), ("slam\\1", SortKey::Name), ("ext:wav", SortKey::Name), ("!door", SortKey::Name), ("size:>1mb", SortKey::Modified),
             ("size:>37600kb", SortKey::Modified), ("size:>24mb", SortKey::Modified), ("size:>43mb", SortKey::Modified),
         ] {
             let qq = Query::parse(q, &Options::default()).unwrap();

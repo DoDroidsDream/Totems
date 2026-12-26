@@ -68,21 +68,30 @@ pub(super) fn with_subtext(ui: &egui::Ui, p: Palette, name: &str, colour: Color3
 
 /// A row for each playlist: a tick, its name and how many lines it has.
 /// Returns the playlist whose tick was clicked. Export for Phone and Phone
-/// Sync share the ticks (`Config::export_off`).
-pub(super) fn playlist_ticks(ui: &mut egui::Ui, p: Palette, lists: &[Playlist], off: &[String]) -> Option<String> {
+/// Sync share the ticks (`Config::export_off`). `lost`: files that can't be
+/// read. Each has a row with no number, so that its tick can be cleared:
+/// while it is ticked, no phone is told what there is (`App::pump_sync`).
+pub(super) fn playlist_ticks(ui: &mut egui::Ui, p: Palette, lists: &[Playlist], lost: &[PathBuf], off: &[String]) -> Option<String> {
+    let mut rows: Vec<(String, String)> = lists.iter().map(|l| (l.name.clone(), fmt_int(l.paths.len() as u64))).collect();
+    for name in lost.iter().filter_map(|file| file.file_stem()).map(|name| name.to_string_lossy()) {
+        if !lists.iter().any(|l| l.name == name) {
+            rows.push((name.into_owned(), String::new()));
+        }
+    }
+    rows.sort_by_cached_key(|(name, _)| crate::playlist::name_key(name));
     let mut clicked = None;
     egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
-        for l in lists {
-            let on = !off.contains(&l.name);
+        for (name, lines) in &rows {
+            let on = !off.contains(name);
             ui.horizontal(|ui| {
                 if tick_square(ui, p, on).clicked() {
-                    clicked = Some(l.name.clone());
+                    clicked = Some(name.clone());
                 }
-                ui.label(with_subtext(ui, p, &l.name, if on { p.text } else { p.dim }, &fmt_int(l.paths.len() as u64)));
+                ui.label(with_subtext(ui, p, name, if on { p.text } else { p.dim }, lines));
             });
         }
-        if lists.is_empty() {
+        if rows.is_empty() {
             ui.label(RichText::new("No playlists").font(subtext()).color(p.dim));
         }
     });
@@ -229,7 +238,8 @@ impl App {
             .frame(egui::Frame::window(&ctx.global_style()).inner_margin(egui::Margin { left: 6, right: 8, top: 6, bottom: 6 }))
             .show(ctx, |ui| {
                 // Not while it copies: the count below is of what is being copied.
-                let clicked = playlist_ticks(ui, p, &self.pls.lists, &self.cfg.export_off);
+                // No row for a file that can't be read: it isn't copied.
+                let clicked = playlist_ticks(ui, p, &self.pls.lists, &[], &self.cfg.export_off);
                 if !running {
                     toggled = clicked;
                 }
