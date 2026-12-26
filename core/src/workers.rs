@@ -169,21 +169,33 @@ impl InfoCache {
 
 // -------------------------------------------------------------- waveform
 
+/// What a wave holds besides its peaks. The desktop wants the finer peaks
+/// (its strip zooms) and no loudness; the phone app, whose strip never
+/// zooms and draws the loudness, the other way round.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Want {
+    /// `Wave::fine`: about 0.5 MB for a long file, 1 MB at most.
+    pub fine: bool,
+    /// `Wave::power`.
+    pub power: bool,
+}
+
 pub struct Wave {
     /// (min, max) per block of `block` frames.
     pub peaks: RwLock<Vec<(f32, f32)>>,
     /// How loud each block of `peaks` is, where that was asked for
-    /// (`Waves::with_power`; empty otherwise): the mean of the squares of its
+    /// (`Want::power`; empty otherwise): the mean of the squares of its
     /// samples, every channel alike. Never negative, never NaN or infinite;
     /// its square root is the block's RMS. As long as `peaks` and block for
     /// block with it, for a reader who holds `peaks`' lock while reading this
     /// one: the two are written together under that lock.
     pub power: RwLock<Vec<f32>>,
-    with_power: bool,
+    want: Want,
     pub block: RwLock<usize>,
     pub expected_blocks: RwLock<Option<usize>>,
     /// Long files: the same, `FINE` times finer, for a zoomed view. Empty
-    /// for the rest: a close-up of a short file is read in no time.
+    /// for the rest (a close-up of a short file is read in no time), and
+    /// where it wasn't asked for (`Want::fine`).
     pub fine: RwLock<Vec<(f32, f32)>>,
     /// The frames there were, once `done`: a header can claim more or fewer.
     pub frames: AtomicU64,
@@ -194,19 +206,21 @@ pub struct Wave {
 }
 
 impl Wave {
+    #[cfg(test)]
     fn new() -> Self {
-        Self::make(false)
+        Self::wanting(Want { fine: true, power: false })
     }
 
+    #[cfg(test)]
     fn with_power() -> Self {
-        Self::make(true)
+        Self::wanting(Want { fine: true, power: true })
     }
 
-    fn make(with_power: bool) -> Self {
+    fn wanting(want: Want) -> Self {
         Self {
             peaks: RwLock::new(Vec::new()),
             power: RwLock::new(Vec::new()),
-            with_power,
+            want,
             block: RwLock::new(256),
             expected_blocks: RwLock::new(None),
             fine: RwLock::new(Vec::new()),
@@ -227,24 +241,28 @@ impl Wave {
 pub struct Waves {
     cache: Mutex<VecDeque<(PathBuf, Stamp, Arc<Wave>)>>,
     tx: crossbeam_channel::Sender<(PathBuf, Arc<Wave>)>,
-    power: bool,
+    want: Want,
 }
 
 impl Waves {
+    /// The desktop's: the finer peaks for its zoom, no loudness.
     pub fn new(repaint: Repaint) -> Arc<Self> {
-        Self::start(repaint, false)
+        Self::wanting(repaint, Want { fine: true, power: false })
     }
 
     /// As `new`, and every wave also gets `Wave::power`: for a drawing that
     /// shows how loud a file is inside its peaks. It costs a second pass
     /// over each packet (see the budgets), so only who draws it asks.
     pub fn with_power(repaint: Repaint) -> Arc<Self> {
-        Self::start(repaint, true)
+        Self::wanting(repaint, Want { fine: true, power: true })
     }
 
-    fn start(repaint: Repaint, power: bool) -> Arc<Self> {
+    /// Waves that hold what `want` says and no more: the finer peaks of 64
+    /// long files are 34 MB (67 at most) that a strip which never zooms
+    /// never reads.
+    pub fn wanting(repaint: Repaint, want: Want) -> Arc<Self> {
         let (tx, rx) = crossbeam_channel::unbounded::<(PathBuf, Arc<Wave>)>();
-        let me = Arc::new(Self { cache: Mutex::new(VecDeque::new()), tx, power });
+        let me = Arc::new(Self { cache: Mutex::new(VecDeque::new()), tx, want });
         let weak = Arc::downgrade(&me);
         std::thread::Builder::new()
             .name("waveform".into())
@@ -304,7 +322,7 @@ impl Waves {
                 return w;
             }
         }
-        let w = Arc::new(if self.power { Wave::with_power() } else { Wave::new() });
+        let w = Arc::new(Wave::wanting(self.want));
         c.push_back((path.to_path_buf(), stamp, w.clone()));
         while c.len() > 64 {
             c.pop_front();
@@ -407,7 +425,7 @@ fn compute(
         Some(f) if f > 0 => ((f / 4096) as usize).max(16),
         _ => 256,
     };
-    let per = if block >= FINE_FROM { FINE } else { 1 };
+    let per = if block >= FINE_FROM && wave.want.fine { FINE } else { 1 };
     block -= block % per;
     let expected = src.info.frames.map(|f| (f as usize).div_ceil(block));
     *wave.block.write() = block;
@@ -419,7 +437,7 @@ fn compute(
     let mut local: Vec<(f32, f32)> = Vec::new();
     // `Wave::power`, pushed wherever `local` is: the squares of the block
     // being read, added up, and how many samples they are.
-    let with_power = wave.with_power;
+    let with_power = wave.want.power;
     let mut local_power: Vec<f32> = Vec::new();
     let (mut sq, mut count) = (0f64, 0u64);
     // Read a unit at a time: a block of `fine` if it's kept (`per` of them
@@ -970,6 +988,46 @@ mod tests {
         let _ = std::fs::remove_file(p);
     }
 
+    /// Without the finer peaks (`Want::fine` off, as the phone app asks) a
+    /// long file has none, and its overview and loudness are what is in the
+    /// file, block for block; a short file is the same either way.
+    #[test]
+    fn a_wave_holds_no_finer_peaks_where_none_are_wanted() {
+        crate::indexer::sweep_test_temp();
+        let p = std::env::temp_dir().join(format!("totems-nofine-{}.wav", std::process::id()));
+        let read = |p: &Path, want: Want| {
+            let wave = Wave::wanting(want);
+            let (_tx, rx) = crossbeam_channel::unbounded();
+            let repaint: Repaint = Arc::new(|| {});
+            assert!(compute(p, &wave, &rx, &repaint));
+            wave
+        };
+        let phone = Want { fine: false, power: true };
+        saw_wav(&p, 100.013);
+        let (mut s, mut buf, mut x) = (Source::open(&p).unwrap(), Vec::new(), Vec::new());
+        while s.next(&mut buf).is_some() {
+            x.extend_from_slice(&buf);
+        }
+        let (wave, desktop) = (read(&p, phone), read(&p, Want { fine: true, power: false }));
+        let block = *wave.block.read();
+        assert!(block >= FINE_FROM, "a long file: {block}");
+        assert!(wave.fine.read().is_empty() && !desktop.fine.read().is_empty());
+        assert_eq!(*wave.peaks.read(), x.chunks(block).map(min_max).collect::<Vec<_>>());
+        assert_eq!(wave.power.read().len(), wave.peaks.read().len());
+        for (i, (a, c)) in wave.power.read().iter().zip(x.chunks(block)).enumerate() {
+            let want = (c.iter().map(|&v| v as f64 * v as f64).sum::<f64>() / c.len() as f64) as f32;
+            assert!((a - want).abs() <= 1e-5 * want.max(1e-3), "block {i}: {a} for {want}");
+        }
+        assert_eq!(wave.read_frames(), Some(x.len() as u64));
+        assert!((4096..4200).contains(&wave.peaks.read().len()), "{}", wave.peaks.read().len());
+        // A short file: the same waves, wanted or not.
+        saw_wav(&p, 20.0);
+        let (a, b) = (read(&p, phone), read(&p, Want { fine: true, power: true }));
+        assert!(a.fine.read().is_empty() && b.fine.read().is_empty());
+        assert_eq!((&*a.peaks.read(), &*a.power.read()), (&*b.peaks.read(), &*b.power.read()));
+        let _ = std::fs::remove_file(&p);
+    }
+
     #[test]
     fn sum_of_squares_matches_naive_and_stays_finite() {
         let x: Vec<f32> = (0..1000).map(|i| ((i * 7919) % 2001) as f32 / 1000.0 - 1.0).collect();
@@ -1124,6 +1182,15 @@ mod tests {
             }
         }
         println!("least of 5: waveform {plain:.1} ms, with loudness {loud:.1} ms (+{:.1} ms)", loud - plain);
+        // As the phone app asks: the loudness, no finer peaks.
+        let mut phone = f64::MAX;
+        for _ in 0..5 {
+            let wave = Wave::wanting(Want { fine: false, power: true });
+            let t = std::time::Instant::now();
+            assert!(compute(&p, &wave, &rx, &repaint));
+            phone = phone.min(t.elapsed().as_secs_f64() * 1e3);
+        }
+        println!("least of 5: loudness and no finer peaks {phone:.1} ms; the finer peaks are {} KB", wave.fine.read().len() * 8 / 1024);
         // The two passes alone, over as many samples in pieces the size the
         // blocks cut this file's packets to: the least of five each.
         let block = *wave.block.read();
