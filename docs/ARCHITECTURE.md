@@ -912,23 +912,27 @@ plays what is there; it is past the end only when the seek fails.
   dictation keyboard listened 1.03 to 1.30 s after it was asked with Totems' session active,
   0.20 to 0.23 s without (the phone app's log against his recordings). `Player::rest_output`
   stops the stream we hold (cpal's `Stream::pause`) and keeps it; `wake_output` starts it
-  again. It refuses while a sound plays or is about to. While it rests the player starts
-  nothing by itself: a sound asked for without a wake says Playing with a still playhead, and
-  `poll` does not open a dead output again (headphones that drop out reach a paused stream as
-  an error too, and an open would start a unit and take the session back); the next play
-  opens a dead one, and an open ends the rest. The phone app rests when nothing has played
-  for a few seconds and wakes before anything it starts. The desktop never rests: its stream
-  runs from start to exit and plays silence, so that a sound starts with no wait (the
-  no-handshake switch above is untouched). Tested on a real output on Windows; on a phone it
-  is the Mac session's to see. **At rest from the start** (`Player::start_resting`, for the
-  phone app; `Player::start` and the desktop are as they were): the output is built and not
-  started, since a started unit takes the session and only opening Totems stopped another
-  app's music. Read in cpal 0.18.2: building a stream on iOS makes the RemoteIO unit and
-  initialises it; only `Stream::play` starts it. Whether initialising alone leaves another
-  app's music playing is not seen from here: the phone decides, and if it does not, the
-  build itself must wait for the first wake. `wake_output` waits for an output still being
-  opened at start-up (one built at rest would otherwise come in after the wake and never be
-  started).
+  again. It refuses while a sound plays or is about to. **At rest nothing is opened or
+  started but by the wake**: not by `poll` (headphones that drop out reach a paused stream as
+  an error too), not by a play or a seek (`set_device` does open; the phone never calls it).
+  An open starts a unit, and at rest the session is
+  another app's: iOS may refuse the start, or the unit takes the session back. A sound asked
+  for meanwhile says Playing with a still playhead, also with a dead output or none
+  (`Player::has_output`), and the decoder is told nothing while there is none
+  (`Player::tell`). The phone app rests when nothing has played for a few seconds and wakes
+  before anything it starts. The desktop never rests: its stream runs from start to exit and
+  plays silence, so that a sound starts with no wait (the no-handshake switch above is
+  untouched). **At rest from the start** (`Player::start_resting`, for the phone app;
+  `Player::start` and the desktop are as they were): no output is opened at launch, where a
+  started unit stopped another app's music. **What the wake opens** (`Player::stale`): an
+  output if there is none, a new one if the held one died, or if one opened now would have
+  another rate or channel count. On iOS a change of route is no dead stream
+  (`player::fatal`), so an output opened in the shape another app had the route in (a
+  headset in a call is mono at a low rate) would otherwise be kept until a restart. The sound
+  asked for, or paused, goes on from its spot. The open blocks the wake (20 to 50 ms on
+  Windows). A wake that finds no device fails, says why in `Player::device_error`, and leaves
+  the player at rest for the next one. Tested on a real output on Windows; on a phone it is
+  the Mac session's to see.
 - **At start-up** the output opens on a thread of its own (`Player::start`), so the first frame
   doesn't wait for it. `Player::poll` takes it in; a sound asked for sooner waits for it
   (`ensure_output`), and no second open starts meanwhile (`finish_opening`).
