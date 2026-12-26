@@ -133,8 +133,9 @@ peaks in it.
   artwork looks good as well"] Two ticks at the foot of `≡`, Spectrum and Album Artwork: one or the other, never
   both, kept between runs. The ticked one is a section over the bottom of the list
   (`safeAreaInset`: the list scrolls clear of it and neither the list nor the waveform moves),
-  from screen edge to screen edge, with a black line along its top and the waveform's own line
-  under it. Its top edge is dragged like the waveform's: 200 points to start with, 90 at least,
+  from screen edge to screen edge, with the waveform's own line under it. Album Artwork has a
+  black line along its top; Spectrum has none ([Liam, 2026-12-26] nothing there "distinct from
+  the rest of the analyzer": it begins where the list's grey ends). Its top edge is dragged like the waveform's: 200 points to start with, 90 at least,
   never so tall that the list has fewer than three rows.
   - **Spectrum is the desktop's analyser, drawn again and worked out once.** `totems_spectrum`
     is `spectrum::Spectrum::step` and what it holds (the curve, the peak line, the two traces, up

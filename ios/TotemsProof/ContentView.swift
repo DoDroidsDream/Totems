@@ -61,11 +61,16 @@ struct ContentView: View {
         max(Self.panelLeast, room - searchHeight - transportHeight - statusHeight - min(waveHeight, waveHeightMost) - 3 * 65)
     }
 
-    /// The section itself: a black line along its top (the line under the
-    /// list is between it and the waveform), and its top edge is dragged.
+    /// The section itself (the line under the list is between it and the
+    /// waveform); its top edge is dragged. Over the picture a black line
+    /// along the top. [Liam, 2026-12-26] None over the analyser: nothing
+    /// there that is "distinct from the rest of the analyzer", which
+    /// begins where the list ends.
     private func section(_ kind: PanelKind) -> some View {
         VStack(spacing: 0) {
-            line
+            if kind == .artwork {
+                line
+            }
             Group {
                 switch kind {
                 case .spectrum: SpectrumView(feed: engine.feed)
