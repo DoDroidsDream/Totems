@@ -219,6 +219,9 @@ peaks in it.
   "No preview" is asked again once a second (the core tries a file again when its time has
   come). What the engine says is wrong (`totems_error`) leaves the status line when it is
   no longer so; it stayed until another row was touched, over the counts and a sync's Stop.
+- **The phone keeps no finer peaks** (`Waves::wanting(_, Want { fine: false, power: true })`
+  in `ios/ffi`): its strip never zooms, and the 64 waves kept held 34 MB of them (67 at
+  most; the core's figures, e405375).
 - **The bars, put by.** [Liam, 2026-12-26: "save the design somewhere but remove waveform bars as
   an option. I like the other version more"] A second drawing of the waveform that was on his
   phone beside the one above, under `≡` › Waveform Bars (commits `c34524c` to `46643ef` hold

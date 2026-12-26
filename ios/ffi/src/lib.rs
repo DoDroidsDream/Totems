@@ -48,7 +48,7 @@ use totems_core::indexer::Indexer;
 use totems_core::player::{Player, State};
 use totems_core::playlist::{self, Done, Io, Loaded, Playlist, Playlists, Seen, next_row, playlist_query, shuffled_row};
 use totems_core::query::{self, Options, Query, SortKey};
-use totems_core::workers::Waves;
+use totems_core::workers::{Want, Waves};
 
 /// As the desktop's (src/app.rs).
 const FOLLOWERS: usize = 100;
@@ -258,7 +258,7 @@ pub fn start(root: &Path) -> Totems {
     let lookout = Arc::new(Lookout { front: AtomicBool::new(true), stop: AtomicBool::new(false), playlists: AtomicBool::new(false) });
     let (root, ix, me) = (root.to_path_buf(), indexer.clone(), lookout.clone());
     let looking = std::thread::Builder::new().name("lookout".into()).spawn(move || look_out(root, lists, since, ix, me)).ok();
-    Totems { indexer, waves: Waves::with_power(quiet), inner: Mutex::new(inner), lookout, looking, watch: Arc::new(watch::Watch::new()), watching: Mutex::new(None) }
+    Totems { indexer, waves: Waves::wanting(quiet, Want { fine: false, power: true }), inner: Mutex::new(inner), lookout, looking, watch: Arc::new(watch::Watch::new()), watching: Mutex::new(None) }
 }
 
 impl Drop for Totems {
