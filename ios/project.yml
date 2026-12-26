@@ -34,6 +34,8 @@ targets:
       properties:
         CFBundleDisplayName: Totems
         UILaunchScreen: {}
+        # The two faces in TotemsProof/Fonts (Faces.swift).
+        UIAppFonts: [GrenzeGotisch.ttf, Jacquard12-Regular.ttf]
         # The Documents folder shows in the Files app and in Finder: audio
         # copied there is indexed.
         UIFileSharingEnabled: true

@@ -106,8 +106,16 @@ peaks in it.
   Unlike the desktop's, the ticks are kept by path through other searches, so files of several
   searches go in together, in the order ticked (the desktop: list order). While any is ticked
   nothing moves on when a file ends, as on the desktop with several rows selected.
-- **The screen:** search box with a `pl:` button (File › Playlists as a pop-out: a touch searches
-  one); the list. [Liam, 2026-12-26, approved on his phone] As on the desktop, the list stands
+- **The screen:** [Liam, 2026-12-26: "I want the Jacquard only for the Totems heading and then
+  Grenze Gotisch for the file names", the two faces of his notes; on his phone: "this is all so
+  dope"] a heading, "Totems" in Jacquard 12 at 36 points (a multiple of its grid of 12, so its
+  squares stay whole), 40 points high, on the search box's left side; the
+  search box with a `pl:` button (File › Playlists as a pop-out: a touch searches
+  one); the list, its names in Grenze Gotisch ExtraLight (weight 200 of the one variable file)
+  at 18 points, where the system's face stood at 16: its letters are lower. Folders and all
+  else stay in the system's face. Both are Google Fonts under the Open Font Licence, in
+  `ios/TotemsProof/Fonts` with their licences beside them (`Faces.swift`, `UIAppFonts` in
+  `project.yml`). [Liam, 2026-12-26, approved on his phone] As on the desktop, the list stands
   between the search box's left and right sides (the style guide's columns L and A, 12 points
   in), from under the gap below the box to the waveform's top line; names and folders stay
   between them, 6 points in, and a selected row is lit between them ("always keep this

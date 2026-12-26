@@ -42,7 +42,10 @@ struct ContentView: View {
     @State private var panelHeightWas: CGFloat?
     private static let panelLeast: CGFloat = 90
 
-    private let searchHeight: CGFloat = 50
+    /// [Liam, 2026-12-26, to try] The heading's line, over the search box.
+    private static let headingHeight: CGFloat = 40
+    /// The heading and the search box under it.
+    private let searchHeight: CGFloat = 50 + headingHeight
     private let transportHeight: CGFloat = 44
     private let statusHeight: CGFloat = 22
 
@@ -132,6 +135,7 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            heading
             searchBox
             // [Liam, 2026-12-26] As on the desktop, the names and folders
             // stay between the search box's left and right sides (its
@@ -178,6 +182,18 @@ struct ContentView: View {
     /// One physical pixel, black: every line there is.
     private var line: some View {
         Pal.line.frame(height: 1 / scale)
+    }
+
+    /// [Liam, 2026-12-26, to try] The app's name in Jacquard 12, on the
+    /// search box's left side.
+    private var heading: some View {
+        Text("Totems")
+            .font(Face.heading(36))
+            .foregroundColor(Pal.text)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: Self.headingHeight, alignment: .bottom)
+            .padding(.horizontal, wavePad)
+            .accessibilityIdentifier("heading")
     }
 
     private var searchBox: some View {
@@ -415,9 +431,9 @@ struct ContentView: View {
                 // Between the search box's two sides, and lit between them: the ticked
                 // rows, or else the file last played; a lifted row too.
                 VStack(alignment: .leading, spacing: 1) {
-                    fading(hit.name, size: 16, color: Pal.text)
+                    fading(hit.name, font: Face.name(18), color: Pal.text)
                     if engine.showPath {
-                        fading(place(hit.folder), size: 12, color: Pal.dim)
+                        fading(place(hit.folder), font: .system(size: 12), color: Pal.dim)
                     }
                 }
                 .padding(.horizontal, namePad)
@@ -441,9 +457,9 @@ struct ContentView: View {
     /// that runs off the screen: a text too long for the row is drawn whole
     /// as far as the search box's right edge, fading out over its last 24
     /// points. Only ever at the right: a folder too long loses its end.
-    private func fading(_ text: String, size: CGFloat, color: Color) -> some View {
+    private func fading(_ text: String, font: Font, color: Color) -> some View {
         Text(text)
-            .font(.system(size: size))
+            .font(font)
             .foregroundColor(color)
             .lineLimit(1)
             .fixedSize(horizontal: true, vertical: false)
@@ -598,7 +614,7 @@ struct ContentView: View {
             PopRow(title: "File Path", ticked: engine.showPath) { engine.togglePath() }
                 .accessibilityIdentifier("path")
                 .accessibilityValue(engine.showPath ? "on" : "off")
-            // [Liam, 2026-12-26] The two drawings he is choosing between.
+            // [Liam, 2026-12-26] The waveform's two drawings: he kept both.
             PopRow(title: "Waveform Bars", ticked: engine.waveBars) { engine.toggleWaveBars() }
                 .accessibilityIdentifier("waveBars")
                 .accessibilityValue(engine.waveBars ? "on" : "off")
