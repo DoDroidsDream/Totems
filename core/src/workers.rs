@@ -172,6 +172,14 @@ impl InfoCache {
 pub struct Wave {
     /// (min, max) per block of `block` frames.
     pub peaks: RwLock<Vec<(f32, f32)>>,
+    /// How loud each block of `peaks` is, where that was asked for
+    /// (`Waves::with_power`; empty otherwise): the mean of the squares of its
+    /// samples, every channel alike. Never negative, never NaN or infinite;
+    /// its square root is the block's RMS. As long as `peaks` and block for
+    /// block with it, for a reader who holds `peaks`' lock while reading this
+    /// one: the two are written together under that lock.
+    pub power: RwLock<Vec<f32>>,
+    with_power: bool,
     pub block: RwLock<usize>,
     pub expected_blocks: RwLock<Option<usize>>,
     /// Long files: the same, `FINE` times finer, for a zoomed view. Empty
@@ -187,8 +195,18 @@ pub struct Wave {
 
 impl Wave {
     fn new() -> Self {
+        Self::make(false)
+    }
+
+    fn with_power() -> Self {
+        Self::make(true)
+    }
+
+    fn make(with_power: bool) -> Self {
         Self {
             peaks: RwLock::new(Vec::new()),
+            power: RwLock::new(Vec::new()),
+            with_power,
             block: RwLock::new(256),
             expected_blocks: RwLock::new(None),
             fine: RwLock::new(Vec::new()),
@@ -209,12 +227,24 @@ impl Wave {
 pub struct Waves {
     cache: Mutex<VecDeque<(PathBuf, Stamp, Arc<Wave>)>>,
     tx: crossbeam_channel::Sender<(PathBuf, Arc<Wave>)>,
+    power: bool,
 }
 
 impl Waves {
     pub fn new(repaint: Repaint) -> Arc<Self> {
+        Self::start(repaint, false)
+    }
+
+    /// As `new`, and every wave also gets `Wave::power`: for a drawing that
+    /// shows how loud a file is inside its peaks. It costs a second pass
+    /// over each packet (see the budgets), so only who draws it asks.
+    pub fn with_power(repaint: Repaint) -> Arc<Self> {
+        Self::start(repaint, true)
+    }
+
+    fn start(repaint: Repaint, power: bool) -> Arc<Self> {
         let (tx, rx) = crossbeam_channel::unbounded::<(PathBuf, Arc<Wave>)>();
-        let me = Arc::new(Self { cache: Mutex::new(VecDeque::new()), tx });
+        let me = Arc::new(Self { cache: Mutex::new(VecDeque::new()), tx, power });
         let weak = Arc::downgrade(&me);
         std::thread::Builder::new()
             .name("waveform".into())
@@ -274,7 +304,7 @@ impl Waves {
                 return w;
             }
         }
-        let w = Arc::new(Wave::new());
+        let w = Arc::new(if self.power { Wave::with_power() } else { Wave::new() });
         c.push_back((path.to_path_buf(), stamp, w.clone()));
         while c.len() > 64 {
             c.pop_front();
@@ -317,6 +347,41 @@ fn min_max(x: &[f32]) -> (f32, f32) {
     (l, h)
 }
 
+/// The sum of the squares of `x`, for a block's loudness. 16 lanes, as in
+/// `min_max`. The lanes are f32 (`x` is one packet at most) and the blocks
+/// add them up in f64. A sample whose square is no finite number (NaN, an
+/// infinity, a float beyond 1.8e19) counts as silence: one of those in a
+/// float file would make its whole block's loudness NaN.
+fn sum_sq(x: &[f32]) -> f64 {
+    let (chunks, tail) = x.as_chunks::<16>();
+    let mut acc = [0f32; 16];
+    for c in chunks {
+        for j in 0..16 {
+            let s = c[j] * c[j];
+            acc[j] += if s < f32::INFINITY { s } else { 0.0 };
+        }
+    }
+    let mut sum = 0f64;
+    for &s in &acc {
+        sum += s as f64;
+    }
+    for &v in tail {
+        let s = v * v;
+        sum += if s < f32::INFINITY { s as f64 } else { 0.0 };
+    }
+    sum
+}
+
+/// `Wave::power` of a block: the mean of `count` squares that add up to
+/// `sum`. Finite whatever the file held (lanes of huge floats can add up to
+/// infinity), and 0 for no samples.
+fn mean_sq(sum: f64, count: u64) -> f32 {
+    if count == 0 {
+        return 0.0;
+    }
+    ((sum / count as f64) as f32).min(f32::MAX)
+}
+
 /// Returns false if cancelled by a newer request.
 fn compute(
     path: &Path,
@@ -352,6 +417,11 @@ fn compute(
     }
     let mut buf = Vec::new();
     let mut local: Vec<(f32, f32)> = Vec::new();
+    // `Wave::power`, pushed wherever `local` is: the squares of the block
+    // being read, added up, and how many samples they are.
+    let with_power = wave.with_power;
+    let mut local_power: Vec<f32> = Vec::new();
+    let (mut sq, mut count) = (0f64, 0u64);
     // Read a unit at a time: a block of `fine` if it's kept (`per` of them
     // add up to one of `peaks`), or else a block.
     let mut unit = block / per;
@@ -373,6 +443,10 @@ fn compute(
             lo = lo.min(a);
             hi = hi.max(b);
             n += take;
+            if with_power {
+                sq += sum_sq(seg);
+                count += seg.len() as u64;
+            }
             if n == unit && per > 1 {
                 fine.push((lo, hi));
                 sum = (sum.0.min(lo), sum.1.max(hi));
@@ -388,10 +462,16 @@ fn compute(
                 lo = 0.0;
                 hi = 0.0;
                 n = 0;
+                if with_power {
+                    local_power.push(mean_sq(sq, count));
+                    (sq, count) = (0.0, 0);
+                }
                 if published + local.len() >= MAX_PEAKS {
                     // The header undercounted: halve the resolution.
                     let mut p = wave.peaks.write();
                     p.extend(local.drain(..));
+                    let mut power = wave.power.write();
+                    power.append(&mut local_power);
                     if p.len() % 2 == 1 {
                         // The odd last block carries on as half a new one.
                         let half = p.pop().unwrap_or_default();
@@ -401,12 +481,19 @@ fn compute(
                             (lo, hi) = half;
                             n = block;
                         }
+                        if let Some(mean) = power.pop() {
+                            count = (block * ch) as u64;
+                            sq = mean as f64 * count as f64;
+                        }
                     }
                     let merged = |p: &[(f32, f32)]| -> Vec<(f32, f32)> {
-                        p.chunks_exact(2).map(|c| (c[0].0.min(c[1].0), c[0].1.max(c[1].1))).collect()
+                        p.as_chunks::<2>().0.iter().map(|[a, b]| (a.0.min(b.0), a.1.max(b.1))).collect()
                     };
                     *p = merged(&p);
                     published = p.len();
+                    // Two blocks of as many samples: the mean of their means.
+                    *power = power.as_chunks::<2>().0.iter().map(|[a, b]| (a + b) * 0.5).collect();
+                    drop(power);
                     if per > 1 {
                         // Always whole blocks' worth here, so an even number.
                         let mut f = wave.fine.write();
@@ -427,7 +514,10 @@ fn compute(
             }
             if last_flush.elapsed().as_millis() > 40 {
                 published += local.len();
-                wave.peaks.write().extend(local.drain(..));
+                let mut p = wave.peaks.write();
+                p.extend(local.drain(..));
+                wave.power.write().append(&mut local_power);
+                drop(p);
                 if per > 1 {
                     wave.fine.write().append(&mut fine);
                 }
@@ -449,9 +539,13 @@ fn compute(
     }
     if n > 0 {
         local.push((lo, hi));
+        if with_power {
+            local_power.push(mean_sq(sq, count));
+        }
     }
     let mut p = wave.peaks.write();
     p.extend(local);
+    wave.power.write().append(&mut local_power);
     *wave.expected_blocks.write() = Some(p.len());
     wave.frames.store(frames, Ordering::Relaxed);
     wave.done.store(true, Ordering::Release);
@@ -797,6 +891,104 @@ mod tests {
         let _ = std::fs::remove_file(p);
     }
 
+    /// The loudness asked for is the mean of the squares of each block's
+    /// samples, every channel alike, block for block with the peaks: in a
+    /// long file (finer peaks kept too), a short one, a stereo one, and
+    /// after a header that undercounts has halved the blocks. Not asked for,
+    /// there is none, and the peaks are the same either way.
+    #[test]
+    fn loudness_is_the_mean_square_of_each_block() {
+        crate::indexer::sweep_test_temp();
+        let p = std::env::temp_dir().join(format!("totems-power-{}.wav", std::process::id()));
+        let read = |p: &Path, power: bool| {
+            let wave = if power { Wave::with_power() } else { Wave::new() };
+            let (_tx, rx) = crossbeam_channel::unbounded();
+            let repaint: Repaint = Arc::new(|| {});
+            assert!(compute(p, &wave, &rx, &repaint));
+            wave
+        };
+        let decoded = |p: &Path| {
+            let (mut s, mut buf, mut x) = (Source::open(p).unwrap(), Vec::new(), Vec::new());
+            while s.next(&mut buf).is_some() {
+                x.extend_from_slice(&buf);
+            }
+            x
+        };
+        // `n` samples a block: frames times channels.
+        let naive = |x: &[f32], n: usize| -> Vec<f32> {
+            x.chunks(n).map(|c| (c.iter().map(|&v| v as f64 * v as f64).sum::<f64>() / c.len() as f64) as f32).collect()
+        };
+        let check = |p: &Path, ch: usize, what: &str| {
+            let (wave, plain, x) = (read(p, true), read(p, false), decoded(p));
+            let block = *wave.block.read();
+            let (power, want) = (wave.power.read(), naive(&x, block * ch));
+            assert_eq!(power.len(), wave.peaks.read().len(), "{what}: one for each block");
+            assert_eq!(power.len(), want.len(), "{what}");
+            for (i, (a, b)) in power.iter().zip(&want).enumerate() {
+                assert!((a - b).abs() <= 1e-5 * b.max(1e-3), "{what}, block {i}: {a} for {b}");
+            }
+            assert_eq!(*plain.peaks.read(), *wave.peaks.read(), "{what}: the peaks do not depend on it");
+            assert_eq!(*plain.fine.read(), *wave.fine.read(), "{what}");
+            assert!(plain.power.read().is_empty(), "{what}: none unless asked for");
+            // The quietest block: a saw is never silent.
+            (block, power.iter().fold(f32::MAX, |m, &v| m.min(v)))
+        };
+        saw_wav(&p, 100.013);
+        let (block, least) = check(&p, 1, "long");
+        assert!(block >= FINE_FROM && least > 0.06, "{block}, {least}");
+        saw_wav(&p, 87.0);
+        let (block, least) = check(&p, 1, "short");
+        assert!(block < FINE_FROM && least > 0.06, "{block}, {least}");
+        // The saw on the left and silence on the right: half as loud, since
+        // every channel counts alike.
+        saw_wav_of(&p, 20.0, 2);
+        assert!(check(&p, 2, "stereo").1 > 0.03);
+        let (mono, stereo) = (p.with_extension("mono.wav"), read(&p, true));
+        saw_wav(&mono, 20.0);
+        let (one, two) = (read(&mono, true), stereo.power.read());
+        assert!((one.power.read()[7] - 2.0 * two[7]).abs() < 1e-6, "{} and {}", one.power.read()[7], two[7]);
+        drop(two);
+        let _ = std::fs::remove_file(&mono);
+        let _ = std::fs::remove_file(&p);
+
+        // A FLAC whose header states 100 s of its 420: halved twice.
+        let p = p.with_extension("flac");
+        let ok = std::process::Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "aevalsrc='0.4*sin(2*PI*(0.02*t*t))':d=420:s=48000", "-c:a", "flac"])
+            .arg(&p)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            eprintln!("ffmpeg not found; skipping the rest");
+            return;
+        }
+        let mut b = std::fs::read(&p).unwrap();
+        let v = u64::from_be_bytes(b[18..26].try_into().unwrap());
+        b[18..26].copy_from_slice(&((v & !((1u64 << 36) - 1)) | 4_800_000).to_be_bytes());
+        std::fs::write(&p, b).unwrap();
+        assert_eq!(check(&p, 1, "halved").0, 4_800_000 / 4096 / FINE * FINE * 4);
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn sum_of_squares_matches_naive_and_stays_finite() {
+        let x: Vec<f32> = (0..1000).map(|i| ((i * 7919) % 2001) as f32 / 1000.0 - 1.0).collect();
+        for n in [0, 1, 15, 16, 17, 999, 1000] {
+            let s = &x[..n];
+            let naive: f64 = s.iter().map(|&v| v as f64 * v as f64).sum();
+            assert!((sum_sq(s) - naive).abs() <= 1e-5 * naive.max(1.0), "{n}: {} for {naive}", sum_sq(s));
+        }
+        // What is no finite number counts as silence: in the tail, and in the lanes.
+        assert_eq!(sum_sq(&[f32::NAN, 0.5, f32::INFINITY, -0.5, 1e30, f32::NEG_INFINITY]), 0.5);
+        let mut y = vec![0.5f32; 40];
+        (y[3], y[20], y[21], y[38]) = (f32::NAN, f32::INFINITY, -1e30, f32::NAN);
+        assert_eq!(sum_sq(&y), 36.0 * 0.25);
+        // A block's figure is finite whatever its lanes added up to.
+        assert_eq!(mean_sq(sum_sq(&[1.5e19; 64]), 64), f32::MAX);
+        assert_eq!(mean_sq(0.0, 0), 0.0);
+        assert_eq!(mean_sq(2.0, 8), 0.25);
+    }
+
     #[test]
     fn info_cache_is_capped_oldest_first() {
         let c = InfoCache::new(0, Arc::new(|| {}));
@@ -910,9 +1102,10 @@ mod tests {
         let t = std::time::Instant::now();
         let mut s = Source::open(&p).unwrap();
         let mut buf = Vec::new();
-        let mut n = 0;
-        while s.next(&mut buf).is_some() {
+        let (mut n, mut chans) = (0, 1);
+        while let Some(ch) = s.next(&mut buf) {
             n += buf.len();
+            chans = ch;
         }
         let decode = t.elapsed();
         let wave = Wave::new();
@@ -921,6 +1114,36 @@ mod tests {
         let t = std::time::Instant::now();
         assert!(compute(&p, &wave, &rx, &repaint));
         println!("decode only {decode:?} ({n} samples); waveform {:?}, {} peaks, {} fine", t.elapsed(), wave.peaks.read().len(), wave.fine.read().len());
+        // With the loudness and without, turn about: the least of five each.
+        let (mut plain, mut loud) = (f64::MAX, f64::MAX);
+        for _ in 0..5 {
+            for (wave, best) in [(Wave::new(), &mut plain), (Wave::with_power(), &mut loud)] {
+                let t = std::time::Instant::now();
+                assert!(compute(&p, &wave, &rx, &repaint));
+                *best = best.min(t.elapsed().as_secs_f64() * 1e3);
+            }
+        }
+        println!("least of 5: waveform {plain:.1} ms, with loudness {loud:.1} ms (+{:.1} ms)", loud - plain);
+        // The two passes alone, over as many samples in pieces the size the
+        // blocks cut this file's packets to: the least of five each.
+        let block = *wave.block.read();
+        let piece = block / if block >= FINE_FROM { FINE } else { 1 } * chans;
+        let seg: Vec<f32> = (0..piece).map(|i| ((i * 7919) % 2001) as f32 / 1000.0 - 1.0).collect();
+        let time = |f: &dyn Fn(&[f32]) -> f64| {
+            (0..5)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    let mut acc = 0f64;
+                    for _ in 0..n / piece {
+                        acc += f(std::hint::black_box(&seg));
+                    }
+                    std::hint::black_box(acc);
+                    t.elapsed().as_secs_f64() * 1e3
+                })
+                .fold(f64::MAX, f64::min)
+        };
+        let (peaks, squares) = (time(&|x| min_max(x).1 as f64), time(&|x| sum_sq(x)));
+        println!("alone, {n} samples in pieces of {piece}: min_max {peaks:.1} ms, sum_sq {squares:.1} ms");
     }
 
     #[test]
@@ -935,25 +1158,31 @@ mod tests {
     }
 
     fn saw_wav(path: &Path, secs: f64) {
+        saw_wav_of(path, secs, 1);
+    }
+
+    /// The saw in the first channel, silence in the others.
+    fn saw_wav_of(path: &Path, secs: f64, ch: u16) {
         let n = (48000.0 * secs) as usize;
-        let data = (n * 2) as u32;
+        let data = (n * 2 * ch as usize) as u32;
         let mut b = Vec::new();
         b.extend_from_slice(b"RIFF");
         b.extend_from_slice(&(36 + data).to_le_bytes());
         b.extend_from_slice(b"WAVEfmt ");
         b.extend_from_slice(&16u32.to_le_bytes());
-        for v in [1u16, 1] {
+        for v in [1u16, ch] {
             b.extend_from_slice(&v.to_le_bytes());
         }
         b.extend_from_slice(&48000u32.to_le_bytes());
-        b.extend_from_slice(&96000u32.to_le_bytes());
-        for v in [2u16, 16] {
+        b.extend_from_slice(&(96000 * ch as u32).to_le_bytes());
+        for v in [2 * ch, 16] {
             b.extend_from_slice(&v.to_le_bytes());
         }
         b.extend_from_slice(b"data");
         b.extend_from_slice(&data.to_le_bytes());
         for i in 0..n {
             b.extend_from_slice(&(((i % 100) as i16 - 50) * 300).to_le_bytes());
+            b.extend(std::iter::repeat_n(0u8, 2 * (ch as usize - 1)));
         }
         std::fs::write(path, b).unwrap();
     }
