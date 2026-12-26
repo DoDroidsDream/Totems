@@ -80,17 +80,20 @@ pub(super) fn look_out(root: PathBuf, lists: PathBuf, since: SystemTime, indexer
     // Since when the folders have been other than the index has them. A
     // folder that changed after the first scan had listed it and before
     // this first look is in neither: its date tells.
-    let mut changed = folders.iter().any(|(_, at)| at.is_some_and(|t| t >= since)).then(Instant::now);
-    let mut every = LOOK_EVERY;
+    // So does a file's, one that grew meanwhile.
+    let first = all_files(&folders);
+    let mut changed = (folders.iter().any(|(_, at)| at.is_some_and(|t| t >= since)) || first.2.is_some_and(|t| t >= since)).then(Instant::now);
     // A folder's date moves when a file is made in it, not when the file
     // is whole: one copied in place (a cable copy of a long file) was
     // scanned a second after it began, with the size it had then, and
     // nothing looked again. So after a scan the files themselves are
     // looked at every `LOOK_AGAIN`, and scanned again, until two looks agree.
-    let mut settling: Option<(Instant, (usize, u64, Option<SystemTime>))> = None;
+    // From the start: a copy may have been under way before the app was.
+    let mut settling = Some((Instant::now(), first));
+    let mut wait = LOOK_EVERY;
     loop {
         let front = me.front.load(SeqCst);
-        std::thread::park_timeout(if front { every } else { Duration::from_secs(3600) });
+        std::thread::park_timeout(if front { wait } else { Duration::from_secs(3600) });
         if me.stop.load(SeqCst) {
             return;
         }
@@ -108,10 +111,15 @@ pub(super) fn look_out(root: PathBuf, lists: PathBuf, since: SystemTime, indexer
             folders = folder_dates(&root, &lists);
             changed.get_or_insert(began);
         }
+        // Never more than a fiftieth of one core. (Without the count of
+        // the files below, once in `LOOK_AGAIN` at most: with 50,000 of
+        // them the next look would be some 10 s away.)
+        wait = LOOK_EVERY.max(began.elapsed() * 50);
         if changed.is_some_and(|c| quiet || c.elapsed() >= LOOK_OVERDUE) && !indexer.scanning.load(SeqCst) {
             changed = None;
-            indexer.rescan();
+            // (Counted before the scan: what grows during it then shows.)
             settling = Some((Instant::now(), all_files(&folders)));
+            indexer.rescan();
         } else if let Some((at, was)) = settling
             && at.elapsed() >= LOOK_AGAIN
             && !indexer.scanning.load(SeqCst)
@@ -122,7 +130,5 @@ pub(super) fn look_out(root: PathBuf, lists: PathBuf, since: SystemTime, indexer
                 indexer.rescan();
             }
         }
-        // Never more than a fiftieth of one core.
-        every = LOOK_EVERY.max(began.elapsed() * 50);
     }
 }

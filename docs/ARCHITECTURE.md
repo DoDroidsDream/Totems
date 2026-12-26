@@ -99,7 +99,17 @@ peaks in it.
   time), so the next file is found in all of them.
 - **One file is selected: the one last played.** The playlist commands act on it, as the
   desktop's keys act on the selection. There is no selecting without playing (no Autoplay on
-  Select tick).
+  Select tick). **While + is open for it the next file waits** (`waitForAdd`, the same
+  `totems_hold` as a finger on the waveform; two flags in `Engine`, as a finger lifted must not
+  end the menu's): a short sound ended while a name was typed, and the one after it was added,
+  taken out or moved, with nothing on the screen saying so. Unlike a finger it does not keep the
+  audio from being let go. Behind, music goes on to the next file, and + is gone on return if
+  it did; not with a name half typed (a dictation keyboard changes apps to listen), nor for a
+  sound that had ended. For ticked files or all the results nothing waits.
+- **Next and Previous go on from a file that was taken out** of the playlist shown, playing,
+  stopped or ended: beside the place it would have if it were put back (`after_removed` searches
+  such a copy of the playlists when a key asks). Before, only Next while it still played did;
+  the others started again from the first row.
 - **Several files are ticked** (`Inner::multi`, the desktop's `Multi`): a long press (0.4 s,
   `Reorder.tickHold`) ticks a row
   and plays it (Ctrl+click), and while any is ticked a touch ticks or unticks. (For a day it was
@@ -213,6 +223,13 @@ peaks in it.
   engine refused ("size:>"), it is the last good one that is read again, as the engine's rows
   are that one's: the list showed the old rows and no touch on them did anything. Not checked
   by a test: none scrolls 500 rows or copies files in under a finger.
+  **Nor does it go anywhere while a row is lifted**: a file that ended during a drag took the
+  list to the next one, and the row was put where that had left the finger (place 27 instead of
+  9 in `testALongPlaylistIsCrossedInOneDrag`), with no Undo.
+- **Rows are split by bytes** (`Hit.init`, `search`, `loadMore`). By `Character` that was 18 of
+  the 20 ms the search queue worked in `testABigLibrary`, and 12 ms on the main thread when the
+  selected file is at row 1,372 (every row down to it is read); that jump is 5 ms now, Debug, in
+  the simulator.
 - **One length, also the second time.** A file played again is loaded again and the player
   says its header's length, for an MP3 without a table a guess; the waveform had been read
   once and was not asked again, which is what puts the length right ("One length for a file").
@@ -369,7 +386,10 @@ peaks in it.
   the app see the route change. If the output will not start (`wake: output NOT started` in
   the log), the file stays held for the next of these. An interruption that is the output
   going away (headphones, a car: reason `routeDisconnected`, from iOS 17) pauses the file
-  and does not hold it: it is not to go on from the loudspeaker. Pause from a headset and
+  and does not hold it: it is not to go on from the loudspeaker. Nor is a held file whose
+  headphones went away while it was held (`heldAway`): looked at again 1 s later, as a headset
+  may be off the route for a moment after a call, it then stays paused. (Not seen: his log has
+  no output but the loudspeaker.) Pause from a headset and
   Stop end a hold. **Not seen on a phone yet**: the simulator has no other app to take the
   audio.
   **The audio is let go while nothing plays** [Liam, 2026-12-26: "It should let go of audio
@@ -378,9 +398,9 @@ peaks in it.
   `Player::start_resting`, `a08530e`) and its session not active, and takes the audio at the
   first thing played; it used to take it on opening, from whatever was playing, for the 5 s
   until the rest. In the simulator the UI suite plays from that rest in every test. **Not
-  heard on a phone: whether another app's music now plays on when Totems is opened** (the
-  output's unit is still made at launch, only not started; if making it alone stops the
-  music, the core makes it at the first wake instead). `Engine.rest`: once
+  heard on a phone: whether another app's music now plays on when Totems is opened** (nothing
+  of the output is made before the first wake, `5720a0a`, so nothing of ours is left that
+  could stop it but the category). `Engine.rest`: once
   nothing has played for 5 s in front (`restAfter`) or 0.5 s in the background, not under a
   finger on the waveform and not while a file is held, the core's output is stopped
   (`totems_output_rest`, `Player::rest_output`, `5543926`) and the session made inactive,
@@ -451,8 +471,11 @@ peaks in it.
   not when the file is whole, so a long file on its way in by cable was indexed with the size it
   had a second after it began, for good. After a scan the files themselves (how many, their
   bytes, their newest date) are now looked at every 10 s (`LOOK_AGAIN`), and scanned again,
-  until two looks agree; with nothing copied in, nothing of this runs. Phone Sync never needed
-  it: it renames finished files into place.
+  until two looks agree. Also from the start, for a copy that began before the app did: two
+  counts at every start, then nothing until something is copied in. Phone Sync never needed
+  it: it renames finished files into place. The strip is read again with every new index, and
+  drawn again if it is another picture (it kept the half of a file that is whole now, or the
+  old version of one a sync replaced); a file that has gone keeps the waveform it had.
 - **Phone Sync, the phone's half** (`Sync.swift`, `SyncPanel.swift`, `totems_sync_*` in
   `ios/ffi`; the protocol and what goes where are the PC's and the core's). [Liam, 2026-12-26]
   The phone's screens are as mocked up: a row "Sync with PC…" under the playlists, a panel in
@@ -513,6 +536,15 @@ peaks in it.
     and was let be, and the panel said "Looking for …" until it was opened again. A browser
     that fails (after a while in the background) is started again after 2 s. Not checked: no
     test moves the PC.
+  - **A PC that comes back** at the address it had is found while the panel is open: a request
+    that failed is made again every 3 s, the panel's words left as they are. It said "Looking for
+    …" and looked for nothing until it was opened again (`testAPCThatComesBack`: the old code
+    still says so after 30 s).
+  - **When a sync ends the playlists are read at once** (`playlistsWritten`), not at the
+    look-out's next look: an edit in between was made to the old list and saved over the new
+    one. That narrows the gap; the cure is the core's (`Files::save`).
+  - A phone that is full says so ("the phone is full"; it was "the PC stopped answering"), and
+    a paired phone whose Local Network switch is off names the switch. Neither seen happen.
   - **What the panel shows is set on the main thread** (`run`'s work is `@MainActor`; it was
     not, so everything after its first wait ran elsewhere, under the views), and an answer to
     an older request than the newest changes nothing, a 401 included (it forgot a PC that had
@@ -546,6 +578,7 @@ peaks in it.
     the stand-in's five files it removed. From the Mac only Bonjour was checked (the PC's
     name, port, `v=1`, id): the Mac's shell is kept off the local network by macOS.
   - **Known, not changed** (from a reading of the code, 2026-12-26; Liam's to decide):
+    the phone on its side has room for four rows and none with the keyboard up;
     another PC's code is asked for only after the old PC has been let go (`change(to:)`), so a
     wrong tap on a PC in the list unpairs the phone; and the phone cannot tell the PC from a
     machine that answers in its place ("Home networks only", below).
@@ -574,13 +607,14 @@ accents; if it doesn't, a playlist's line no longer finds that file.
 The UI tests (`ios/TotemsProofUITests`: search and transport, Autoplay Next also from the home
 screen, playlists with Loop Playlist and Shuffle Playlist, ticking several files, the list
 scrolling, a playlist's order (the `#` column, a row dragged up and down, by name), a long playlist crossed in one drag if 30 files and a playlist of them are in `tmp/Long/Documents`, names too long for a row if such files are in `tmp/Names/Documents`, a long MP3, the waveform's height, a library of 5,000 files if one is in `tmp/Big/Documents`, the app left and come back to while a file plays, the section above the waveform (one or the other, its height, a 440 Hz tone called out as A-4 over the curve), Album Artwork if a FLAC with a 300 × 200 picture and one without are in `tmp/Covers/Documents` (shown whole, gone on the file without, back again), a tree written by `export::run`, changing to another PC if two serve (`TEST_RUNNER_SYNC_PC`, `_SYNC_OTHER`, `_SYNC_OTHER_CODE`), pairing and a whole sync with a PC if one serves and
-`TEST_RUNNER_SYNC_CODE` gives its code, with `TEST_RUNNER_SYNC_SLOW=1` also progress and Stop, with `TEST_RUNNER_SYNC_NOT_READY=1` a PC that answers 503) run in a folder and with
+`TEST_RUNNER_SYNC_CODE` gives its code, with `TEST_RUNNER_SYNC_SLOW=1` also progress and Stop, with `TEST_RUNNER_SYNC_NOT_READY=1` a PC that answers 503, with `TEST_RUNNER_SYNC_BACK=1` one that goes and comes back; the stand-in must be named MacTest, or as `TEST_RUNNER_SYNC_PC` says: a test types its code into no other PC, since one typed it into the real one) run in a folder and with
 settings of their own: `xcodebuild test -project ios/TotemsProof.xcodeproj -scheme TotemsProof
 -destination 'platform=iOS Simulator,name=iPhone 17' CODE_SIGNING_ALLOWED=NO`.
 
-- **Not measured: the cost of the background mode.** The engine keeps its output stream running
-  while nothing plays (the desktop's design: a sound starts on the next buffer). With the
-  background mode on, iOS may then never suspend the app. To be looked at on a phone.
+- **Not measured: the cost of the background mode** while a file plays with the screen off: the
+  audio callback runs 94 times a second and the tick 30. (At rest the output is stopped, above.)
+- **iOS shows the launch screen before any code runs**, in the phone's look: white in Light mode,
+  a flash before the dark screen. It is the frame's grey (`Assets.xcassets`, `LaunchBackground`).
 - **Paths are compared as on Windows** (`playlist::key`: case folded). An iPhone's disk tells
   `Kick.wav` from `kick.wav`; a playlist can't hold both.
 - **The core builds for `aarch64-apple-ios` and `-sim` as it is.**
@@ -589,7 +623,7 @@ settings of their own: `xcodebuild test -project ios/TotemsProof.xcodeproj -sche
   `Player::start`, or, as the phone does, before the first `wake_output` after
   `Player::start_resting`.
 - **Something must call `Player::poll`**: a route change (headphones out) kills the stream, and
-  only `poll` opens it again.
+  only `poll` opens it again (while a file plays; at rest the next `wake_output` does).
 - **The core's watcher (`notify`'s kqueue on iOS) holds every file and folder open**, one
   descriptor each (553 open for 517 files in the simulator), and the entries of the folder the
   root is in too. With 256 to a process (macOS's start value, taken to be iOS's; not measured on

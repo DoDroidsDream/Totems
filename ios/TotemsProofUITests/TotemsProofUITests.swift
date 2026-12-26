@@ -188,6 +188,58 @@ final class TotemsProofUITests: XCTestCase {
         XCTAssertEqual(app.staticTexts["modes"].label, "")
     }
 
+    /// + is for the file that was selected when it was opened: the next one
+    /// waits until it is closed, also with the app left and come back to.
+    func testTheNextFileWaitsForTheAddMenu() {
+        start()
+        pick("playback", "Autoplay Next")
+        closePopOut()
+        row("Sweep Up.wav").tap()
+        wait("the sweep") { self.player.file == "Sweep Up.wav" && self.player.state == 1 }
+        app.buttons["add"].tap()
+        app.buttons["New…"].tap()
+        let name = app.textFields["playlist-name"]
+        XCTAssert(name.waitForExistence(timeout: 3))
+        wait("the end of the sweep") { self.player.state == 3 }
+        Thread.sleep(forTimeInterval: 1)
+        XCTAssertEqual(player.file, "Sweep Up.wav", "the next file did not wait")
+        name.typeText("Swept\n")
+        wait("added") { self.status == "Added to Swept" || self.player.file == "Tone 440.wav" }
+        wait("on to the tone, the menu closed") { self.player.file == "Tone 440.wav" && self.player.state == 1 }
+        type("pl:Swept")
+        wait("the one it was opened for") { self.names == ["Sweep Up"] }
+
+        // Left with + open: the music goes on, and + for a file that is no
+        // longer the selected one is gone.
+        type("")
+        wait("the whole list") { self.names.count == 4 }
+        row("Sweep Up.wav").tap()
+        app.buttons["add"].tap()
+        XCUIDevice.shared.press(.home)
+        Thread.sleep(forTimeInterval: 3)
+        app.activate()
+        wait("moved on while the app was away") { self.player.file == "Tone 440.wav" }
+        wait("+, open for the file before, gone") { !self.app.buttons["New…"].exists }
+
+        // Not with a name half typed: a dictation keyboard changes apps to
+        // listen. Nothing moves on, and the name is still there.
+        row("Snare Noise.wav").tap()
+        app.buttons["add"].tap()
+        app.buttons["New…"].tap()
+        XCTAssert(name.waitForExistence(timeout: 3))
+        name.typeText("Half a ")
+        XCUIDevice.shared.press(.home)
+        Thread.sleep(forTimeInterval: 2)
+        app.activate()
+        XCTAssert(name.waitForExistence(timeout: 5), "the name box is gone")
+        XCTAssertEqual(name.value as? String, "Half a ")
+        XCTAssertEqual(player.file, "Snare Noise.wav")
+        name.tap()
+        name.typeText("name\n")
+        type("pl:")
+        wait("the snare in it") { self.names.contains("Snare Noise") }
+    }
+
     /// Playlists: add files, search one, move and remove a row and put it
     /// back, add every result, and Loop Playlist and Shuffle Playlist.
     func testPlaylists() {
@@ -706,7 +758,10 @@ final class TotemsProofUITests: XCTestCase {
         list.swipeUp()
         wait("a swipe scrolls the list") { !self.row(name).exists || !self.row(name).isHittable }
         list.swipeDown()
-        wait("and back") { self.row(name).exists && self.row(name).isHittable }
+        // (All the way: a swipe can end half a row short, and the press
+        // below was then on the header.)
+        list.swipeDown()
+        wait("and back") { self.row(name).exists && self.row(name).isHittable && self.row(name).frame.minY >= list.frame.minY - 1 }
         XCTAssertEqual(place, 1, "a swipe moved a row")
         let end = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.97))
         row(name).coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).press(forDuration: 0.8, thenDragTo: end, withVelocity: .default, thenHoldForDuration: 4)
@@ -737,6 +792,41 @@ final class TotemsProofUITests: XCTestCase {
         app.buttons["stop"].tap()
         XCTAssert(row(moving).exists && row(moving).isHittable, "the moved file went out of sight: \(names)")
         XCTAssertEqual(at(), from - 8)
+
+        // The file that plays ends while a row is held: the list stays under
+        // the finger, and the row goes where it was let go. (`name` is 10 s
+        // long, the others 0.6 s: it plays, far below.)
+        // (These settings are kept between runs.)
+        app.buttons["playback"].tap()
+        if app.buttons["autoplayNext"].value as? String != "on" {
+            app.buttons["autoplayNext"].tap()
+        }
+        closePopOut()
+        list.swipeUp(velocity: .fast)
+        row(name).tap()
+        wait("the long file") { self.player.file.hasPrefix(name) }
+        // (Not the last: one has to follow it.)
+        app.buttons["add"].tap()
+        for _ in 1...2 where up.waitForExistence(timeout: 3) {
+            up.tap()
+        }
+        closePopOut()
+        list.swipeDown(velocity: .fast)
+        list.swipeDown(velocity: .fast)
+        XCTAssertFalse(row(name).exists && row(name).isHittable, "the file that plays is in sight")
+        let there = list.buttons.allElementsBoundByIndex.filter { $0.isHittable }
+        let held = String(there[there.count / 2].label.prefix(12))
+        func spot(_ name: String) -> Int { (row(name).value as? String).flatMap { Int($0.dropFirst()) } ?? 0 }
+        let was = spot(held)
+        let playing = player.file
+        row(held).coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            .press(forDuration: 0.5, thenDragTo: row(held).coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 2.5)), withVelocity: .default, thenHoldForDuration: 10)
+        XCTAssertNotEqual(player.file, playing, "no file ended while the row was held")
+        app.buttons["stop"].tap()
+        XCTAssert(row(held).exists && row(held).isHittable, "the list went elsewhere under the row: \(names)")
+        XCTAssertEqual(spot(held), was + 2, "let go two rows down from \(was)")
+        pick("playback", "Autoplay Next")
+        closePopOut()
     }
 
     /// Names and folders too long for a row, if a playlist "Set" of files
@@ -848,6 +938,36 @@ final class TotemsProofUITests: XCTestCase {
         wait("stopped") { self.player.state == 0 }
     }
 
+    /// The panel is open: the stand-in PC in it (SYNC_PC, or MacTest) and no
+    /// other. The network may have a real PC with Totems on it, which the
+    /// panel picks if it answers first, and no test types a code into that
+    /// one: this throws, as a failed XCTAssert lets the test go on.
+    private func pickTheStandIn() throws {
+        let name = ProcessInfo.processInfo.environment["SYNC_PC"] ?? "MacTest"
+        let picked = app.staticTexts["sync-pc"]
+        let listed = app.buttons.matching(NSPredicate(format: "label == %@", name)).firstMatch
+        for _ in 0..<8 {
+            let end = Date().addingTimeInterval(6)
+            while Date() < end {
+                if picked.exists, picked.label != name {
+                    break
+                }
+                if picked.exists, app.buttons["pair"].exists {
+                    return
+                }
+                if listed.exists, listed.isHittable {
+                    listed.tap()
+                }
+                Thread.sleep(forTimeInterval: 0.3)
+            }
+            // Another one was picked: look again.
+            closePopOut()
+            app.buttons["playlists"].tap()
+            app.buttons["sync"].tap()
+        }
+        throw NSError(domain: "TotemsProofUITests", code: 1, userInfo: [NSLocalizedDescriptionKey: "\(name) was not found on the network"])
+    }
+
     /// A PC that doesn't know yet what it offers (it has just started, or
     /// the drive with its playlists isn't there: core's sync_serve with
     /// --not-ready, TEST_RUNNER_SYNC_NOT_READY=1 and its code). It answers
@@ -860,7 +980,7 @@ final class TotemsProofUITests: XCTestCase {
         start()
         app.buttons["playlists"].tap()
         app.buttons["sync"].tap()
-        XCTAssert(app.staticTexts["sync-pc"].waitForExistence(timeout: 15), "no PC found on the network")
+        try pickTheStandIn()
         app.typeText(code)
         app.buttons["pair"].tap()
         let problem = app.staticTexts["sync-problem"]
@@ -877,6 +997,34 @@ final class TotemsProofUITests: XCTestCase {
         shot("30-sync-pc-not-ready")
     }
 
+    /// A PC that is off when the panel is opened and comes back at the
+    /// address it had (TEST_RUNNER_SYNC_BACK=1: whoever runs the test stops
+    /// the server at "the PC goes" and starts it at "the PC comes"): the
+    /// panel finds it by itself, and is not opened again for it.
+    func testAPCThatComesBack() throws {
+        let env = ProcessInfo.processInfo.environment
+        let code = env["SYNC_CODE"] ?? ""
+        try XCTSkipUnless(code.count == 6 && env["SYNC_BACK"] == "1", "no SYNC_CODE with SYNC_BACK: no such PC")
+        start()
+        app.buttons["playlists"].tap()
+        app.buttons["sync"].tap()
+        try pickTheStandIn()
+        app.typeText(code)
+        app.buttons["pair"].tap()
+        let (counts, problem) = (app.staticTexts["sync-counts"], app.staticTexts["sync-problem"])
+        XCTAssert(counts.waitForExistence(timeout: 10), "not paired")
+        closePopOut()
+        XCTContext.runActivity(named: "the PC goes") { _ in Thread.sleep(forTimeInterval: 8) }
+        app.buttons["playlists"].tap()
+        app.buttons["sync"].tap()
+        XCTAssert(problem.waitForExistence(timeout: 30), "a PC that is off was not noticed")
+        XCTAssert(problem.label.hasPrefix("Looking for "), problem.label)
+        XCTAssertFalse(counts.exists)
+        XCTContext.runActivity(named: "the PC comes") { _ in }
+        XCTAssert(counts.waitForExistence(timeout: 30), "the PC is back and the panel still says '\(problem.exists ? problem.label : "")'")
+        XCTAssertFalse(problem.exists, "found, and still: \(problem.label)")
+    }
+
     /// Phone Sync's first time, if a PC is serving on this network and its
     /// code is known (TEST_RUNNER_SYNC_CODE; core's example sync_serve
     /// prints one, and the dns-sd line that advertises it): found without an
@@ -889,8 +1037,7 @@ final class TotemsProofUITests: XCTestCase {
         app.buttons["playlists"].tap()
         shot("24-sync-row")
         app.buttons["sync"].tap()
-        let pc = app.staticTexts["sync-pc"]
-        XCTAssert(pc.waitForExistence(timeout: 15), "no PC found on the network")
+        try pickTheStandIn()
         let problem = app.staticTexts["sync-problem"]
         app.typeText("000000")
         app.buttons["pair"].tap()

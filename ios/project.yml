@@ -33,7 +33,10 @@ targets:
       path: TotemsProof/Info.plist
       properties:
         CFBundleDisplayName: Totems
-        UILaunchScreen: {}
+        # What iOS shows before any code runs: the frame's grey. Left to iOS
+        # it was white on a phone in Light mode, a flash at every start.
+        UILaunchScreen:
+          UIColorName: LaunchBackground
         # The two faces in TotemsProof/Fonts (Faces.swift).
         UIAppFonts: [GrenzeGotisch.ttf, Jacquard12-Regular.ttf]
         # The Documents folder shows in the Files app and in Finder: audio
@@ -59,3 +62,5 @@ targets:
         # What rustc lists for the static library (--print native-static-libs).
         OTHER_LDFLAGS: -ltotems_ffi -framework AVFAudio -framework AudioToolbox -framework CoreAudio -framework Foundation -framework CoreFoundation -lobjc -liconv
         ENABLE_BITCODE: "NO"
+        # The app has no icon yet: the catalogue holds a colour alone.
+        ASSETCATALOG_COMPILER_APPICON_NAME: ""

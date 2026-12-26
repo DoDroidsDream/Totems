@@ -170,18 +170,17 @@ impl Inner {
             1 => format!("Removed from {names}"),
             n => format!("Removed {} from {names}", fmt_int(n)),
         }));
+        // The selected file, playing or not: the one that followed it is
+        // next, when it ends or by the Next key.
+        if let Some(shown) = self.shown.as_ref().map(|p| playlist::key(p)) {
+            let places: Vec<Removed> = undo.iter().filter(|u| playlist::key(&u.path) == shown).cloned().collect();
+            if !places.is_empty() {
+                self.removed_shown = Some((self.shown_gen, places));
+            }
+        }
         self.undo.push(undo);
         if self.undo.len() > 100 {
             self.undo.remove(0);
-        }
-        // Still playing: when it ends, the file that followed it is next.
-        if let Some((load_gen, playing)) = self.player.current.as_ref().map(|c| (c.load_gen, c.path.clone()))
-            && paths.contains(&playing)
-            && let Some(at) = self.row_of(&playing)
-        {
-            let after = (at + 1..self.rows.len()).take(FOLLOWERS + paths.len());
-            let next = after.filter_map(|r| self.entry_path(r)).filter(|p| !paths.contains(p)).take(FOLLOWERS).collect();
-            self.removed_playing = Some((load_gen, self.lists.clone(), next));
         }
         self.clear_ticks();
         self.playlists_changed(indexer);

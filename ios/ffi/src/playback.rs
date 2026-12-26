@@ -149,11 +149,20 @@ impl Inner {
         next
     }
 
-    /// The row after the file that is playing once it has been taken out of
-    /// the playlists shown: the first of the files that followed it.
-    pub(super) fn after_removed(&self, removed: Option<(u64, Vec<String>, Vec<PathBuf>)>, load_gen: u64) -> Option<usize> {
-        let (_, _, next) = removed.filter(|(load, lists, _)| *load == load_gen && *lists == self.lists)?;
-        Some(next.iter().find_map(|p| self.row_of(p)).unwrap_or(self.rows.len()))
+    /// The row after the selected file once it has been taken out of the
+    /// playlists shown: the one it would have in this search if it were put
+    /// back. (Worked out when it is asked for: the search may be another by
+    /// then, or its order, or the playlist longer.)
+    pub(super) fn after_removed(&self) -> Option<usize> {
+        let (_, places) = self.removed_shown.as_ref().filter(|(shown, _)| *shown == self.shown_gen)?;
+        let (ix, q) = (self.index.as_ref()?, Query::parse(&self.query, &Options::default()).ok()?);
+        let file = ix.find(self.shown.as_ref()?)?;
+        let mut pls = Playlists::clone(&self.pls);
+        for r in places.iter().filter(|r| self.pls.get(&r.list).is_some()) {
+            pls.get_or_create(&r.list).put_back(vec![(r.at, r.path.clone())]);
+        }
+        let found = query::search_in(ix, &q, sort_for(&self.query, self.by_name), true, &pls);
+        found.ids.iter().position(|id| *id as usize == file)
     }
 
     /// Autoplay Next: a file that played to its end (not one that was
@@ -172,7 +181,6 @@ impl Inner {
         // Each ending is seen once, setting on or off: switching it on later
         // doesn't jump on from a file that ended long ago.
         self.advanced_gen = cur.load_gen;
-        let removed = self.removed_playing.take();
         let in_pl = !self.lists.is_empty();
         let (shuffle, loop_pl) = (in_pl && self.opts.shuffle_playlist, in_pl && self.opts.loop_playlist);
         // Nor while files are ticked, as on the desktop with several rows
@@ -189,7 +197,7 @@ impl Inner {
             return;
         }
         let row = self.row_of(&cur.path);
-        let after = row.map(|r| r + 1).or_else(|| self.after_removed(removed, cur.load_gen));
+        let after = row.map(|r| r + 1).or_else(|| self.after_removed());
         let next = match after.filter(|_| cur.end.is_none()) {
             Some(_) if shuffle => self.shuffled(row, Some(&cur.path), loop_pl),
             Some(after) => next_row(after, loop_pl, self.rows.len()),
@@ -201,7 +209,8 @@ impl Inner {
     }
 
     /// The Next and Previous buttons: the row below or above the selected
-    /// file (with none in the list: the first). In a playlist view they
+    /// file (with none in the list: the first; one that was taken out of the
+    /// playlist: beside where it was). In a playlist view they
     /// follow Loop Playlist round the ends, and Shuffle Playlist: Next is
     /// the file that would follow if this one ended, Previous the one before.
     pub(super) fn step(&mut self, forward: bool) {
@@ -227,10 +236,9 @@ impl Inner {
             (Some(r), true) => next_row(r + 1, loop_pl, n),
             (Some(r), false) => r.checked_sub(1).or_else(|| loop_pl.then(|| n - 1)),
             (None, _) => {
-                let load = self.player.current.as_ref().map(|c| c.load_gen);
-                let after = load.and_then(|l| self.after_removed(self.removed_playing.clone(), l)).filter(|_| forward);
-                match after {
-                    Some(after) => next_row(after, loop_pl, n),
+                match self.after_removed() {
+                    Some(after) if forward => next_row(after, loop_pl, n),
+                    Some(after) => after.checked_sub(1).or_else(|| loop_pl.then(|| n - 1)),
                     None => Some(0),
                 }
             }

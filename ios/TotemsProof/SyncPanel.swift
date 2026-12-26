@@ -14,6 +14,9 @@ struct SyncPanel: View {
 
     private enum Field { case code, address }
 
+    /// (Where Apple's TN3179 says the switches are.)
+    private static let denied = "Totems isn't allowed on the local network. Settings › Privacy & Security › Local Network."
+
     var body: some View {
         PopOut {
             // As wide as the six boxes of the code, whatever it shows.
@@ -36,7 +39,9 @@ struct SyncPanel: View {
             } else {
                 pairing
             }
-            if !sync.problem.isEmpty {
+            if sync.denied, sync.paired != nil {
+                note(Self.denied, colour: Pal.crown)
+            } else if !sync.problem.isEmpty {
                 note(sync.problem, colour: Pal.crown).accessibilityIdentifier("sync-problem")
             }
         }
@@ -82,7 +87,7 @@ struct SyncPanel: View {
             }
             .accessibilityIdentifier("pair")
         } else if sync.denied {
-            note("Totems isn't allowed on the local network. Settings › Totems › Local Network.")
+            note(Self.denied)
         } else if !sync.found.isEmpty, !sync.busy {
             // Several, or the one that didn't answer: a touch asks it (again).
             ForEach(sync.found) { pc in
@@ -217,7 +222,7 @@ struct SyncPanel: View {
                 }
                 .accessibilityIdentifier("sync-go")
             }
-        } else if sync.busy {
+        } else if sync.busy, sync.problem.isEmpty {
             note("Asking \(pc.name)…")
         }
     }

@@ -48,10 +48,9 @@ use totems_core::indexer::Indexer;
 use totems_core::player::{Player, State};
 use totems_core::playlist::{self, Done, Io, Loaded, Playlist, Playlists, Seen, next_row, playlist_query, shuffled_row};
 use totems_core::query::{self, Options, Query, SortKey};
-use totems_core::workers::{Want, Waves};
+use totems_core::workers::{Stamp, Want, Waves};
 
 /// As the desktop's (src/app.rs).
-const FOLLOWERS: usize = 100;
 const MAX_NEXT_FAILS: u32 = 20;
 const MAX_PLAYLIST_ADD: usize = 100_000;
 /// How many files Previous can go back through while shuffling.
@@ -86,6 +85,7 @@ enum PlRead {
 }
 
 /// A row taken out of a playlist: where it was, to put it back.
+#[derive(Clone)]
 struct Removed {
     list: String,
     at: usize,
@@ -125,9 +125,12 @@ struct Inner {
     shuffle_for: Vec<String>,
     shuffle_before: Vec<PathBuf>,
     rng: u64,
-    /// The playing file taken out of its playlists: its load, the playlists,
-    /// and the files that followed it, to go on from when it ends.
-    removed_playing: Option<(u64, Vec<String>, Vec<PathBuf>)>,
+    /// The selected file taken out of its playlists: its `shown_gen`, and
+    /// where it was, to go on from there.
+    removed_shown: Option<(u32, Vec<Removed>)>,
+    /// The size and date the index last had for the selected file: once it
+    /// is no longer in the index its waveform stays, and is not read anew.
+    stamp: Option<(PathBuf, Stamp)>,
     pls: Arc<Playlists>,
     io: Io,
     pl_read: PlRead,
@@ -246,7 +249,8 @@ pub fn start_with(root: &Path, resting: bool) -> Totems {
         shuffle_for: Vec::new(),
         shuffle_before: Vec::new(),
         rng: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1,
-        removed_playing: None,
+        removed_shown: None,
+        stamp: None,
         pls: Arc::new(Playlists { dir, lists: Vec::new() }),
         io: Io::start(quiet.clone()),
         pl_read: PlRead::Waiting,
@@ -455,9 +459,12 @@ impl Totems {
     /// `out` takes a (min, max) pair for each column, and `loud` how loud
     /// the column is (its RMS, 0..1), which the phone draws too.
     pub fn wave(&self, out: &mut [f32], loud: &mut [f32]) -> TotemsWave {
-        let g = self.lock();
+        let mut g = self.lock();
         let Some(path) = g.shown.clone() else { return TotemsWave::default() };
-        let stamp = self.indexer.index().and_then(|ix| ix.find(&path).map(|i| (ix.size[i], ix.mtime[i]))).unwrap_or((0, 0));
+        if let Some(now) = self.indexer.index().and_then(|ix| ix.find(&path).map(|i| (ix.size[i], ix.mtime[i]))) {
+            g.stamp = Some((path.clone(), now));
+        }
+        let stamp = g.stamp.as_ref().filter(|(of, _)| *of == path).map_or((0, 0), |(_, s)| *s);
         let wave = self.waves.get(&path, stamp);
         let cols = (out.len() / 2).min(loud.len());
         let mut filled = 0;

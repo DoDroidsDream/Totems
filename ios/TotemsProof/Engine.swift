@@ -16,10 +16,12 @@ struct Hit: Equatable {
     /// "<name>\t<folder>", as ios/ffi gives a file; in a playlist view
     /// "\t<place>" after it.
     init?(line: Substring) {
-        let f = line.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false)
+        // (By bytes: by `Character` this was nearly all the time a search
+        // took, and 10 of the 12 ms a jump to row 1,372 held the screen.)
+        let f = line.utf8.split(separator: UInt8(ascii: "\t"), maxSplits: 2, omittingEmptySubsequences: false)
         guard f.count >= 2 else { return nil }
-        (name, folder) = (String(f[0]), String(f[1]))
-        place = f.count > 2 ? Int(f[2]) : nil
+        (name, folder) = (String(Substring(f[0])), String(Substring(f[1])))
+        place = f.count > 2 ? Int(Substring(f[2])) : nil
     }
 
     /// The same file, wherever it is in its playlist.
@@ -178,6 +180,9 @@ final class Engine: ObservableObject {
     private var waveFrom = 0.0
     private var waveAsked = 0.0
     private var reasks = 0
+    /// The waveform was read to its end while the player had no word on the
+    /// file (stopped, or in the middle of a seek), so not its length.
+    private var untold = false
     /// Two lengths no further apart than this are one (seconds).
     private static let sameLength = 0.0005
     /// The selected file's folder, by its name: the lock screen's second line.
@@ -219,11 +224,16 @@ final class Engine: ObservableObject {
     private var quietSince: Double?
     /// A finger is on the waveform.
     private var holding = false
+    /// + is open for the selected file.
+    private var adding = false
     /// While a file is held: the other app's microphone has been in the route.
     private var micSeen = false
     private var tendedAt = 0.0
     /// When another app last took the audio.
     private var takenAt = 0.0
+    /// The file that is held was playing through headphones, a car, a
+    /// speaker elsewhere: anything but the phone's own.
+    private var heldAway = false
     /// How long the system is given to say "go on" before the engine goes
     /// on by itself: on his phone its word came 0.41 to 0.67 s after the
     /// microphone left, when it came.
@@ -382,6 +392,12 @@ final class Engine: ObservableObject {
         if let row = currentRow, row >= hits.count {
             loadMore(row - hits.count + 100)
         }
+        // The files have changed: the selected one may have (whole at last, or
+        // a new version of it). The same picture is not drawn again. And a
+        // length that could not be told is, once the player has the file.
+        if waveDone, s.index_version != old.index_version || (untold && s.loading == 0 && (s.state == 1 || s.state == 2)) {
+            (waveDone, waveFrom) = (false, -1)
+        }
         readWave()
         tend(s)
         rest(s)
@@ -423,7 +439,7 @@ final class Engine: ObservableObject {
         guard let hit, hit != current else { return }
         strip.columns = WaveFeed.Columns()
         length = 0
-        (current, waveDone, waveFrom, reasks) = (hit, false, 0, 0)
+        (current, waveDone, waveFrom, reasks, untold) = (hit, false, 0, 0, false)
         by = (hit.folder as NSString).lastPathComponent
         message = ""
         readArtwork()
@@ -506,6 +522,7 @@ final class Engine: ObservableObject {
             strip.columns = WaveFeed.Columns(wave: columns, loud: levels, filled: Int(w.filled), failed: w.failed != 0)
         }
         waveDone = w.done != 0
+        untold = waveDone && w.failed == 0 && w.duration == 0
         if waveDone {
             if waveFrom > 0, w.failed == 0 {
                 audioLog.note("wave: \(Int(w.duration.rounded())) s of sound read in \(Int(((CACurrentMediaTime() - waveFrom) * 1000).rounded())) ms")
@@ -533,7 +550,7 @@ final class Engine: ObservableObject {
         let (mine, core, most) = (asked, self.core, UInt32(again ? max(500, hits.count) : 500))
         searchQueue.async {
             let raw = totems_search(core, text, most)!
-            let lines = String(cString: raw).split(separator: "\n", omittingEmptySubsequences: false)
+            let lines = String(cString: raw).utf8.split(separator: UInt8(ascii: "\n"), omittingEmptySubsequences: false).map(Substring.init)
             totems_string_free(raw)
             let head = lines[0].split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
             let rows = lines.dropFirst().compactMap(Hit.init(line:))
@@ -552,6 +569,9 @@ final class Engine: ObservableObject {
                         }
                     }
                     self.readTicked()
+                    // The selected file's row among them, now and not up to
+                    // 33 ms later: one screen, not two.
+                    self.tick()
                 } else if text == self.query {
                     self.refused = true
                     self.message = head.count > 1 ? head[1] : "Search failed"
@@ -563,7 +583,7 @@ final class Engine: ObservableObject {
     /// Read `count` more of the rows found (the list has been scrolled to its end).
     func loadMore(_ count: Int = 500) {
         guard hits.count < found, let raw = totems_rows(core, seq, UInt32(hits.count), UInt32(count)) else { return }
-        hits += String(cString: raw).split(separator: "\n").compactMap(Hit.init(line:))
+        hits += String(cString: raw).utf8.split(separator: UInt8(ascii: "\n")).map(Substring.init).compactMap(Hit.init(line:))
         totems_string_free(raw)
     }
 
@@ -592,6 +612,9 @@ final class Engine: ObservableObject {
         if began {
             (taken, takenAt) = (true, CACurrentMediaTime())
             micSeen = false
+            // A look at whether the last one was over is this one's no more.
+            heldLater?.cancel()
+            heldLater = nil
             // A drag's seek still to come would take the audio back.
             scrubPending?.cancel()
             (scrubPending, scrubWanted) = (nil, nil)
@@ -605,6 +628,7 @@ final class Engine: ObservableObject {
                     audioLog.note("paused: the output went away")
                 } else {
                     heldForOther = true
+                    heldAway = !Self.onThePhone
                     audioLog.note("held: paused for the other app")
                     // A phone stops a silent app in the background within
                     // seconds: asked for the time to see the audio come back.
@@ -709,6 +733,11 @@ final class Engine: ObservableObject {
         audioLog.note("rest: nothing plays, the audio is let go,\(said)", session: true)
     }
 
+    /// The sound comes out of the phone itself.
+    private static var onThePhone: Bool {
+        AVAudioSession.sharedInstance().currentRoute.outputs.allSatisfy { [.builtInSpeaker, .builtInReceiver].contains($0.portType) }
+    }
+
     /// The other app has no microphone in use and nothing of another app's plays.
     private static var otherIsDone: Bool {
         let session = AVAudioSession.sharedInstance()
@@ -743,10 +772,35 @@ final class Engine: ObservableObject {
     /// The file that was paused for another app plays on. If the output
     /// will not start (the phone may refuse an app in the background), it
     /// stays held for the next occasion.
-    private func goOn(_ why: String) {
+    ///
+    /// Not aloud what was played through headphones that have gone away
+    /// meanwhile: then it stays paused, as when they are pulled while it
+    /// plays. (Looked at again 1 s later first: a headset that comes back
+    /// from a call may be away for a moment.)
+    private func goOn(_ why: String, looked: Bool = false) {
         guard heldForOther else { return }
         heldLater?.cancel()
         heldLater = nil
+        if heldAway, Self.onThePhone {
+            if looked {
+                dropHold()
+                audioLog.note("\(why): stays paused, the headphones are gone")
+                letGoAgain()
+            } else {
+                // (After a long call the time asked for at its start is up.)
+                if heldTask == .invalid {
+                    heldTask = UIApplication.shared.beginBackgroundTask(withName: "held") { [weak self] in self?.endHeldTask() }
+                }
+                let later = DispatchWorkItem { [weak self] in self?.goOn(why, looked: true) }
+                heldLater = later
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: later)
+            }
+            return
+        }
+        // A second later another app may play again: still held then.
+        if looked, !Self.otherIsDone {
+            return
+        }
         audioLog.note("\(why): going on")
         guard startOutput() else { return }
         dropHold()
@@ -862,10 +916,25 @@ final class Engine: ObservableObject {
 
     /// A finger is on the waveform: the next file waits until it is lifted.
     func hold(_ on: Bool) {
-        totems_hold(core, on ? 1 : 0)
         holding = on
+        totems_hold(core, holding || adding ? 1 : 0)
         if !on {
             scrubEnded()
+        }
+    }
+
+    /// + is open for the selected file: the next one waits, as under a
+    /// finger, until it is closed. (A flag of its own: a finger lifted from
+    /// the waveform doesn't end it, and unlike a finger it does not keep the
+    /// audio from being let go, or a dictated name would start late.)
+    func waitForAdd(_ on: Bool) {
+        guard on != adding else { return }
+        adding = on
+        totems_hold(core, holding || adding ? 1 : 0)
+        // The next file, if one has waited, may find the audio let go. Not
+        // while another app listens: `tend` starts it after that.
+        if !on, !holding, AVAudioSession.sharedInstance().currentRoute.inputs.isEmpty {
+            sounding()
         }
     }
 
@@ -999,6 +1068,13 @@ final class Engine: ObservableObject {
     func add(to name: String, all: Bool) -> Bool {
         defer { tick() }
         return totems_playlist_add(core, name, all ? 1 : 0) != 0
+    }
+
+    /// A sync has written playlists: read now, not at the look-out's next
+    /// look. An edit before that was made to the old list, and saved over
+    /// the new one.
+    func playlistsWritten() {
+        totems_playlists_reload(core)
     }
 
     /// In a playlist view: take the ticked files, or the selected one, out of it.

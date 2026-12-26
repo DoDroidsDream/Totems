@@ -1004,6 +1004,107 @@ fn what_plays_next() {
     done(&dir, t);
 }
 
+/// Next and Previous go on from where a file that was taken out of the
+/// playlist stood, not from the playlist's first file.
+#[test]
+fn next_and_previous_go_on_from_a_file_that_was_taken_out() {
+    let (dir, t, _) = rig("removed");
+    let all = ["Kick 808.wav", "Snare Noise.wav", "Sweep Up.wav", "Tone 440.wav"];
+    let (seq, _, names) = search(t, "");
+    assert_eq!(names, all);
+    // A new playlist of all four each time; its file `at` is played, `then`
+    // done with it, it is taken out, and the key pressed.
+    let after = |list: &str, at: u32, forward: i32, then: &dyn Fn()| {
+        search(t, "");
+        assert_eq!(unsafe { totems_playlist_add(t, c(list).as_ptr(), 1) }, 1);
+        let (seq, _, names) = search(t, &format!("pl:{list}"));
+        assert_eq!(names, all);
+        assert_eq!(unsafe { totems_play(t, seq, at) }, 1);
+        then();
+        unsafe { totems_playlist_remove(t) };
+        assert_eq!(poll(t).row, -1, "taken out");
+        unsafe { totems_step(t, forward) };
+        poll(t);
+        shown(t)
+    };
+    let nothing = || ();
+    let stop = || unsafe { totems_stop(t) };
+    let ended = || wait("the end", Duration::from_secs(20), || poll(t).state == 3);
+    assert_eq!(after("A", 1, 1, &nothing), "Sweep Up.wav", "Next while it plays");
+    assert_eq!(after("B", 1, 1, &stop), "Sweep Up.wav", "Next after Stop");
+    assert_eq!(after("C", 1, 1, &ended), "Sweep Up.wav", "Next after its end, nothing going on by itself");
+    assert_eq!(after("D", 2, 0, &nothing), "Snare Noise.wav", "Previous");
+    assert_eq!(after("E", 3, 0, &stop), "Sweep Up.wav", "Previous from the last");
+    // At the ends the keys do nothing, as with the file still there.
+    assert_eq!(after("F", 0, 0, &nothing), "Kick 808.wav", "Previous from the first");
+    assert_eq!(after("G", 3, 1, &nothing), "Tone 440.wav", "Next from the last");
+    let _ = seq;
+
+    // Taken out of a narrower search of the playlist, then the whole of it
+    // looked at: beside its place in that one.
+    search(t, "");
+    assert_eq!(unsafe { totems_playlist_add(t, c("H").as_ptr(), 1) }, 1);
+    for (forward, next) in [(1, "Sweep Up.wav"), (0, "Kick 808.wav")] {
+        let (seq, _, names) = search(t, "pl:H snare");
+        assert_eq!(names, ["Snare Noise.wav"]);
+        assert_eq!(unsafe { totems_play(t, seq, 0) }, 1);
+        unsafe { totems_playlist_remove(t) };
+        assert!(search(t, "pl:H snare").2.is_empty());
+        assert_eq!(search(t, "pl:H").2, ["Kick 808.wav", "Sweep Up.wav", "Tone 440.wav"]);
+        unsafe { totems_step(t, forward) };
+        assert_eq!(shown(t), next);
+        unsafe { totems_playlist_undo(t) };
+    }
+    // Another playlist looked at meanwhile, without it (it was taken out of
+    // that one above): from its first file, as ever.
+    let (seq, _, _) = search(t, "pl:H");
+    unsafe { totems_play(t, seq, 1) };
+    unsafe { totems_playlist_remove(t) };
+    search(t, "pl:B");
+    unsafe { totems_step(t, 1) };
+    assert_eq!(shown(t), "Kick 808.wav");
+    done(&dir, t);
+}
+
+/// A file that was already on its way in when the app was opened is looked
+/// at again too, and one that has gone keeps the waveform it had.
+#[test]
+fn a_file_half_copied_at_the_start_is_whole_later() {
+    let dir: PathBuf = std::env::temp_dir().join(format!("totems-ffi-half-{}", std::process::id())).join("Documents");
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    assert_eq!(unsafe { totems_seed_demo(c(dir.to_str().unwrap()).as_ptr()) }, 4);
+    let slow = dir.join("slow.wav");
+    std::fs::write(&slow, [0u8; 64]).unwrap();
+    // (Its folder's date is well before the start.)
+    std::thread::sleep(Duration::from_millis(50));
+    let t = unsafe { totems_start(c(dir.to_str().unwrap()).as_ptr()) };
+    let size = || unsafe { &*t }.indexer.index().and_then(|ix| ix.find(&slow).map(|i| ix.size[i]));
+    wait("the half file", Duration::from_secs(10), || size() == Some(64) && poll(t).scanning == 0);
+    {
+        use std::io::Write;
+        std::fs::OpenOptions::new().append(true).open(&slow).unwrap().write_all(&[0u8; 936]).unwrap();
+    }
+    wait("the whole file", Duration::from_secs(10), || size() == Some(1000));
+
+    let (seq, _, names) = search(t, "tone");
+    assert_eq!(names, ["Tone 440.wav"]);
+    assert_eq!(unsafe { totems_play(t, seq, 0) }, 1);
+    let read = || {
+        let (mut out, mut loud, mut w) = ([0f32; 200], [0f32; 100], TotemsWave::default());
+        unsafe { totems_wave(t, out.as_mut_ptr(), loud.as_mut_ptr(), 100, &mut w) };
+        w
+    };
+    wait("its waveform", Duration::from_secs(10), || read().done == 1);
+    std::fs::remove_file(dir.join("Tone 440.wav")).unwrap();
+    wait("it is gone", Duration::from_secs(10), || {
+        poll(t);
+        search(t, "tone").2.is_empty()
+    });
+    let w = read();
+    assert_eq!((w.done, w.failed, w.filled), (1, 0, 100), "still the picture it had");
+    done(&dir, t);
+}
+
 /// The output the system stopped on a phone is started through the C
 /// interface. Here nothing stopped it: a running output, or none (no sound
 /// card), is left as it is and the call says so.

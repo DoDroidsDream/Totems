@@ -97,6 +97,8 @@ final class Sync: ObservableObject {
     private let kept: URL
     private let settings: UserDefaults
     private var plan: Plan?
+    /// The PC's key, as read for the plan.
+    private var key: String?
     private var fetcher: Fetcher?
     /// Where the token is kept: a test's settings have a place of their own.
     private let vault: String
@@ -211,36 +213,48 @@ final class Sync: ObservableObject {
 
     /// What the paired PC would send. Where it was last, and if it has
     /// moved, where Bonjour now finds it.
-    private func ask() {
+    /// `quietly`: by itself, with what the panel says left as it is.
+    private func ask(quietly: Bool = false) {
         guard let pc = paired else { return }
         let vault = self.vault
         // (The number `run` gives this request.)
         let mine = asking + 1
-        run("Looking for \(pc.name)…") {
+        run("Looking for \(pc.name)…", quietly: quietly) {
             // The keychain is another process: its answer isn't waited for
             // on the main thread.
             guard let token = await Task.detached(operation: { Keychain.get(vault, pc.id) }).value else { return }
             var (data, status): (Data, Int)
             do {
                 (data, status) = try await self.send(pc, "GET", "/v1/manifest", token: token)
+                // 503: the PC doesn't know yet what it offers (it has just
+                // started, or its playlists' drive isn't there). That is not
+                // "nothing": nothing is planned from it, or every synced file
+                // would be offered for removal. Asked again while the panel is
+                // open, for half a minute.
+                var tries = 0
+                while status == 503, tries < 15, mine == self.asking, self.browser != nil {
+                    tries += 1
+                    try await Task.sleep(nanoseconds: 2_000_000_000)
+                    (data, status) = try await self.send(pc, "GET", "/v1/manifest", token: token)
+                }
             } catch {
                 // Not where it was last (another address from the router,
                 // another port): Bonjour may have found it meanwhile, and
                 // `took` let it be while this was under way.
-                guard await self.relocate(pc) else { throw error }
-                return self.ask()
+                if await self.relocate(pc) {
+                    return self.ask()
+                }
+                // Asked again while the panel is open: a PC that was asleep,
+                // or whose Totems was not running, comes back at the address
+                // it had, and nothing else would notice.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                    guard let self, mine == self.asking, self.browser != nil, self.paired == pc, self.progress == nil else { return }
+                    self.ask(quietly: true)
+                }
+                throw error
             }
-            // 503: the PC doesn't know yet what it offers (it has just
-            // started, or its playlists' drive isn't there). That is not
-            // "nothing": nothing is planned from it, or every synced file
-            // would be offered for removal. Asked again while the panel is
-            // open, for half a minute.
-            var tries = 0
-            while status == 503 {
-                tries += 1
-                guard tries <= 15, mine == self.asking, self.browser != nil else { throw Failure.said("\(pc.name) isn't ready yet") }
-                try await Task.sleep(nanoseconds: 2_000_000_000)
-                (data, status) = try await self.send(pc, "GET", "/v1/manifest", token: token)
+            if status == 503 {
+                throw Failure.said("\(pc.name) isn't ready yet")
             }
             if status == 401 {
                 throw Failure.forgotten
@@ -282,7 +296,7 @@ final class Sync: ObservableObject {
                 todo.free = free
                 todo.short = max(0, todo.fetchBytes - min(Int64(clamping: t.remove_bytes), most) - free)
             }
-            (self.plan, self.todo) = (plan, todo)
+            (self.plan, self.key, self.todo) = (plan, token, todo)
             self.offer = Offer(lists: lists, files: Int(t.fetch) + Int(t.there), bytes: todo.fetchBytes, missing: todo.missing)
         }
     }
@@ -292,7 +306,7 @@ final class Sync: ObservableObject {
     /// Make the phone as the PC says: what it no longer lists goes, what is
     /// new is fetched, and its playlists are written last. One at a time.
     func start() {
-        guard let plan, let todo, todo.short == 0, !todo.nothing, progress == nil, let pc = paired, let token = Keychain.get(vault, pc.id) else { return }
+        guard let plan, let todo, todo.short == 0, !todo.nothing, progress == nil, let pc = paired, let token = key else { return }
         (self.plan, result, problem) = (nil, "", "")
         progress = Progress(file: min(1, todo.fetch), files: todo.fetch, bytes: 0, ofBytes: todo.fetchBytes)
         // The screen stays on: with the app gone from the front the sync stops.
@@ -331,6 +345,8 @@ final class Sync: ObservableObject {
             parts = ["Sync stopped", "\(end.done.placed) new"]
             if end.lost {
                 parts.append("the PC stopped answering")
+            } else if end.full {
+                parts.append("the phone is full")
             }
         } else {
             report(pc, token, ["state": "done", "new": Int(end.done.placed), "removed": Int(end.done.removed), "failed": Int(end.done.left)])
@@ -345,7 +361,7 @@ final class Sync: ObservableObject {
             parts.append(error)
         }
         let said = parts.joined(separator: "  ·  ")
-        (result, resultIsError) = (said, end.forgotten || end.lost || end.error != nil)
+        (result, resultIsError) = (said, end.forgotten || end.lost || end.full || end.error != nil)
         // What the panel last showed is no longer what a sync would do.
         todo = nil
         if browser != nil, paired != nil {
@@ -402,7 +418,7 @@ final class Sync: ObservableObject {
             Keychain.remove(vault, pc.id)
         }
         settings.removeObject(forKey: "syncPC")
-        (paired, offer, plan, todo) = (nil, nil, nil, nil)
+        (paired, offer, plan, key, todo) = (nil, nil, nil, nil, nil)
     }
 
     /// One thing at a time, the last asked for wins.
@@ -410,10 +426,13 @@ final class Sync: ObservableObject {
     /// sets after its first wait was set on another thread, under the
     /// views that read it). An answer for an older request than the
     /// newest changes nothing, a "forgotten" included.
-    private func run(_ unreachable: String, _ work: @escaping @MainActor () async throws -> Void) {
+    private func run(_ unreachable: String, quietly: Bool = false, _ work: @escaping @MainActor () async throws -> Void) {
         asking += 1
         let mine = asking
-        (busy, problem) = (true, "")
+        busy = true
+        if !quietly {
+            problem = ""
+        }
         Task { @MainActor in
             var (said, forgotten) = ("", false)
             do {
@@ -625,6 +644,8 @@ final class Fetcher: NSObject, URLSessionDownloadDelegate {
         var forgotten = false
         /// File after file failed: the PC is gone (asleep, off the network).
         var lost = false
+        /// No room left on the phone.
+        var full = false
     }
 
     private let plan: Plan
@@ -744,6 +765,10 @@ final class Fetcher: NSObject, URLSessionDownloadDelegate {
             }
             out.done = done
             out.lost = out.lost || (failures > 0 && failures >= min(4, files) && !out.stopped && !out.forgotten)
+            if out.full {
+                // (The playlists don't go on a full disk either: one word is enough.)
+                out.error = nil
+            }
             session.finishTasksAndInvalidate()
             let (end, out) = (self.end, self.out)
             DispatchQueue.main.async { end(out) }
@@ -796,10 +821,30 @@ final class Fetcher: NSObject, URLSessionDownloadDelegate {
         flying[downloadTask.taskIdentifier] = 0
     }
 
+    /// The download could not be written.
+    private static func isFull(_ error: Error?) -> Bool {
+        var next = error as NSError?
+        while let e = next {
+            switch (e.domain, e.code) {
+            case (NSPOSIXErrorDomain, Int(ENOSPC)), (NSURLErrorDomain, NSURLErrorCannotCreateFile), (NSURLErrorDomain, NSURLErrorCannotWriteToFile),
+                 (NSCocoaErrorDomain, NSFileWriteOutOfSpaceError):
+                return true
+            default: next = e.userInfo[NSUnderlyingErrorKey] as? NSError
+            }
+        }
+        return false
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         let size = sizes.removeValue(forKey: task.taskIdentifier) ?? 0
         flying.removeValue(forKey: task.taskIdentifier)
         let failed = (error.map { ($0 as NSError).code != NSURLErrorCancelled } ?? false) || unready.remove(task.taskIdentifier) != nil
+        // The phone's own fault, and the next file's too.
+        if failed, !halted, Self.isFull(error) {
+            (out.stopped, out.full) = (true, true)
+            settledFiles += 1
+            return halt()
+        }
         // (Not one that ran to its timeout: a PC that says nothing for
         // 30 s is gone, and is not waited for twice.)
         let silent = (error as NSError?)?.code == NSURLErrorTimedOut

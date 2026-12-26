@@ -19,6 +19,8 @@ struct ContentView: View {
     @State private var popOut: PopOutKind?
     /// Add's "New…" row once it has become a name box: what is typed there.
     @State private var newName: String?
+    /// The selected file (`status.shown`) that Add was opened for.
+    @State private var addFor: UInt32 = 0
     @Environment(\.displayScale) private var scale
     @Environment(\.scenePhase) private var phase
 
@@ -200,6 +202,29 @@ struct ContentView: View {
             // A sync needs the app in front (docs: Phone Sync): the next one carries on.
             if now == .background {
                 sync.stop()
+            }
+            // Behind, music that plays goes on to the next file though + is
+            // open; back in front + is for a file that is no longer the
+            // selected one, and goes. Not with a name half typed (a
+            // dictation keyboard changes apps to listen), nor for a sound
+            // that had ended: then the next one still waits.
+            if popOut == .add(all: false), !engine.ticking {
+                if now == .background {
+                    if engine.status.state != 3, newName == nil {
+                        engine.waitForAdd(false)
+                    }
+                } else if now == .active {
+                    if engine.status.shown == addFor {
+                        engine.waitForAdd(true)
+                    } else {
+                        close()
+                    }
+                }
+            }
+        }
+        .onChange(of: sync.progress == nil) { _, over in
+            if over {
+                engine.playlistsWritten()
             }
         }
     }
@@ -427,11 +452,15 @@ struct ContentView: View {
             // was only read again with the same file selected (files come
             // in, a playlist changes: its row is unknown for a moment each
             // time, and the list went back to it from wherever it was).
-            .onChange(of: engine.currentRow) { _, row in
-                guard let row else { return }
+            // (The search's number beside the row: the file may be in the same
+            // row of the next search, and the list goes to it there too.)
+            .onChange(of: engine.currentRow.map { [Int(engine.status.seq), $0] }) {
+                guard let row = engine.currentRow else { return }
                 let another = engine.status.shown != followed || !engine.sameList
                 followed = engine.status.shown
-                if another, Date().timeIntervalSince(moved) > 1 {
+                // Nor from under a lifted row: it was put where the list had
+                // jumped to when the file that played ended.
+                if another, reorder.lift == nil, Date().timeIntervalSince(moved) > 1 {
                     proxy.scrollTo(row)
                 }
             }
@@ -597,6 +626,12 @@ struct ContentView: View {
         if kind == .sync {
             sync.open()
         }
+        // Add, Remove and Move are for the selected file: the next one waits,
+        // as under a finger on the waveform, or a short sound that ended
+        // while a name was typed had the one after it added instead. (Not
+        // for the ticked files or all the results: they stay the same.)
+        addFor = engine.status.shown
+        engine.waitForAdd(kind == .add(all: false) && !engine.ticking)
         (popOut, newName) = (kind, nil)
     }
 
@@ -604,6 +639,7 @@ struct ContentView: View {
         if popOut == .sync {
             sync.close()
         }
+        engine.waitForAdd(false)
         (popOut, newName) = (nil, nil)
     }
 
