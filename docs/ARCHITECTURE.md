@@ -441,7 +441,31 @@ peaks in it.
     is faint.
   - **A PC that goes away is noticed, not waited out:** four files failing one after the
     other end the sync ("Sync stopped · 2 new · the PC stopped answering") instead of every
-    remaining request running to its timeout.
+    remaining request running to its timeout. **But a moment without Wi-Fi does not end it:** a
+    file that fails is asked for once more, 3 s later (`Fetcher.retryAfter`), and only its
+    second failure counts. Before, the four requests under way failed together and were the
+    four. Checked through a relay that cuts the first four file requests off after 1,500 bytes
+    of each answer: "Synced · 5 new"; with the code before, one file of five came and the sync
+    stopped.
+  - **A PC that isn't ready is not a PC with nothing ticked.** The manifest's 503 (the PC has
+    not read its playlists; "Phone Sync" below) plans nothing: no counts, no Sync. It is asked
+    again every 2 s while the panel is open, for half a minute, then "… isn't ready yet". A
+    file's 503 in the middle of a sync is that file's failure, asked for once more as above
+    (`testAPCThatIsNotReady`, against `sync_serve --not-ready`).
+  - **Nothing the PC says can stop the app or fill the phone.** The sizes of a plan are clamped
+    before they are added up (a size from 2^63 stopped the app in `Int64(_:)`), and a download
+    that has more bytes than the manifest lists for it is cut off there (the core would refuse
+    it at its end, which a PC that never ends it need not reach).
+  - **The PC at another address** (the router gave it one, or its port changed) is asked there:
+    if the kept address does not answer, the one Bonjour has for its id is taken and asked
+    once (`relocate`). Before, Bonjour's answer came while the first request was still waiting
+    and was let be, and the panel said "Looking for …" until it was opened again. A browser
+    that fails (after a while in the background) is started again after 2 s. Not checked: no
+    test moves the PC.
+  - **What the panel shows is set on the main thread** (`run`'s work is `@MainActor`; it was
+    not, so everything after its first wait ran elsewhere, under the views), and an answer to
+    an older request than the newest changes nothing, a 401 included (it forgot a PC that had
+    just been paired).
   - **In front only** (v1). The screen is kept on while a sync runs, and the app going to the
     background stops it as Stop does. A file cut off halfway is fetched whole next time (no
     `Range` yet); the whole files stay and the playlists name them.
@@ -470,6 +494,10 @@ peaks in it.
     managed to play back a track", to the PC's session). Not read off the phone: how many of
     the stand-in's five files it removed. From the Mac only Bonjour was checked (the PC's
     name, port, `v=1`, id): the Mac's shell is kept off the local network by macOS.
+  - **Known, not changed** (from a reading of the code, 2026-12-26; Liam's to decide):
+    another PC's code is asked for only after the old PC has been let go (`change(to:)`), so a
+    wrong tap on a PC in the list unpairs the phone; and the phone cannot tell the PC from a
+    machine that answers in its place ("Home networks only", below).
   - Not checked: the local-network question refused, whether the screen stays on through a long
     sync, a later sync with the real PC that has something to remove or replace, more files than fifteen, a full disk, a name
     that differs by case alone (the simulator's file system ignores case, the phone's doesn't).

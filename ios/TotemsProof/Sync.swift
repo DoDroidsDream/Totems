@@ -214,11 +214,34 @@ final class Sync: ObservableObject {
     private func ask() {
         guard let pc = paired else { return }
         let vault = self.vault
+        // (The number `run` gives this request.)
+        let mine = asking + 1
         run("Looking for \(pc.name)…") {
             // The keychain is another process: its answer isn't waited for
             // on the main thread.
             guard let token = await Task.detached(operation: { Keychain.get(vault, pc.id) }).value else { return }
-            let (data, status) = try await self.send(pc, "GET", "/v1/manifest", token: token)
+            var (data, status): (Data, Int)
+            do {
+                (data, status) = try await self.send(pc, "GET", "/v1/manifest", token: token)
+            } catch {
+                // Not where it was last (another address from the router,
+                // another port): Bonjour may have found it meanwhile, and
+                // `took` let it be while this was under way.
+                guard await self.relocate(pc) else { throw error }
+                return self.ask()
+            }
+            // 503: the PC doesn't know yet what it offers (it has just
+            // started, or its playlists' drive isn't there). That is not
+            // "nothing": nothing is planned from it, or every synced file
+            // would be offered for removal. Asked again while the panel is
+            // open, for half a minute.
+            var tries = 0
+            while status == 503 {
+                tries += 1
+                guard tries <= 15, mine == self.asking, self.browser != nil else { throw Failure.said("\(pc.name) isn't ready yet") }
+                try await Task.sleep(nanoseconds: 2_000_000_000)
+                (data, status) = try await self.send(pc, "GET", "/v1/manifest", token: token)
+            }
             if status == 401 {
                 throw Failure.forgotten
             }
@@ -236,6 +259,10 @@ final class Sync: ObservableObject {
                 return .failure(.said(why.map { String(cString: $0) } ?? "The PC's list can't be read"))
             }.value
             let plan = try planned.get()
+            let place = self.root
+            let room = await Task.detached {
+                (try? place.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage
+            }.value
             guard self.progress == nil else { return }
             var t = TotemsSyncTodo()
             totems_sync_todo(plan.p, &t)
@@ -243,13 +270,15 @@ final class Sync: ObservableObject {
                 let parts = line.split(separator: "\t", omittingEmptySubsequences: false)
                 return parts.count == 2 ? Offer.List(name: String(parts[0]), files: Int(parts[1]) ?? 0) : nil
             }
-            var todo = Todo(fetch: Int(t.fetch), fetchBytes: Int64(t.fetch_bytes), remove: Int(t.remove), removeNamed: Int(t.remove_named), missing: Int(t.missing), unplaceable: Int(t.unplaceable), replaced: plan.names(1), droppedChanged: plan.names(2))
+            // The sizes are the PC's word: none so big that a sum of them
+            // is no number any more (which stops the app).
+            let most: Int64 = 1 << 60
+            var todo = Todo(fetch: Int(t.fetch), fetchBytes: min(Int64(clamping: t.fetch_bytes), most), remove: Int(t.remove), removeNamed: Int(t.remove_named), missing: Int(t.missing), unplaceable: Int(t.unplaceable), replaced: plan.names(1), droppedChanged: plan.names(2))
             todo.nothing = t.nothing != 0
             // Room: what comes, less what goes first.
-            let free = (try? self.root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage
-            if let free {
+            if let free = room.map({ min(max($0, 0), most) }) {
                 todo.free = free
-                todo.short = max(0, todo.fetchBytes - Int64(t.remove_bytes) - free)
+                todo.short = max(0, todo.fetchBytes - min(Int64(clamping: t.remove_bytes), most) - free)
             }
             (self.plan, self.todo) = (plan, todo)
             self.offer = Offer(lists: lists, files: Int(t.fetch) + Int(t.there), bytes: todo.fetchBytes, missing: todo.missing)
@@ -375,18 +404,22 @@ final class Sync: ObservableObject {
     }
 
     /// One thing at a time, the last asked for wins.
-    private func run(_ unreachable: String, _ work: @escaping () async throws -> Void) {
+    /// The work is the main thread's (`@MainActor`: without it, what it
+    /// sets after its first wait was set on another thread, under the
+    /// views that read it). An answer for an older request than the
+    /// newest changes nothing, a "forgotten" included.
+    private func run(_ unreachable: String, _ work: @escaping @MainActor () async throws -> Void) {
         asking += 1
         let mine = asking
         (busy, problem) = (true, "")
         Task { @MainActor in
-            var said = ""
+            var (said, forgotten) = ("", false)
             do {
                 try await work()
             } catch Failure.said(let text) {
                 said = text
             } catch Failure.forgotten {
-                self.forget()
+                forgotten = true
                 said = "Pair again: the PC no longer knows this phone"
             } catch Failure.status(let code) {
                 said = "The PC answered \(code)"
@@ -394,8 +427,23 @@ final class Sync: ObservableObject {
                 said = unreachable
             }
             guard mine == self.asking else { return }
+            if forgotten {
+                self.forget()
+            }
             (self.busy, self.problem) = (false, said)
         }
+    }
+
+    /// The paired PC is where Bonjour finds it now, if that is another
+    /// address than the one kept: true if it was moved there.
+    @MainActor
+    private func relocate(_ pc: PC) async -> Bool {
+        guard let now = found.first(where: { $0.id == pc.id }), let (host, port) = await Self.resolve(now.endpoint),
+              paired == pc, (host, port) != (pc.host, pc.port) else { return false }
+        let moved = PC(id: pc.id, name: now.name, host: host, port: port)
+        settings.set(try? JSONEncoder().encode(moved), forKey: "syncPC")
+        paired = moved
+        return true
     }
 
     private func hello(_ host: String, _ port: Int) async throws -> PC {
@@ -458,6 +506,15 @@ final class Sync: ObservableObject {
                 self?.denied = true
             } else if case .ready = state {
                 self?.denied = false
+            } else if case .failed = state {
+                // (After a while in the background, for one.) Looked for
+                // again, if the panel is still open.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                    guard let self, let old = self.browser, old === b else { return }
+                    old.cancel()
+                    self.browser = nil
+                    self.browse()
+                }
             }
         }
         b.browseResultsChangedHandler = { [weak self] results, _ in
@@ -483,13 +540,11 @@ final class Sync: ObservableObject {
         found = all.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         if let pc = paired {
             // The paired PC has another address than last time.
-            if !busy, offer == nil, let now = found.first(where: { $0.id == pc.id }) {
+            if !busy, offer == nil {
                 Task { @MainActor in
-                    guard let (host, port) = await Self.resolve(now.endpoint), self.paired == pc, (host, port) != (pc.host, pc.port) else { return }
-                    let moved = PC(id: pc.id, name: now.name, host: host, port: port)
-                    self.settings.set(try? JSONEncoder().encode(moved), forKey: "syncPC")
-                    self.paired = moved
-                    self.ask()
+                    if await self.relocate(pc) {
+                        self.ask()
+                    }
                 }
             }
         } else if chosen == nil, !busy, problem.isEmpty, found.count == 1 {
@@ -596,6 +651,18 @@ final class Fetcher: NSObject, URLSessionDownloadDelegate {
     private var told = Date.distantPast
     /// Files that failed one after the other.
     private var failures = 0
+    /// Each file's size as the PC listed it, by its task.
+    private var sizes: [Int: Int64] = [:]
+    /// Files asked for a second time, and how many of them wait for it.
+    private var again: Set<String> = []
+    private var pending = 0
+    private var halted = false
+    /// Tasks the PC answered 503: it doesn't know just now what it offers.
+    private var unready: Set<Int> = []
+    /// A failed file is asked for once more, this much later: a moment
+    /// without Wi-Fi fails the four under way together, and that was "the
+    /// PC stopped answering".
+    private static let retryAfter = 3.0
 
     init(plan: Plan, base: String, token: String, tell: @escaping (Sync.Progress) -> Void, end: @escaping (End) -> Void) {
         self.plan = plan
@@ -623,7 +690,7 @@ final class Fetcher: NSObject, URLSessionDownloadDelegate {
                 for line in lines {
                     let parts = line.split(separator: "\t")
                     if parts.count == 2 {
-                        waiting.append((String(parts[0]), Int64(parts[1]) ?? 0))
+                        waiting.append((String(parts[0]), min(max(Int64(parts[1]) ?? 0, 0), 1 << 40)))
                     }
                 }
                 from += UInt32(lines.count)
@@ -631,7 +698,7 @@ final class Fetcher: NSObject, URLSessionDownloadDelegate {
                     break
                 }
             }
-            (files, ofBytes) = (waiting.count, waiting.reduce(0) { $0 + $1.1 })
+            (files, ofBytes) = (waiting.count, waiting.reduce(0) { $0.addingReportingOverflow($1.1).overflow ? .max : $0 + $1.1 })
             waiting.reverse()
             fill()
         }
@@ -647,23 +714,25 @@ final class Fetcher: NSObject, URLSessionDownloadDelegate {
 
     /// No more files: the ones under way are cut off.
     private func halt() {
-        waiting = []
+        (waiting, halted, pending) = ([], true, 0)
         session.getAllTasks { tasks in tasks.forEach { $0.cancel() } }
         fill()
     }
 
     private func fill() {
-        while flying.count < 4, let (id, _) = waiting.popLast() {
+        while flying.count < 4, let (id, size) = waiting.popLast() {
             guard let url = URL(string: base + id) else { continue }
             var request = URLRequest(url: url)
             request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
             let task = session.downloadTask(with: request)
             task.taskDescription = id
             flying[task.taskIdentifier] = 0
+            sizes[task.taskIdentifier] = size
             task.resume()
         }
-        say(now: true)
-        if flying.isEmpty, waiting.isEmpty, !over {
+        // (Not for every file: each word of it is the whole screen worked out again.)
+        say(now: flying.isEmpty && waiting.isEmpty && pending == 0)
+        if flying.isEmpty, waiting.isEmpty, pending == 0, !over {
             over = true
             // Also after a stop: the playlists then name what is here.
             var done = TotemsSyncDone()
@@ -692,14 +761,25 @@ final class Fetcher: NSObject, URLSessionDownloadDelegate {
             flying[downloadTask.taskIdentifier] = totalBytesWritten
             say()
         }
+        // More than the PC listed is not that file (the core would refuse
+        // it at its end): not taken to that end, which may never come.
+        if let size = sizes[downloadTask.taskIdentifier], size > 0, totalBytesWritten > size {
+            downloadTask.cancel()
+        }
     }
 
     /// The file is in a temp place that is gone when this returns: the core
     /// takes it now.
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 503 {
+            // This file's failure (asked for once more), not "no longer
+            // offered", which is 404.
+            unready.insert(downloadTask.taskIdentifier)
+            return
+        }
         settled.insert(downloadTask.taskIdentifier)
         settledFiles += 1
-        let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200, let id = downloadTask.taskDescription else {
             out.forgotten = out.forgotten || status == 401
             return
@@ -715,11 +795,25 @@ final class Fetcher: NSObject, URLSessionDownloadDelegate {
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let size = sizes.removeValue(forKey: task.taskIdentifier) ?? 0
+        flying.removeValue(forKey: task.taskIdentifier)
+        let failed = (error.map { ($0 as NSError).code != NSURLErrorCancelled } ?? false) || unready.remove(task.taskIdentifier) != nil
+        if failed, !halted, !settled.contains(task.taskIdentifier), let id = task.taskDescription, again.insert(id).inserted {
+            pending += 1
+            DispatchQueue.global().asyncAfter(deadline: .now() + Self.retryAfter) { [self] in
+                queue.addOperation { [self] in
+                    guard !halted else { return }
+                    pending -= 1
+                    waiting.append((id, size))
+                    fill()
+                }
+            }
+            return fill()
+        }
         if !settled.contains(task.taskIdentifier) {
             settledFiles += 1
         }
-        flying.removeValue(forKey: task.taskIdentifier)
-        if let error, (error as NSError).code != NSURLErrorCancelled {
+        if failed {
             failures += 1
         }
         // Not one request after the other into a PC that is gone, each to its timeout.
