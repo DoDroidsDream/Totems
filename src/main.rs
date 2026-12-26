@@ -12,12 +12,7 @@ use totems_core::{decode, export, index, indexer, player, playlist, query, regio
 
 use eframe::egui;
 
-/// Set in a copy the preview driver started (`.claude/tools/drive-preview.ps1`):
-/// the folder holding that copy's own settings. It never writes the real
-/// ones, and Phone Sync in it listens to this PC only.
-pub fn preview_dir() -> Option<std::path::PathBuf> {
-    std::env::var_os("TOTEMS_PREVIEW").map(Into::into)
-}
+pub use totems_core::preview_dir;
 
 fn main() -> eframe::Result {
     let preview = preview_dir();

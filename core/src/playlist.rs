@@ -37,6 +37,9 @@ pub struct Playlists {
 
 /// `%APPDATA%\Totems\Playlists`.
 pub fn default_dir() -> PathBuf {
+    if let Some(dir) = crate::preview_dir() {
+        return dir.join("Playlists");
+    }
     dirs::config_dir().unwrap_or_else(std::env::temp_dir).join("Totems").join("Playlists")
 }
 

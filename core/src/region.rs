@@ -41,6 +41,9 @@ pub fn regions_dir() -> PathBuf {
 
 #[cfg(not(any(test, feature = "test-support")))]
 pub fn regions_dir() -> PathBuf {
+    if let Some(dir) = crate::preview_dir() {
+        return dir.join("own").join("Regions");
+    }
     dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("Totems").join("Regions")
 }
 

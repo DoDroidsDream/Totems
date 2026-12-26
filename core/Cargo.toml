@@ -31,4 +31,4 @@ symphonia = { version = "0.6.1", features = ["all"] }
 
 # Reads old playlists in the Windows ANSI code page.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Globalization"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Globalization", "Win32_Storage_FileSystem"] }

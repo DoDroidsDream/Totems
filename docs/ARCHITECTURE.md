@@ -772,6 +772,21 @@ settings of their own: `xcodebuild test -project ios/TotemsProof.xcodeproj -sche
   folder: live events go by the lists alone (`Scope::owner`), and the known cuts are checked
   again with every batch in which something was created, renamed or removed. A root that is a link itself is
   followed.
+- **[Liam] A drive that is away is not a folder that was deleted** (2026-12-27, his backup drive).
+  A listed folder whose drive isn't there (`drive_away`: no letter in Windows' list, or its top
+  folder can't be read; a share likewise) keeps its files in the index, in memory and in the
+  cache: at the start, at a rescan, when the drive drops out in the middle of a walk, and when
+  events arrive as it goes (`apply_changes_in`). Before, one start without it emptied the list. A
+  folder that is gone from a drive that is there still goes. **A drive that comes back is not
+  read again**: `Missing::away` folders are watched again and nothing more; only what never got
+  into the index is walked (`unread`, or a folder with no files in it). A start or a rescan with
+  the drive there walks it, as it does every folder.
+- **A change on one drive doesn't look at the others.** Which folders are gone is asked only of the
+  ones an event names, or whose letter is missing from `GetLogicalDrives`, which touches no drive
+  (`may_be_gone`). It was asked of every folder at every change, which kept a backup drive awake.
+  Not noticed until the next change elsewhere: a drive that goes and comes back in between has no
+  live updates until the next start. And the watch holds its folders open while Totems runs, so
+  Windows may refuse to switch that drive off.
 - **A folder change is not a rescan.** The indexer keeps the scope its index is complete for
   (`have`). On `set_roots` it works out the step (`Scope::toward`): what is no longer in scope
   leaves the index at once (`with_extras`, one merge: 30–42 ms for 1M files), and only what
@@ -895,12 +910,17 @@ settings of their own: `xcodebuild test -project ios/TotemsProof.xcodeproj -sche
   damage: `load_config` replaces that field alone.
 - A test never touches the real folder: `config_backup::default_path` is None under `cfg(test)`.
 - **The preview driver's copy has settings of its own.** `TOTEMS_PREVIEW=<folder>` (set by
-  `.claude/tools/drive-preview.ps1`, read by `preview_dir` in `src/main.rs`) puts `app.ron` and
+  `.claude/tools/drive-preview.ps1`, read by `totems_core::preview_dir`) puts `app.ron` and
   the safety copy in that folder, so nothing done in a preview reaches the real settings. The
   driver fills it with a copy of the real `app.ron` less its `window` entry: eframe 0.37 loads
   a saved window place whatever `persist_window` says and shows every window after its first
   frame, so a preview with Liam's saved place appeared maximised on his main screen for a
   second (found 2026-12-26). `TOTEMS_PREVIEW_AT=x,y` (points) is where that copy is born.
+- **[Liam] No preview reads his drives** (2026-12-27: every start walked them all, his backup drive
+  too, about 150 times in five days). In a preview the only folder indexed is `library` in the
+  preview's folder, whatever the settings list (`indexer::caged`), and its index, playlists and
+  exports are there too. A program under `target/preview` is a preview however it is started.
+  `.claude/tools/preview-library.ps1` makes the library; the driver calls it.
 
 ## Seeking (`decode::Seeking`)
 

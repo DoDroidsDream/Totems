@@ -20,7 +20,6 @@ UI decisions). It's also the brief for styling another app like Totems.
 
 ```sh
 cargo build --release              # target/release/totems(.exe)
-cargo run --release                # build and launch
 cargo test --release               # unit + engine tests (no sound card needed)
 cargo clippy --release             # lints
 ```
@@ -33,10 +32,9 @@ app's own code isn't.
 
 ## Environment notes
 
-- **On Windows (the normal case):** verify UI changes by running the real app
-  (`cargo run --release`): drag-out, audio device and file dialogs are only fully testable
-  here. Optional tools for stress testing: `ffmpeg` and Python with numpy, to generate test
-  audio.
+- **On Windows (the normal case):** verify UI changes in the real app through the preview driver
+  below: drag-out, audio device and file dialogs are only fully testable here. Optional tools for
+  stress testing: `ffmpeg` and Python with numpy, to generate test audio.
 - **See every UI change yourself before reporting it.** Liam's running `totems.exe` locks
   `target/release`, so build a second copy and drive that:
   `CARGO_TARGET_DIR=target/preview cargo build --release`, then
@@ -47,8 +45,10 @@ app's own code isn't.
   mouse, sends keys only while the preview is the foreground window, captures with
   `PrintWindow`, restores the clipboard and stops the preview. The preview runs on its own copy of
   Liam's settings (`target\preview\data`, made new each run; `-KeepData` keeps the last run's), so
-  settings may be changed in it, and Phone Sync in it listens to this PC only. It still shares his
-  index, his playlist files and the sound card: don't change folders or edit playlists in it.
+  settings may be changed in it, and Phone Sync in it listens to this PC only. It has a small library,
+  index and playlists of its own (`target\preview\data`), so playlists may be edited in it; only the
+  sound card is shared. **[Liam] Never open his backup drive (I:), and never start a copy of Totems on
+  his real folders for a test** (`cargo run`, `target\release`): each start reads all his drives.
 - **Liam's desktop shortcut opens `target/latest/totems.exe`.** It must always be the newest build that
   passed its tests: after every such build run `pwsh -NoProfile -File .claude/tools/update-latest.ps1`
   (copies the preview build there; works while he has it open). He starts a new copy to see the change.

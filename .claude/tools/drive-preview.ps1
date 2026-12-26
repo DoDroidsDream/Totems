@@ -8,8 +8,10 @@
 # [Liam] The preview never appears on the screen he works on: it is born on -Screen (TOTEMS_PREVIEW_AT), by default
 # DISPLAY2 (the portrait one), and shown maximised there. Coordinates are of the client area there.
 # It runs on its own copy of the settings (TOTEMS_PREVIEW, target\preview\data), made new each run unless -KeepData:
-# settings may be changed in it. The index, the playlist files and the sound card are still the real ones.
-param([string]$Steps, [string]$Dir, [string]$Screen = 'DISPLAY2', [switch]$KeepData)
+# settings may be changed in it. Its library, index and playlists are its own too (preview-library.ps1); only the sound
+# card is shared. [Liam] It never reads his drives.
+param([string]$Steps, [string]$Dir, [string]$Screen = 'DISPLAY2', [switch]$KeepData,
+  [string]$Exe = 'F:\Dev_storage\Totems\target\preview\release\totems.exe')
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type @'
 using System; using System.Text; using System.Runtime.InteropServices;
@@ -61,11 +63,12 @@ if (-not $KeepData -or -not (Test-Path (Join-Path $data 'app.ron'))) {
   Remove-Item (Join-Path $data '*.ron') -ErrorAction SilentlyContinue
   if (Test-Path $real) { Get-Content -LiteralPath $real -Encoding UTF8 | Where-Object { $_ -notmatch '^\s*"window":' } | Set-Content -LiteralPath (Join-Path $data 'app.ron') -Encoding UTF8 }
 }
+& (Join-Path $PSScriptRoot 'preview-library.ps1') -Data $data -Keep:$KeepData
 $env:TOTEMS_PREVIEW = $data
 # Born on the other screen (in points: the system's scale), where it may be seen for a moment.
 $scale = [U]::GetDpiForSystem() / 96.0
 $env:TOTEMS_PREVIEW_AT = '{0},{1}' -f [int](($to.WorkingArea.X + 40) / $scale), [int](($to.WorkingArea.Y + 40) / $scale)
-$p = Start-Process "F:\Dev_storage\Totems\target\preview\release\totems.exe" -PassThru
+$p = Start-Process $Exe -PassThru
 try {
   $h = [IntPtr]::Zero
   for ($i = 0; $i -lt 50 -and $h -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 200; $h = [U]::Find($p.Id) }

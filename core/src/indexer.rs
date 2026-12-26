@@ -266,6 +266,9 @@ pub fn cache_path() -> PathBuf {
         // Tests must never overwrite the user's real index (B11).
         return std::env::temp_dir().join(format!("totems-test-cache-{}", std::process::id())).join("index.bin");
     }
+    if let Some(dir) = crate::preview_dir() {
+        return dir.join("own").join("index.bin");
+    }
     dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join("totems").join("index.bin")
 }
 
@@ -307,6 +310,117 @@ pub fn clean_root(p: &Path) -> PathBuf {
 fn lower_key(p: &Path) -> String {
     // Lossy, never empty: an empty key would count as above every path.
     norm_lower(&p.to_string_lossy()).trim_end_matches('/').to_string()
+}
+
+/// The drives there are, a bit per letter. Asks Windows' own list: no drive
+/// is touched, so one that sleeps goes on sleeping.
+#[cfg(windows)]
+fn letters() -> u32 {
+    // SAFETY: takes nothing, returns a number.
+    unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() }
+}
+
+/// `p`'s drive letter as a bit of `letters`; None: it has none (a network
+/// share, or not Windows).
+#[cfg(windows)]
+fn letter_bit(p: &Path) -> Option<u32> {
+    use std::path::{Component, Prefix};
+    let Some(Component::Prefix(x)) = p.components().next() else { return None };
+    match x.kind() {
+        Prefix::Disk(l) | Prefix::VerbatimDisk(l) if l.is_ascii_alphabetic() => {
+            Some(1 << (l.to_ascii_uppercase() - b'A'))
+        }
+        _ => None,
+    }
+}
+
+/// Is the drive (or share) `p` is on not there: unplugged, switched off, not
+/// ready? Its files are then away, not deleted. Without drive letters or
+/// shares (not Windows) nothing tells the two apart: never.
+#[cfg(windows)]
+fn drive_away(p: &Path) -> bool {
+    if letter_bit(p).is_some_and(|b| letters() & b == 0) {
+        return true;
+    }
+    let Some(std::path::Component::Prefix(x)) = p.components().next() else { return false };
+    let mut top = x.as_os_str().to_os_string();
+    top.push("\\");
+    std::fs::metadata(top).is_err()
+}
+
+#[cfg(not(windows))]
+fn drive_away(_: &Path) -> bool {
+    false
+}
+
+/// Could the listed folder `r` have gone without an event naming it? With
+/// its drive letter; what has no letter has to be looked at.
+#[cfg(windows)]
+fn may_be_gone(r: &Path) -> bool {
+    letter_bit(r).is_none_or(|b| letters() & b == 0)
+}
+
+#[cfg(not(windows))]
+fn may_be_gone(_: &Path) -> bool {
+    true
+}
+
+/// A listed folder that isn't there, polled until it is.
+struct Missing {
+    root: PathBuf,
+    /// Its drive isn't there either: the index keeps its files, and it isn't
+    /// read again when it's back.
+    away: bool,
+}
+
+fn missing_of(on: &[PathBuf]) -> Vec<Missing> {
+    on.iter().filter(|r| !r.exists()).map(|r| Missing { root: r.clone(), away: drive_away(r) }).collect()
+}
+
+/// Does `ix` have a file under `root`?
+fn holds(ix: &Index, root: &Path) -> bool {
+    let k = lower_key(root);
+    ix.dirs_lower.iter().any(|d| under(d.trim_end_matches('/'), &k))
+}
+
+/// Put `cur`'s files of the folder `root` into `sink` as they are, for a
+/// walk that can't be made. Folders of their own inside it are left out,
+/// like its walk leaves them out, and so are the playlists' extra files.
+fn keep_files(cur: &Index, root: &Path, scope: &Scope, sink: &mut ScanSink) {
+    let key = lower_key(root);
+    let mut ids: Vec<Option<u32>> = vec![None; cur.dirs.len()];
+    for (d, id) in ids.iter_mut().enumerate() {
+        let k = cur.dirs_lower[d].trim_end_matches('/');
+        let outside = cur.outside.get(d).copied().unwrap_or(false);
+        if !outside && under(k, &key) && scope.owner(k) == Some((key.len(), true)) {
+            *id = Some(sink.dir_id(Path::new(&*cur.dirs[d])));
+        }
+    }
+    for i in 0..cur.len() {
+        if let Some(dir) = ids[cur.dir[i] as usize] {
+            sink.entries.push(crate::index::RawEntry {
+                dir,
+                name: cur.name(i).to_string(),
+                size: cur.size[i],
+                mtime: cur.mtime[i],
+            });
+        }
+    }
+}
+
+/// Take back what a walk put into `sink` since it held this many files: its
+/// drive went away under it, and half a folder is worse than an old one.
+fn undo_walk(sink: &mut ScanSink, files: usize) {
+    sink.entries.truncate(files);
+}
+
+/// In a preview copy: its own library, whatever the settings it was given
+/// list (`crate::preview_dir`).
+fn caged(roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    match crate::preview_dir() {
+        Some(dir) => vec![dir.join("library")],
+        None => roots,
+    }
 }
 
 /// `p` (lower-cased, '/') equals `base` or lies below it.
@@ -396,7 +510,7 @@ impl Indexer {
     }
 
     fn start_with(roots: Vec<PathBuf>, off: Vec<PathBuf>, repaint: Repaint, watch: bool) -> Arc<Indexer> {
-        let scope = Scope::new(&roots, &off);
+        let scope = Scope::new(&caged(roots), &off);
         let (tx, rx) = crossbeam_channel::unbounded();
         let me = Arc::new(Indexer {
             current: RwLock::new(None),
@@ -430,7 +544,7 @@ impl Indexer {
     /// the index at once, and only what is newly wanted is scanned.
     pub fn set_roots(&self, roots: Vec<PathBuf>, off: Vec<PathBuf>) {
         self.restart.store(true, SeqCst);
-        let _ = self.tx.send(Cmd::Roots(Scope::new(&roots, &off)));
+        let _ = self.tx.send(Cmd::Roots(Scope::new(&caged(roots), &off)));
     }
 
     /// The playlists' files (all of them; the indexer keeps the ones
@@ -496,8 +610,11 @@ impl Indexer {
         let mut watched: Vec<(PathBuf, notify::RecursiveMode)> = Vec::new();
         let watch_keys = RootKeys::default();
         // Roots that don't exist (deleted, drive unplugged): polled, and
-        // rescanned and watched again when they come back.
-        let mut missing: Vec<PathBuf> = Vec::new();
+        // watched again when they come back.
+        let mut missing: Vec<Missing> = Vec::new();
+        // Folders whose walk was due while their drive was away: walked when
+        // it's back, unlike the rest of it.
+        let mut unread: Vec<PathBuf> = Vec::new();
         let mut save = SaveClock::new(Instant::now());
 
         loop {
@@ -517,7 +634,7 @@ impl Indexer {
                 if self.watch {
                     rewatch(&mut watcher, &mut watched, watches(&inbox.want.on), &watch_keys, &tx);
                 }
-                missing = inbox.want.on.iter().filter(|r| !r.exists()).cloned().collect();
+                missing = missing_of(&inbox.want.on);
                 if let Some(cur) = self.index()
                     && let Some(ix) = keep_extras(&cur, &mut mid, &inbox.extras)
                 {
@@ -537,7 +654,9 @@ impl Indexer {
                 // scan queue up and are applied once it's done.
                 watcher = self.watch.then(|| start_watcher(&watches(&scope.on), &watch_keys, tx.clone())).flatten();
                 watched = watches(&scope.on);
-                missing = scope.on.iter().filter(|r| !r.exists()).cloned().collect();
+                missing = missing_of(&scope.on);
+                unread.clear();
+                let before = have.as_ref().and_then(|_| self.index());
                 let listed = scope.listed();
                 let mut sink = ScanSink::default();
                 let mut last_pub = Instant::now();
@@ -562,9 +681,21 @@ impl Indexer {
                         !self.restart.load(Relaxed)
                     };
                     sink.skip = nested_in(root, &listed);
-                    if !sink.scan(root, &mut progress) {
+                    let files = sink.entries.len();
+                    if !drive_away(root) && !sink.scan(root, &mut progress) {
                         cancelled = true;
                         break;
+                    }
+                    // Away files are not deleted ones. Asked again after the
+                    // walk: a drive that drops out ends it early, silently.
+                    if drive_away(root) {
+                        undo_walk(&mut sink, files);
+                        if !missing.iter().any(|m| m.root == *root) {
+                            missing.push(Missing { root: root.clone(), away: true });
+                        }
+                        if let Some(cur) = &before {
+                            keep_files(cur, root, &scope, &mut sink);
+                        }
                     }
                 }
                 if cancelled {
@@ -596,9 +727,15 @@ impl Indexer {
                         !self.restart.load(Relaxed)
                     };
                     sink.skip = nested_in(t, &listed);
+                    let files = sink.entries.len();
                     if !sink.scan(t, &mut progress) {
                         cancelled = true;
                         break;
+                    }
+                    if drive_away(t) {
+                        undo_walk(&mut sink, files);
+                        unread.push(t.clone());
+                        missing = missing_of(&inbox.want.on);
                     }
                 }
                 self.scanning.store(false, SeqCst);
@@ -665,13 +802,41 @@ impl Indexer {
                     self.publish(ix, scope, &repaint);
                 }
             }
-            let back: Vec<PathBuf> = missing.iter().filter(|r| r.exists()).cloned().collect();
-            if !back.is_empty() {
-                missing.retain(|r| !back.contains(r));
+            // Back, or known to be deleted now that its drive is there: what
+            // to look at. [Liam] A drive that comes back is not read again:
+            // the files it had are in the index. Only what never got there is.
+            let mut look: Vec<PathBuf> = Vec::new();
+            let mut back = false;
+            let cur = self.index();
+            missing.retain_mut(|m| {
+                if m.root.exists() {
+                    back = true;
+                    if !m.away || !cur.as_ref().is_some_and(|ix| holds(ix, &m.root)) {
+                        look.push(m.root.clone());
+                    }
+                    return false;
+                }
+                if m.away && !drive_away(&m.root) {
+                    m.away = false;
+                    look.push(m.root.clone());
+                }
+                true
+            });
+            drop(cur);
+            if back {
+                unread.retain(|t| {
+                    let there = t.exists();
+                    if there {
+                        look.push(t.clone());
+                    }
+                    !there
+                });
                 watcher = self.watch.then(|| start_watcher(&watches(&scope.on), &watch_keys, tx.clone())).flatten();
                 watched = watches(&scope.on);
+            }
+            if !look.is_empty() {
                 inbox.first_change = Some(Instant::now().checked_sub(Duration::from_secs(10)).unwrap_or_else(Instant::now)); // apply now
-                inbox.changes.extend(back.into_iter().map(|r| (r, true)));
+                inbox.changes.extend(look.into_iter().map(|r| (r, true)));
             }
             let quiet = inbox.last_change.elapsed() >= Duration::from_millis(200);
             let overdue = inbox.first_change.is_some_and(|t| t.elapsed() >= Duration::from_secs(10));
@@ -679,14 +844,22 @@ impl Indexer {
                 inbox.first_change = None;
                 let batch: Vec<(PathBuf, bool)> = inbox.changes.drain().collect();
                 let structural = batch.iter().any(|(_, structural)| *structural);
-                if structural {
-                    // A root deleted (or its drive unplugged) is polled until
-                    // it comes back; its watch is dead.
-                    for r in &scope.on {
-                        if !r.exists() && !missing.contains(r) {
-                            missing.push(r.clone());
-                        }
+                // A root deleted (or its drive unplugged) is polled until it
+                // comes back; its watch is dead. Only what an event names, or
+                // whose drive letter has gone, is looked at: asking for every
+                // root woke a sleeping drive at each change on another one.
+                let named: Vec<String> = batch.iter().filter(|(_, s)| *s).map(|(p, _)| lower_key(p)).collect();
+                for r in &scope.on {
+                    if !structural || missing.iter().any(|m| m.root == *r) {
+                        continue;
                     }
+                    let k = lower_key(r);
+                    let ask = may_be_gone(r) || named.iter().any(|n| under(&k, n));
+                    if ask && !r.exists() {
+                        missing.push(Missing { root: r.clone(), away: drive_away(r) });
+                    }
+                }
+                if structural {
                     // A root renamed away took its watch along: what is
                     // there now needs one of its own, before it's scanned.
                     if let Some(w) = &mut watcher {
@@ -1075,7 +1248,7 @@ fn apply_changes_in(ix: &Index, paths: &[(PathBuf, bool)], scope: &Scope) -> Opt
             // In a folder that's switched off, or that folder itself:
             // nothing of its own is indexed. If it's gone, so are the roots
             // inside it.
-            if *structural && has_indexed_under(&pl) && std::fs::symlink_metadata(p).is_err() {
+            if *structural && has_indexed_under(&pl) && std::fs::symlink_metadata(p).is_err() && !drive_away(p) {
                 remove_trees.push((key, p.clone()));
             }
             continue;
@@ -1107,6 +1280,8 @@ fn apply_changes_in(ix: &Index, paths: &[(PathBuf, bool)], scope: &Scope) -> Opt
                 add_trees.push(real);
             }
             Ok(_) => {}
+            // Not deleted: its drive went. The files stay, for when it's back.
+            Err(_) if drive_away(p) => {}
             Err(_) => {
                 if is_audio {
                     // Gone. Drop the exact entry; one differing only by case
@@ -1154,7 +1329,14 @@ fn apply_changes_in(ix: &Index, paths: &[(PathBuf, bool)], scope: &Scope) -> Opt
     for t in &add_trees {
         let mut keep_going = |_: &ScanSink| true;
         extra.skip = nested_in(t, &listed);
+        let files = extra.entries.len();
         extra.scan(t, &mut keep_going);
+        // The drive went in the middle: what was indexed stays.
+        if drive_away(t) {
+            undo_walk(&mut extra, files);
+            let k = lower_key(t);
+            remove_trees.retain(|(r, _)| !under(r, &k));
+        }
     }
     if remove_ids.is_empty() && remove_trees.is_empty() && add_files.is_empty() && extra.entries.is_empty() {
         return None;
@@ -2401,3 +2583,247 @@ mod scope_tests {
 #[cfg(test)]
 #[path = "indexer_edge_tests.rs"]
 mod edge_tests;
+
+/// A drive that is away (`subst` makes one that can be taken out).
+#[cfg(all(test, windows))]
+mod away_tests {
+    use super::*;
+
+    /// A made-up drive over a temp folder: out and in again at will.
+    struct Drive {
+        dir: PathBuf,
+        letter: String,
+    }
+
+    impl Drive {
+        /// One letter per test: they run at the same time.
+        fn new(letter: char) -> Option<Drive> {
+            let d = Drive {
+                dir: std::env::temp_dir().join(format!("totems-away-{letter}-{}", std::process::id())),
+                letter: format!("{letter}:"),
+            };
+            let _ = std::fs::remove_dir_all(&d.dir);
+            std::fs::create_dir_all(&d.dir).unwrap();
+            if letters() & letter_bit(Path::new(&d.letter)).unwrap() != 0 {
+                return None;
+            }
+            d.plug();
+            Some(d)
+        }
+        fn subst(&self, what: &std::ffi::OsStr) {
+            let ok = std::process::Command::new("subst").arg(&self.letter).arg(what).output().unwrap().status.success();
+            assert!(ok, "subst {} {what:?}", self.letter);
+        }
+        fn plug(&self) {
+            self.subst(self.dir.as_os_str());
+        }
+        fn pull(&self) {
+            self.subst("/d".as_ref());
+        }
+        fn put(&self, name: &str) {
+            let p = self.dir.join(name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"x").unwrap();
+        }
+        fn root(&self, name: &str) -> PathBuf {
+            PathBuf::from(format!("{}\\{name}", self.letter))
+        }
+    }
+
+    impl Drop for Drive {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("subst").arg(&self.letter).arg("/d").output();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn names(me: &Indexer) -> Vec<String> {
+        let mut n: Vec<String> = me.index().map(|ix| (0..ix.len()).map(|i| ix.name(i).to_string()).collect()).unwrap_or_default();
+        n.sort();
+        n
+    }
+
+    #[track_caller]
+    fn wait(me: &Indexer, want: &[&str]) {
+        let t = Instant::now();
+        while names(me) != want || me.scanning.load(SeqCst) {
+            assert!(t.elapsed() < Duration::from_secs(20), "have {:?}, want {want:?}", names(me));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Still so after everything pending had its time (the poll is 2 s).
+    #[track_caller]
+    fn stays(me: &Indexer, want: &[&str]) {
+        std::thread::sleep(Duration::from_millis(3500));
+        wait(me, want);
+    }
+
+    fn rescan(me: &Indexer) {
+        let v = me.version.load(SeqCst);
+        me.rescan();
+        let t = Instant::now();
+        while me.version.load(SeqCst) == v || me.scanning.load(SeqCst) {
+            assert!(t.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Pulled and put back while Totems runs, with a rescan in between: the
+    /// files stay, the drive isn't read again, and is watched again.
+    #[test]
+    fn a_drive_away_keeps_its_files_and_is_not_read_when_back() {
+        let Some(d) = Drive::new('P') else { return };
+        d.put("lib/a.wav");
+        d.put("lib/sub/b.wav");
+        let me = Indexer::start(vec![d.root("lib")], Vec::new(), Arc::new(|| {}));
+        wait(&me, &["a.wav", "b.wav"]);
+        d.pull();
+        rescan(&me);
+        assert_eq!(names(&me), ["a.wav", "b.wav"], "rescanned without its drive");
+        d.put("lib/unseen.wav");
+        std::fs::remove_file(d.dir.join("lib").join("a.wav")).unwrap();
+        d.plug();
+        stays(&me, &["a.wav", "b.wav"]);
+        d.put("lib/live.wav");
+        std::fs::write(d.root("lib").join("live.wav"), b"xy").unwrap();
+        wait(&me, &["a.wav", "b.wav", "live.wav"]);
+        rescan(&me);
+        assert_eq!(names(&me), ["b.wav", "live.wav", "unseen.wav"], "rescanned with it");
+    }
+
+    /// An event for the folder, or a file in it, that comes as the drive
+    /// goes deletes nothing; the same event with the drive there does.
+    #[test]
+    fn an_event_from_a_drive_that_went_deletes_nothing() {
+        let Some(d) = Drive::new('R') else { return };
+        d.put("lib/a.wav");
+        d.put("lib/sub/b.wav");
+        let roots = [d.root("lib")];
+        let mut s = ScanSink::default();
+        s.scan(&roots[0], &mut |_| true);
+        let ix = Index::build(s.dirs, s.entries);
+        assert_eq!(ix.len(), 2);
+        d.pull();
+        for p in [d.root("lib"), d.root("lib\\sub"), d.root("lib\\a.wav")] {
+            assert!(apply_changes(&ix, &[(p.clone(), true)], &roots).is_none(), "{}", p.display());
+        }
+        std::fs::remove_dir_all(d.dir.join("lib")).unwrap();
+        d.plug();
+        assert_eq!(apply_changes(&ix, &[(roots[0].clone(), true)], &roots).map(|ix| ix.len()), Some(0));
+    }
+
+    /// Deleted while the drive was away: gone once the drive says so.
+    #[test]
+    fn a_folder_deleted_elsewhere_goes_when_the_drive_is_back() {
+        let Some(d) = Drive::new('S') else { return };
+        d.put("lib/a.wav");
+        let me = Indexer::start(vec![d.root("lib")], Vec::new(), Arc::new(|| {}));
+        wait(&me, &["a.wav"]);
+        d.pull();
+        rescan(&me);
+        std::fs::remove_dir_all(d.dir.join("lib")).unwrap();
+        d.plug();
+        wait(&me, &[]);
+        d.put("lib/new.wav");
+        wait(&me, &["new.wav"]);
+    }
+
+    /// What was never read is read when its drive comes: first seen without
+    /// it, or ticked while it was away beside a folder that was known.
+    #[test]
+    fn what_was_never_read_is_read_when_the_drive_comes() {
+        let Some(d) = Drive::new('T') else { return };
+        d.put("lib/a.wav");
+        d.put("lib/off/b.wav");
+        d.pull();
+        let (lib, off) = (d.root("lib"), d.root("lib\\off"));
+        let me = Indexer::start(vec![lib.clone()], vec![off.clone()], Arc::new(|| {}));
+        stays(&me, &[]);
+        d.plug();
+        wait(&me, &["a.wav"]);
+        d.pull();
+        rescan(&me);
+        me.set_roots(vec![lib], Vec::new());
+        stays(&me, &["a.wav"]);
+        d.plug();
+        wait(&me, &["a.wav", "b.wav"]);
+    }
+
+    /// Folders of their own inside one that's away: each file once, and what
+    /// is switched off stays off.
+    #[test]
+    fn nested_folders_of_a_drive_away_are_kept_once() {
+        let Some(d) = Drive::new('U') else { return };
+        d.put("a.wav");
+        d.put("in/b.wav");
+        d.put("off/c.wav");
+        let me = Indexer::start(vec![d.root(""), d.root("in")], vec![d.root("off")], Arc::new(|| {}));
+        wait(&me, &["a.wav", "b.wav"]);
+        d.pull();
+        rescan(&me);
+        assert_eq!(names(&me), ["a.wav", "b.wav"]);
+    }
+
+    /// Totems closed and started again and again without the drive, and once
+    /// with it: in a process of its own, as the tests of one process share
+    /// (and overwrite) one saved index.
+    #[test]
+    fn starts_without_the_drive_lose_nothing() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "indexer::away_tests::starts_alone", "--ignored", "--nocapture"])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    #[ignore = "run by starts_without_the_drive_lose_nothing"]
+    fn starts_alone() {
+        let Some(d) = Drive::new('Q') else { return };
+        d.put("lib/a.wav");
+        d.put("lib/sub/b.wav");
+        // Another drive's folder, which goes on changing.
+        let here = d.dir.with_extension("here");
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::write(here.join("0.wav"), b"x").unwrap();
+        let roots = vec![d.root("lib"), here.clone()];
+        let start = || Indexer::start(roots.clone(), Vec::new(), Arc::new(|| {}));
+        wait(&start(), &["0.wav", "a.wav", "b.wav"]);
+        d.pull();
+        let mut want = vec!["0.wav".to_string(), "a.wav".into(), "b.wav".into()];
+        for n in 1..=4 {
+            let new = format!("{n}.wav");
+            std::fs::write(here.join(&new), b"x").unwrap();
+            want.push(new);
+            want.sort();
+            let want: Vec<&str> = want.iter().map(|s| s.as_str()).collect();
+            wait(&start(), &want);
+            let saved = Index::load(&cache_path(), &roots, &[]).unwrap();
+            assert_eq!(saved.len(), want.len(), "saved by start {n}");
+        }
+        // Back under a running one: not read. The next start reads it.
+        let me = start();
+        d.put("lib/unseen.wav");
+        d.plug();
+        let list: Vec<&str> = want.iter().map(|s| s.as_str()).collect();
+        stays(&me, &list);
+        let mut list = list;
+        list.push("unseen.wav");
+        wait(&start(), &list);
+        let _ = std::fs::remove_dir_all(here);
+    }
+
+    /// Asking whether a drive is there doesn't look for it on a letter that
+    /// isn't in Windows' list, and knows a share from a letter.
+    #[test]
+    fn drives_away_and_there() {
+        assert!(!drive_away(&std::env::temp_dir()));
+        assert!(!drive_away(&std::env::temp_dir().join("totems-no-such-folder")));
+        let free = (b'D'..=b'O').rev().find(|l| letters() & (1 << (l - b'A')) == 0).unwrap() as char;
+        assert!(drive_away(Path::new(&format!("{free}:\\x\\y"))));
+        assert!(may_be_gone(Path::new(&format!("{free}:\\x"))) && !may_be_gone(&std::env::temp_dir()));
+        assert!(may_be_gone(Path::new(r"\\server\share\x")));
+    }
+}
