@@ -623,6 +623,26 @@ final class TotemsProofUITests: XCTestCase {
     /// The ticked one is a section over the bottom of the list, above the
     /// waveform, which it leaves alone; its top edge is dragged, and both
     /// the tick and the height are kept for the next launch.
+    /// Another app takes the audio at the moment a sound starts, and just
+    /// before and after (Staged.swift): Totems is silent until it is given
+    /// back, then goes on.
+    func testAnotherAppTakesTheAudio() {
+        for after in ["0", "10", "50", "150"] {
+            app.launchEnvironment["TOTEMS_TEST_TAKE"] = after
+            start()
+            app.buttons["playback"].tap()
+            app.buttons["loop"].tap()
+            closePopOut()
+            row("Tone 440.wav").tap()
+            wait("\(after) ms: paused for the other app") { self.player.state == 2 }
+            let held = player.position
+            usleep(600_000)
+            XCTAssertEqual(player.position, held, "\(after) ms: it plays over the other app")
+            wait("\(after) ms: it goes on") { self.player.state == 1 && self.player.position != held }
+            app.terminate()
+        }
+    }
+
     func testTheSectionAboveTheWaveform() {
         start()
         let wave = app.otherElements["waveform"]
@@ -861,7 +881,11 @@ final class TotemsProofUITests: XCTestCase {
         let held = String(there[there.count / 2].label.prefix(12))
         func spot(_ name: String) -> Int { (row(name).value as? String).flatMap { Int($0.dropFirst()) } ?? 0 }
         let was = spot(held)
+        // 6.5 s from its end, however long all this took: it ends while the
+        // row is held.
+        app.otherElements["waveform"].coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.5)).tap()
         let playing = player.file
+        XCTAssert(playing.hasPrefix(name), "the long file is not the one that plays: \(player)")
         row(held).coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
             .press(forDuration: 0.5, thenDragTo: row(held).coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 2.5)), withVelocity: .default, thenHoldForDuration: 10)
         XCTAssertNotEqual(player.file, playing, "no file ended while the row was held")

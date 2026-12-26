@@ -242,9 +242,8 @@ peaks in it.
   hitches, 3 of them on coming on (83, 17 and 17 ms, the 83 a frame of iOS's own that took the
   chip 39 ms) and none on leaving: from some 265 ms of standing still a visit to 23. The
   others: 100 ms as `≡` was opened for the first time, 33 ms after a stop of 505 ms as
-  Spectrum was, and three of one or two frames. (The stop: the analyser's `Canvas` is the
-  first of a run now, and iOS readies the graphics chip for it there and then, which it
-  used to do as the app was opened. To be mended.)
+  Spectrum was (the analyser was a `Canvas` too, and the first of a run now that the
+  waveform is none; it no longer is, see there), and three of one or two frames.
 - **The list stays where it is when it is only read again.** While files come in (a sync, a
   cable copy) or a playlist changes, the same search is asked again, several times a second.
   It is then asked for as many rows as the list has (`search(_:again:)`; it was 500, and a
@@ -297,14 +296,22 @@ peaks in it.
   never so tall that the list has fewer than three rows.
   - **Spectrum is the desktop's analyser, drawn again and worked out once.** `totems_spectrum`
     is `spectrum::Spectrum::step` and what it holds (the curve, the peak line, the two traces, up
-    to three callouts with their notes); `SpectrumView` is the desktop's `paint` in a SwiftUI
-    `Canvas` with the same sizes, scaled by the same rule from the section's height. `apart` is
+    to three callouts with their notes); `SpectrumPlot` is the desktop's `paint` with the same
+    sizes, scaled by the same rule from the section's height, in shape layers: a frame is five
+    paths handed over, and a word is set again only when it changes. (It was a `Canvas` until
+    the trace of his phone on 2026-12-27: its first drawing in a run stopped the screen for
+    505 ms, as iOS readied the graphics chip for it, and while it ran the main thread was busy
+    35 % of the time, half of that setting the eight numbers along the foot in type for every
+    frame. Now, in the simulator over a long file, 13.5 % where the `Canvas` took 32.8; the
+    same picture, but that a box stands on whole pixels. **Not measured on a phone**: what the
+    layers cost the compositor.) `apart` is
     worked out from the section's width as on the desktop (30 bands at 390 points wide and 200
     high, where the desktop's least is 20). The tick is `Tap::set_on`: unticked, the audio
     callback pays nothing. A `CADisplayLink` asks for frames only while `step` says the next one
     differs, so an idle analyser draws nothing; a change of state or file (`tick`) starts it
-    again, and the app leaving the front stops it. The frames are an object of their own
-    (`SpectrumFeed`), so the list and the waveform are not drawn again with each. Idle is the
+    again, and the app in the background stops it (not one on its way in or out: it froze
+    there). The frames go straight to the plot (`SpectrumFeed`), past SwiftUI. The tick itself
+    is off the main thread (`analyse`): the first one works out its tables, 30 ms on his phone. Idle is the
     line along the foot; the desktop's hint "Runs while a sound plays" is left out (Liam's rule
     against explaining text; open to him).
   - **Album Artwork is the selected file's picture** (`totems_artwork`: the core's
@@ -441,14 +448,24 @@ peaks in it.
   Whatever the user does goes to the engine first; if the engine then says it plays, the
   session is made active and the output started (`sounding`, `startOutput`), so a row
   unticked, Next on the last row or a touch on a paused file takes the audio from no one.
+  **Both, and the letting go, are on a thread of their own** (`audioQueue`, one change after
+  the other): on the main thread the screen stood still meanwhile. The log of his phone has 27
+  starts: 18 from rest in 55 to 108 ms, 3 with another app's music to fade out first in 871
+  to 936, the others in 12 to 26; and letting go took 6 to 33, twice just as the app was come
+  back to. The row that was touched shows first. While a change holds the engine's lock the
+  main thread does not look at the engine (`engineBusy`). Another app may take the audio
+  while a start is under way: every change and every interruption has a number
+  (`audioTurn`), and a start that is no longer the latest puts the output to rest again and
+  lets the session go. `testAnotherAppTakesTheAudio` has the system's word for an interruption
+  sent round the app 0, 10, 50 and 150 ms after a touch (`Staged.swift`, Debug only): silent
+  until the audio is given back, then going on; without the number it plays over the other app
+  or stands still after it (at 10 and 50).
   Should the engine play into an output at rest all the same (the output would not start, or
   the engine started the next file itself), `tend` starts it, once a second. When an
   interruption begins the core is put to rest too, so that it opens no output again while
   the audio is another app's; when one ends with nothing to go on with, the session, which
   cpal makes active again at that word, is let go again 0.3 s later. In the simulator the
-  UI suite rests 17 times and starts the output again 13 times in 1 to 4 ms, never failing;
-  **on a phone neither the time to start from rest nor the lock screen's keys after a rest
-  have been seen.** The whole of it was read by a second model before it went on his phone
+  UI suite rests 17 times and starts the output again 13 times in 1 to 4 ms, never failing. The whole of it was read by a second model before it went on his phone
   (2026-12-26): five faults it found are mended in the above (the loudspeaker after
   headphones; the session left active after an interruption with nothing to resume; a
   reopen during an interruption; a hold dropped by an action that plays nothing; the audio

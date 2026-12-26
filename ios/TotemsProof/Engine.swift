@@ -220,6 +220,18 @@ final class Engine: ObservableObject {
     /// from rest costs the time to take the audio back.
     static let restAfter = 5.0
     static let restAfterBehind = 0.5
+    /// The session and the output are changed on a thread of their own, one
+    /// change after the other. On the main thread the screen stood still
+    /// meanwhile (the log of his phone, 2026-12-26 and 27): 55 to 108 ms at
+    /// the first sound after a rest, 870 to 940 when another app's music had
+    /// to fade out first, and 10 to 33 as the audio was let go, which came
+    /// due just as the app was come back to.
+    private let audioQueue = DispatchQueue(label: "audio session", qos: .userInteractive)
+    /// Counts the changes asked for, and each time another app takes the
+    /// audio: a change that is no longer the latest leaves things alone.
+    private let audioTurn = OSAllocatedUnfairLock(initialState: 0)
+    /// The change under way has the engine's lock: not to be waited for.
+    private let engineBusy = OSAllocatedUnfairLock(initialState: 0)
     /// When nothing was playing any more; nil while something plays.
     private var quietSince: Double?
     /// A finger is on the waveform.
@@ -299,8 +311,11 @@ final class Engine: ObservableObject {
         panel = settings.string(forKey: "panel").flatMap(PanelKind.init)
         frames.each = { [weak self] in self?.frame() }
         if panel == .spectrum {
-            totems_spectrum_on(core, 1)
+            analyse()
         }
+        #if DEBUG
+        Staged.takeTheAudio(from: self)
+        #endif
     }
 
     deinit {
@@ -332,6 +347,8 @@ final class Engine: ObservableObject {
     }
 
     func tick() {
+        // (The next look is 33 ms away.)
+        guard engineBusy.withLock({ $0 }) == 0 else { return }
         var s = TotemsStatus()
         totems_poll(core, &s)
         let old = status
@@ -613,6 +630,8 @@ final class Engine: ObservableObject {
     private func audioTaken(began: Bool, resume: Bool, unplugged: Bool) {
         if began {
             (taken, takenAt) = (true, CACurrentMediaTime())
+            // A start that is under way is not to take the audio back.
+            _ = nextTurn()
             micSeen = false
             // A look at whether the last one was over is this one's no more.
             heldLater?.cancel()
@@ -674,8 +693,12 @@ final class Engine: ObservableObject {
 
     private func letGoAgain() {
         guard taken, !heldForOther, status.state != 1 else { return }
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        audioLog.note("let go again: given back with nothing to go on with", session: true)
+        let mine = audioTurn.withLock { $0 }
+        audioQueue.async { [self] in
+            guard isTurn(mine) else { return }
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            audioLog.note("let go again: given back with nothing to go on with", session: true)
+        }
     }
 
     private func endHeldTask() {
@@ -716,23 +739,32 @@ final class Engine: ObservableObject {
             return
         }
         guard !taken, now - since >= (inFront ? Self.restAfter : Self.restAfterBehind) else { return }
-        guard totems_output_rest(core) != 0 else {
-            audioLog.note("rest: the output would NOT stop")
-            quietSince = nil
-            return
-        }
-        var said = ""
-        let from = CACurrentMediaTime()
-        do {
-            // The others are told: one that this app interrupted may go on.
-            try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        } catch {
-            said = " (\(error.localizedDescription))"
-        }
-        said += " in \(Int(((CACurrentMediaTime() - from) * 1000).rounded())) ms"
         // As after an interruption: taken again before the next thing played.
         taken = true
-        audioLog.note("rest: nothing plays, the audio is let go,\(said)", session: true)
+        let mine = nextTurn()
+        audioQueue.async { [self] in
+            // A sound has been asked for since: its start comes next, and
+            // finds everything as it was.
+            guard isTurn(mine) else { return }
+            let from = CACurrentMediaTime()
+            guard withEngine({ totems_output_rest(core) }) != 0 else {
+                audioLog.note("rest: the output would NOT stop")
+                DispatchQueue.main.async { [self] in
+                    if isTurn(mine) {
+                        (taken, quietSince) = (false, nil)
+                    }
+                }
+                return
+            }
+            var said = ""
+            do {
+                // The others are told: one that this app interrupted may go on.
+                try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            } catch {
+                said = " (\(error.localizedDescription))"
+            }
+            audioLog.note("rest: nothing plays, the audio is let go,\(said) in \(Self.ms(from, CACurrentMediaTime())) ms", session: true)
+        }
     }
 
     /// The sound comes out of the phone itself.
@@ -804,9 +836,11 @@ final class Engine: ObservableObject {
             return
         }
         audioLog.note("\(why): going on")
-        guard startOutput() else { return }
-        dropHold()
-        playOn()
+        startOutput { [weak self] started in
+            guard let self, started, self.heldForOther else { return }
+            self.dropHold()
+            self.playOn()
+        }
     }
 
     /// A paused file plays.
@@ -835,28 +869,78 @@ final class Engine: ObservableObject {
     private func sounding() {
         var s = TotemsStatus()
         totems_poll(core, &s)
-        if s.state == 1 {
+        let plays = s.state == 1
+        if plays {
             dropHold()
             // The user's own: `tend` need not wait on the other app.
             takenAt = 0
+        }
+        // First what was touched shows, then the audio is asked for.
+        tick()
+        if plays {
             startOutput()
         }
-        tick()
     }
 
     /// Make the session active and start the output, if it is at rest or
-    /// another app's. False if it would not start: asked again by `tend`.
-    @discardableResult
-    private func startOutput() -> Bool {
-        guard taken else { return true }
-        taken = false
-        let from = CACurrentMediaTime()
-        try? AVAudioSession.sharedInstance().setActive(true)
-        let started = totems_output_wake(core) != 0
-        taken = !started
-        quietSince = nil
-        audioLog.note("wake: output \(started ? "started" : "NOT started") in \(Int(((CACurrentMediaTime() - from) * 1000).rounded())) ms", session: true)
-        return started
+    /// another app's: on `audioQueue`, and `then` is told on the main thread
+    /// whether it runs. If it would not start `tend` asks again.
+    private func startOutput(then: ((Bool) -> Void)? = nil) {
+        // (Ours, or about to be.)
+        guard taken else {
+            then?(true)
+            return
+        }
+        (taken, quietSince) = (false, nil)
+        let mine = nextTurn()
+        audioQueue.async { [self] in
+            let session = AVAudioSession.sharedInstance()
+            let from = CACurrentMediaTime()
+            try? session.setActive(true)
+            let active = CACurrentMediaTime()
+            let started = isTurn(mine) && withEngine { totems_output_wake(core) } != 0
+            let now = CACurrentMediaTime()
+            // Another app took the audio meanwhile: it is that one's.
+            let late = !isTurn(mine)
+            if late {
+                _ = withEngine { totems_output_rest(core) }
+                try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            }
+            audioLog.note("wake: output \(late ? "put to rest, the audio was taken meanwhile," : started ? "started" : "NOT started") in \(Self.ms(from, now)) ms (the session \(Self.ms(from, active)), the output \(Self.ms(active, now)))", session: true)
+            DispatchQueue.main.async { [self] in
+                // (Not if it is another's turn by now: that one tells.)
+                let mineStill = isTurn(mine)
+                if mineStill {
+                    taken = !started
+                }
+                then?(mineStill && started)
+            }
+        }
+    }
+
+    /// A change of the session or the output is asked for, or another app
+    /// has the audio: whatever is under way is no longer the latest.
+    private func nextTurn() -> Int {
+        audioTurn.withLock { turn in
+            turn += 1
+            return turn
+        }
+    }
+
+    private func isTurn(_ turn: Int) -> Bool {
+        audioTurn.withLock { $0 == turn }
+    }
+
+    /// The engine is asked for something that may take it tens of
+    /// milliseconds, under its lock: the main thread does not look meanwhile.
+    private func withEngine(_ ask: () -> Int32) -> Int32 {
+        engineBusy.withLock { $0 += 1 }
+        defer { engineBusy.withLock { $0 -= 1 } }
+        return ask()
+    }
+
+    private static func ms(_ from: Double, _ to: Double) -> Int {
+        Int(((to - from) * 1000).rounded())
     }
 
     func play(row: Int) {
@@ -1178,19 +1262,34 @@ final class Engine: ObservableObject {
     func show(_ kind: PanelKind) {
         panel = panel == kind ? nil : kind
         settings.set(panel?.rawValue, forKey: "panel")
-        totems_spectrum_on(core, panel == .spectrum ? 1 : 0)
         feed.frame = nil
-        frames.run(inFront && panel == .spectrum)
+        analyse()
         readArtwork()
+    }
+
+    /// The analyser runs as its tick says. (Not from the main thread: at the
+    /// first one its tables are worked out, 30 ms on his phone.)
+    private func analyse() {
+        let on = panel == .spectrum
+        searchQueue.async { [self] in
+            _ = withEngine {
+                totems_spectrum_on(core, on ? 1 : 0)
+                return 1
+            }
+            DispatchQueue.main.async { [self] in
+                frames.run(seen && panel == .spectrum)
+            }
+        }
     }
 
     /// One frame of the analyser, from totems-core. When it says the next
     /// one would look the same, no more are asked for (`tick` starts them
     /// again): idle costs nothing, as on the desktop.
     private func frame() {
+        guard engineBusy.withLock({ $0 }) == 0 else { return }
         var callouts = [TotemsCallout](repeating: TotemsCallout(), count: 3)
         var count: UInt32 = 0
-        let apart = UInt32(SpectrumView.apart(width: feed.size.width, height: feed.size.height))
+        let apart = UInt32(SpectrumPlot.apart(width: feed.size.width, height: feed.size.height))
         let moving = totems_spectrum(core, CACurrentMediaTime(), apart, &curves, &callouts, &count)
         guard moving >= 0 else { return frames.run(false) }
         let n = SpectrumFrame.bands
