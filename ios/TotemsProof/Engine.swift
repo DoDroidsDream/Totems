@@ -77,7 +77,12 @@ final class Engine: ObservableObject {
     @Published var length = 0.0
     /// (min, max) for each of the strip's columns; the first `waveFilled` are read.
     @Published var wave: [Float] = []
+    /// The loudness (RMS, 0...1) of each of the strip's columns.
+    @Published var loud: [Float] = []
     @Published var waveFilled = 0
+    /// [Liam, 2026-12-26, to choose between the two] The waveform as bars of
+    /// loudness; else the peaks with the loudness inside them.
+    @Published private(set) var waveBars = false
     @Published var waveFailed = false
     @Published var options: Set<PlayOption> = []
     /// The selected file's picture, while Album Artwork is ticked and the
@@ -102,7 +107,7 @@ final class Engine: ObservableObject {
     @Published var playlists: [Playlist] = []
     @Published var playlistFolder = ""
 
-    /// The strip's width in points: one column each.
+    /// The strip's width in pixels: one column each.
     var waveColumns = 0 {
         didSet {
             if waveColumns != oldValue {
@@ -173,6 +178,7 @@ final class Engine: ObservableObject {
             totems_set_option(core, option.rawValue, 1)
         }
         showPath = settings.object(forKey: "showPath") == nil || settings.bool(forKey: "showPath")
+        waveBars = settings.bool(forKey: "waveBars")
         byName = settings.bool(forKey: "playlistByName")
         if byName {
             totems_playlist_order(core, 1)
@@ -283,7 +289,7 @@ final class Engine: ObservableObject {
         let hit = Hit(line: Substring(String(cString: raw)))
         totems_string_free(raw)
         guard let hit, hit != current else { return }
-        (wave, waveFilled, waveFailed, length) = ([], 0, false, 0)
+        (wave, loud, waveFilled, waveFailed, length) = ([], [], 0, false, 0)
         (current, waveDone) = (hit, false)
         message = ""
         readArtwork()
@@ -340,10 +346,11 @@ final class Engine: ObservableObject {
     private func readWave() {
         guard !waveDone, current != nil, waveColumns > 0 else { return }
         var columns = [Float](repeating: 0, count: waveColumns * 2)
+        var levels = [Float](repeating: 0, count: waveColumns)
         var w = TotemsWave()
-        totems_wave(core, &columns, UInt32(waveColumns), &w)
+        totems_wave(core, &columns, &levels, UInt32(waveColumns), &w)
         if Int(w.filled) != waveFilled || columns.count != wave.count || w.done != 0 {
-            (wave, waveFilled) = (columns, Int(w.filled))
+            (wave, loud, waveFilled) = (columns, levels, Int(w.filled))
         }
         (waveDone, waveFailed) = (w.done != 0, w.failed != 0)
         if w.duration > 0, w.duration != length {
@@ -561,6 +568,11 @@ final class Engine: ObservableObject {
     /// playlist's own order, while no file is ticked.
     var movable: Bool {
         inPlaylist && !byName && !ticking
+    }
+
+    func toggleWaveBars() {
+        waveBars.toggle()
+        settings.set(waveBars, forKey: "waveBars")
     }
 
     func togglePath() {

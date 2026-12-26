@@ -580,13 +580,16 @@ fn a_flac_plays() {
     assert!((st.duration - 1.5).abs() < 0.01, "{st:?}");
     assert!(unsafe { totems_error(t) }.is_null());
     let mut cols = [0f32; 200];
+    let mut loud = [0f32; 100];
     let mut w = TotemsWave::default();
     wait("the FLAC's waveform", Duration::from_secs(5), || {
-        unsafe { totems_wave(t, cols.as_mut_ptr(), 100, &mut w) };
+        unsafe { totems_wave(t, cols.as_mut_ptr(), loud.as_mut_ptr(), 100, &mut w) };
         w.done == 1
     });
     assert_eq!((w.filled, w.failed), (100, 0), "{w:?}");
     assert!(cols[..196].chunks(2).all(|c| (c[0] + 0.4).abs() < 0.01 && (c[1] - 0.4).abs() < 0.01), "{cols:?}");
+    // How loud: a sine's RMS is its peak over the root of 2.
+    assert!(loud[..98].iter().all(|l| (l - 0.4 / 2f32.sqrt()).abs() < 0.01), "{loud:?}");
     unsafe { totems_stop(t) };
     done(&dir, t);
 }
@@ -624,14 +627,17 @@ fn search_then_play_through_the_c_interface() {
     assert!(unsafe { totems_error(t) }.is_null());
     // The waveform: 100 columns of a 0.4 tone (0.5, times the 0.8 of the demo files).
     let mut cols = [0f32; 200];
+    let mut loud = [0f32; 100];
     let mut w = TotemsWave::default();
     wait("the waveform", Duration::from_secs(5), || {
-        unsafe { totems_wave(t, cols.as_mut_ptr(), 100, &mut w) };
+        unsafe { totems_wave(t, cols.as_mut_ptr(), loud.as_mut_ptr(), 100, &mut w) };
         w.done == 1
     });
     assert_eq!((w.filled, w.failed), (100, 0), "{w:?}");
     assert!((w.duration - 1.5).abs() < 0.01, "{w:?}");
     assert!(cols[..196].chunks(2).all(|c| (c[0] + 0.4).abs() < 0.01 && (c[1] - 0.4).abs() < 0.01), "{cols:?}");
+    // How loud: a sine's RMS is its peak over the root of 2.
+    assert!(loud[..98].iter().all(|l| (l - 0.4 / 2f32.sqrt()).abs() < 0.01), "{loud:?}");
     // Pause holds the position; going on moves it again.
     unsafe { totems_toggle_pause(t) };
     let held = poll(t).position;

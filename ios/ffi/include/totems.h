@@ -101,8 +101,9 @@ typedef struct {
 } TotemsWave;
 
 // The waveform of the selected file, the whole file across `columns`:
-// `minmax` takes a (min, max) pair of -1..1 for each. Ask again until `done`.
-void totems_wave(Totems *t, float *minmax, uint32_t columns, TotemsWave *out);
+// `minmax` takes a (min, max) pair of -1..1 for each, and `loud` how loud each
+// is (its RMS, 0..1; a full-level sine reads 0.71). Ask again until `done`.
+void totems_wave(Totems *t, float *minmax, float *loud, uint32_t columns, TotemsWave *out);
 
 // 0 is full level, as the file is (the start-up level).
 void totems_set_volume_db(Totems *t, float db);

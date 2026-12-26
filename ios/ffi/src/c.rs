@@ -182,17 +182,18 @@ pub unsafe extern "C" fn totems_shown(t: *mut Totems) -> *mut c_char {
 }
 
 /// # Safety
-/// `t` came from `totems_start`; `minmax` has room for `2 * columns` numbers;
+/// `t` came from `totems_start`; `minmax` has room for `2 * columns` numbers
+/// and `loud` for `columns`;
 /// `out` points to a `TotemsWave`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn totems_wave(t: *mut Totems, minmax: *mut f32, columns: u32, out: *mut TotemsWave) {
+pub unsafe extern "C" fn totems_wave(t: *mut Totems, minmax: *mut f32, loud: *mut f32, columns: u32, out: *mut TotemsWave) {
     // SAFETY: see above.
     let (Some(t), Some(out)) = (unsafe { t.as_ref() }, unsafe { out.as_mut() }) else { return };
-    if minmax.is_null() {
+    if minmax.is_null() || loud.is_null() {
         return;
     }
     // SAFETY: see above.
-    *out = t.wave(unsafe { std::slice::from_raw_parts_mut(minmax, columns as usize * 2) });
+    *out = t.wave(unsafe { std::slice::from_raw_parts_mut(minmax, columns as usize * 2) }, unsafe { std::slice::from_raw_parts_mut(loud, columns as usize) });
 }
 
 /// # Safety

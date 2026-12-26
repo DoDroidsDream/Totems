@@ -12,6 +12,12 @@ enum Pal {
     static let line = Color.black                 // header_border: every line
     static let accent = Color(hex: 0x3A9BEF)      // waveform not yet played, the ▶ marker
     static let wavePlayed = Color(hex: 0x55606C)
+    // [Liam, 2026-12-26] The phone's waveform in purple, from the mock-ups.
+    static let wavePeak = Color(hex: 0x5A3FB0)        // the peaks, not yet played
+    static let waveLoud = Color(hex: 0xB497FF)        // the loudness inside them
+    static let waveBar = Color(hex: 0x9A6BFF)         // a bar of loudness
+    static let wavePlayedPeak = Color(hex: 0x3F4750)
+    static let wavePlayedLoud = Color(hex: 0x7A8795)
     static let waveOut = Color(hex: 0x3A3E43)     // under the analyser's curve
     static let playhead = Color.white
     static let crown = Color(hex: 0xFF8C1A)

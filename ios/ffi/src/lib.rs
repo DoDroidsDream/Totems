@@ -258,7 +258,7 @@ pub fn start(root: &Path) -> Totems {
     let lookout = Arc::new(Lookout { front: AtomicBool::new(true), stop: AtomicBool::new(false), playlists: AtomicBool::new(false) });
     let (root, ix, me) = (root.to_path_buf(), indexer.clone(), lookout.clone());
     let looking = std::thread::Builder::new().name("lookout".into()).spawn(move || look_out(root, lists, since, ix, me)).ok();
-    Totems { indexer, waves: Waves::new(quiet), inner: Mutex::new(inner), lookout, looking, watch: Arc::new(watch::Watch::new()), watching: Mutex::new(None) }
+    Totems { indexer, waves: Waves::with_power(quiet), inner: Mutex::new(inner), lookout, looking, watch: Arc::new(watch::Watch::new()), watching: Mutex::new(None) }
 }
 
 impl Drop for Totems {
@@ -446,16 +446,19 @@ impl Totems {
     }
 
     /// The waveform of the file shown, as the desktop draws it unzoomed:
-    /// `out` takes a (min, max) pair for each column.
-    pub fn wave(&self, out: &mut [f32]) -> TotemsWave {
+    /// `out` takes a (min, max) pair for each column, and `loud` how loud
+    /// the column is (its RMS, 0..1), which the phone draws too.
+    pub fn wave(&self, out: &mut [f32], loud: &mut [f32]) -> TotemsWave {
         let g = self.lock();
         let Some(path) = g.shown.clone() else { return TotemsWave::default() };
         let stamp = self.indexer.index().and_then(|ix| ix.find(&path).map(|i| (ix.size[i], ix.mtime[i]))).unwrap_or((0, 0));
         let wave = self.waves.get(&path, stamp);
-        let cols = out.len() / 2;
+        let cols = (out.len() / 2).min(loud.len());
         let mut filled = 0;
         {
+            // In this order the two are as long as each other (workers.rs).
             let peaks = wave.peaks.read();
+            let power = wave.power.read();
             let expected = wave.expected_blocks.read().unwrap_or(peaks.len()).max(1);
             for x in 0..cols {
                 let from = x * expected / cols;
@@ -465,6 +468,8 @@ impl Totems {
                 let to = ((x + 1) * expected / cols).max(from + 1).min(peaks.len());
                 let (lo, hi) = peaks[from..to].iter().fold((0f32, 0f32), |(lo, hi), &(a, b)| (lo.min(a), hi.max(b)));
                 (out[x * 2], out[x * 2 + 1]) = (lo.clamp(-1.0, 1.0), hi.clamp(-1.0, 1.0));
+                let part = power.get(from..to).unwrap_or(&[]);
+                loud[x] = if part.is_empty() { 0.0 } else { (part.iter().sum::<f32>() / part.len() as f32).sqrt().min(1.0) };
                 filled = x + 1;
             }
         }

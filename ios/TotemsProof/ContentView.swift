@@ -598,6 +598,10 @@ struct ContentView: View {
             PopRow(title: "File Path", ticked: engine.showPath) { engine.togglePath() }
                 .accessibilityIdentifier("path")
                 .accessibilityValue(engine.showPath ? "on" : "off")
+            // [Liam, 2026-12-26] The two drawings he is choosing between.
+            PopRow(title: "Waveform Bars", ticked: engine.waveBars) { engine.toggleWaveBars() }
+                .accessibilityIdentifier("waveBars")
+                .accessibilityValue(engine.waveBars ? "on" : "off")
         }
     }
 
