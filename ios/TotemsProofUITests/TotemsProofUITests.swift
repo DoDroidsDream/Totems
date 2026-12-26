@@ -573,7 +573,7 @@ final class TotemsProofUITests: XCTestCase {
         app.buttons["playback"].tap()
         app.buttons["path"].tap()
         closePopOut()
-        XCTAssertEqual(row("Kick 808.wav").frame.height, 28, accuracy: 0.5)
+        XCTAssertEqual(row("Kick 808.wav").frame.height, 32, accuracy: 0.5)
         row("Sweep Up.wav").press(forDuration: 0.8, thenDragTo: row("Kick 808.wav"))
         wait("the sweep first, in lower rows") { self.names == ["Sweep Up", "Kick 808", "Snare Noise", "Tone 440"] }
         row("Sweep Up.wav").press(forDuration: 0.8, thenDragTo: row("Snare Noise.wav"))

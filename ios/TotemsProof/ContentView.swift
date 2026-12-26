@@ -221,7 +221,7 @@ struct ContentView: View {
     /// A row's height. [Liam, 2026-12-26] With File Path unticked a row is
     /// its name alone and stands close round it.
     private var rowHeight: CGFloat {
-        engine.showPath ? 44 : 28
+        engine.showPath ? 44 : 32
     }
 
     /// From a side line to the text beside it.

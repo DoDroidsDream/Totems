@@ -117,7 +117,8 @@ peaks in it.
   three dots: it is drawn whole as far as 6 points before the right line and fades out over its
   last 24 points; the folder under it fades at the right too, never at the left. `≡` › File
   Path, ticked at first and kept between runs: unticked, a row is its name alone, in line with
-  its number, and 28 points high instead of 44 ("a lot tighter around the text");
+  its number, and 32 points high instead of 44 ("a lot tighter around the text"; 28 at first,
+  then "a tiny bit larger");
   the waveform strip (from screen edge to screen edge [Liam, 2026-12-26]; a touch seeks, a drag
   scrubs, and a file that ends under the finger waits for it to lift; [Liam, 2026-12-26] its top edge is dragged to make it taller or
   shorter, as on the desktop: 32 to 400 points, never so tall that the list has fewer than
