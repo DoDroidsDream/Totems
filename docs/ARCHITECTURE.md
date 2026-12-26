@@ -221,6 +221,28 @@ peaks in it.
   by the rate here, so the core needs nothing for it, and each key does nothing where it has
   nothing to do (a pause while paused stays paused). Not checked: the position bar, a headset's
   keys, a car.
+- **Another app takes the audio** (`Engine.audioTaken`, `wake`; the core's side is under "Device
+  loss"). [Liam, 2026-12-26: "If I have Totems open, I'm not able to use voice dictation"] A
+  dictation keyboard's microphone arrives here as an interruption, playing or paused, never as a
+  turning down. The phone's log showed it: 1.3 s after each one the core had opened its output
+  again (cpal reports the route change that follows as a dead stream), which took the session
+  back and ended the dictation, time after time. Now the core leaves the output alone
+  (`56e3e3c`), and the app does what any player does: when an interruption begins a file that
+  plays is paused where it is; when it ends with the system's word to resume, the session is
+  made active, the output started (`totems_output_wake`, the core's `Player::wake_output`,
+  `aedd25d`) and the file goes on; after one that was not given back, the same is done before
+  anything the user starts. **Seen on Liam's iPhone 12 Pro (2026-12-26, his words: "It
+  works"): three dictations over a playing track, each paused within 5 ms of the interruption
+  and going on 0.07 to 0.11 s after it ended, at the same position.** The fade before the
+  interruption and the 0.4 to 0.5 s until the other app's microphone is in the route are the
+  system's: nothing tells the app before its audio is stopped. Not checked: a call, Siri, an
+  interruption that is not given back.
+- **`tmp/totems-audio.txt`** (`AudioLog.swift`): a line for each thing the audio session reports
+  (interruptions, route changes with their reason and the ports by kind, never by name, a reset)
+  and for each change of the engine's state, with the session as it stood; it starts again past
+  256 KB. For faults that show only beside another app, which the simulator cannot run. Read it
+  off a phone with `xcrun devicectl device copy from --domain-type appDataContainer
+  --domain-identifier app.totems.TotemsProof --source tmp/totems-audio.txt`.
 - **Not the desktop's, decided here (2026-12-25) and open to Liam:** Next and Previous follow
   Loop Playlist round the ends and Shuffle Playlist's order (Previous goes back through what
   played); playlists are in `Documents/Playlists`; `UIBackgroundModes: audio`, so Autoplay Next

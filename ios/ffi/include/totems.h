@@ -74,6 +74,10 @@ char *totems_selected(Totems *t, uint32_t seq);
 // ends and Shuffle Playlist's order.
 void totems_step(Totems *t, int32_t forward);
 void totems_stop(Totems *t);
+// On an iPhone, after another app took the audio (an interruption) and the
+// session is active again: start the output, which the system stopped.
+// Nothing happens if it runs. 0 if it would not start.
+int32_t totems_output_wake(Totems *t);
 // Pause, or go on. At the end, or stopped: play the selected file from its start.
 void totems_toggle_pause(Totems *t);
 // Go to `secs` in the selected file. Stopped or at its end, it plays from there.

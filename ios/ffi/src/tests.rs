@@ -975,3 +975,18 @@ fn what_plays_next() {
     playing("after the file taken out", "Kick 808.wav");
     done(&dir, t);
 }
+
+/// The output the system stopped on a phone is started through the C
+/// interface. Here nothing stopped it: a running output, or none (no sound
+/// card), is left as it is and the call says so.
+#[test]
+fn the_output_is_woken_through_the_c_interface() {
+    let (dir, t, _) = rig("wake");
+    assert_eq!(unsafe { totems_output_wake(t) }, 1, "at rest");
+    let (seq, _, names) = search(t, "kick");
+    assert_eq!(names, ["Kick 808.wav"]);
+    assert_eq!(unsafe { totems_play(t, seq, 0) }, 1);
+    assert_eq!(unsafe { totems_output_wake(t) }, 1, "while a file plays");
+    assert_eq!(unsafe { totems_output_wake(std::ptr::null_mut()) }, 0, "no engine");
+    done(&dir, t);
+}

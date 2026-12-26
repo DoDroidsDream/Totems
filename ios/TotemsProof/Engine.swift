@@ -126,6 +126,16 @@ final class Engine: ObservableObject {
     private let frames = FrameLink()
     private var curves = [Float](repeating: 0, count: 4 * SpectrumFrame.bands)
     private var inFront = true
+    /// tmp/totems-audio.txt: what the audio session reported, and the
+    /// engine's state beside it.
+    private let audioLog = AudioLog(file: FileManager.default.temporaryDirectory.appendingPathComponent("totems-audio.txt"))
+    /// Another app has the phone's audio (a dictation, a call): the output
+    /// is stopped and the session is not ours until it is given back or
+    /// the user plays something.
+    private var taken = false
+    /// The file was playing when the audio was taken, and was paused for it.
+    private var heldForOther = false
+    private var interruptions: NSObjectProtocol?
 
     /// `root`: the folder to index. On a phone: the app's Documents folder.
     /// `settings`: where the Playback ticks are kept between runs.
@@ -147,6 +157,13 @@ final class Engine: ObservableObject {
         // If the app ever stops answering, tmp/totems-stall.txt says what
         // the engine was doing.
         totems_watch(core, FileManager.default.temporaryDirectory.appendingPathComponent("totems-stall.txt").path)
+        #if os(iOS)
+        interruptions = NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
+            let began = (n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) == AVAudioSession.InterruptionType.began.rawValue
+            let resume = AVAudioSession.InterruptionOptions(rawValue: n.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0).contains(.shouldResume)
+            self?.audioTaken(began: began, resume: resume)
+        }
+        #endif
         // For the UI test, which plays through the Mac's speakers.
         if let db = ProcessInfo.processInfo.environment["TOTEMS_VOLUME_DB"].flatMap(Float.init) {
             setVolume(db: db)
@@ -169,6 +186,9 @@ final class Engine: ObservableObject {
     }
 
     deinit {
+        if let interruptions {
+            NotificationCenter.default.removeObserver(interruptions)
+        }
         frames.run(false)
         timer?.invalidate()
         totems_free(core)
@@ -198,6 +218,9 @@ final class Engine: ObservableObject {
         var s = TotemsStatus()
         totems_poll(core, &s)
         let old = status
+        if s.state != old.state || s.loading != old.loading {
+            audioLog.note("engine state=\(s.state) loading=\(s.loading) at=\(String(format: "%.2f", s.position))  |  " + AudioLog.session())
+        }
         if s.index_version != old.index_version || s.files != old.files || s.scanning != old.scanning
             || s.state != old.state || s.loading != old.loading || s.position != old.position
             || s.duration != old.duration || s.undo != old.undo || s.seq != old.seq || s.row != old.row
@@ -360,8 +383,50 @@ final class Engine: ObservableObject {
         totems_string_free(raw)
     }
 
+    /// [Liam, 2026-12-26: with Totems open, a dictation keyboard could not
+    /// keep the microphone.] Another app takes the phone's audio, or gives
+    /// it back. Taken: a file that plays is paused where it is, as any
+    /// player's is, and nothing here asks for the audio again. Given back
+    /// with the system's word that playing should go on: it goes on.
+    private func audioTaken(began: Bool, resume: Bool) {
+        if began {
+            taken = true
+            tick()
+            if status.state == 1 {
+                totems_toggle_pause(core)
+                heldForOther = true
+                audioLog.note("held: paused for the other app")
+            }
+        } else if resume, heldForOther {
+            audioLog.note("given back: going on")
+            wake()
+            tick()
+            if status.state == 2 {
+                totems_toggle_pause(core)
+            }
+        } else if resume {
+            // The engine's own output has started again by itself.
+            taken = false
+        }
+        tick()
+    }
+
+    /// Before anything the user starts: if another app took the audio and
+    /// did not give it back, take it again and start the output.
+    private func wake() {
+        heldForOther = false
+        guard taken else { return }
+        taken = false
+        try? AVAudioSession.sharedInstance().setActive(true)
+        let started = totems_output_wake(core) != 0
+        // Not started: asked again at the next thing the user starts.
+        taken = !started
+        audioLog.note("wake: output \(started ? "started" : "NOT started")  |  " + AudioLog.session())
+    }
+
     func play(row: Int) {
         message = ""
+        wake()
         if totems_play(core, seq, UInt32(row)) != 0 {
             tick()
         }
@@ -385,6 +450,7 @@ final class Engine: ObservableObject {
     /// untick it. The first tick is a long press.
     func tick(row: Int) {
         message = ""
+        wake()
         _ = totems_select(core, seq, UInt32(row))
         tick()
     }
@@ -397,18 +463,21 @@ final class Engine: ObservableObject {
     /// The row below the selected one (`forward` false: above); in a
     /// playlist view as Shuffle Playlist and Loop Playlist have it.
     func step(forward: Bool) {
+        wake()
         totems_step(core, forward ? 1 : 0)
         tick()
     }
 
     /// Pause or go on; stopped or at the end, play the current file again.
     func togglePause() {
+        wake()
         totems_toggle_pause(core)
     }
 
     /// Go to `fraction` (0 to 1) of the current file. Stopped, it plays from there.
     func seek(fraction: Double) {
         guard current != nil, length > 0 else { return }
+        wake()
         totems_seek(core, min(max(fraction, 0), 1) * length)
     }
 
@@ -420,6 +489,7 @@ final class Engine: ObservableObject {
     /// Go to `seconds` in the current file (the lock screen's bar).
     func seek(seconds: Double) -> Bool {
         guard current != nil else { return false }
+        wake()
         totems_seek(core, max(seconds, 0))
         return true
     }
