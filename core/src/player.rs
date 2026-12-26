@@ -377,6 +377,31 @@ impl Player {
         self.reopen();
     }
 
+    /// Start the output again if the system stopped it without a word. An
+    /// iPhone does: when another app takes the audio session whole (an
+    /// interruption: a dictation keyboard, a call), cpal stops the audio
+    /// unit, and starts it again only if the system later says the
+    /// interruption has ended and playback may resume. When that never comes
+    /// the stream is alive and silent: a sound asked for says Playing with a
+    /// still playhead. The phone app calls this before it plays, resumes or
+    /// seeks after an interruption, once its audio session is active again
+    /// (a unit can't start in an inactive one).
+    ///
+    /// A running output is left as it is. With no output there is nothing to
+    /// wake: the next play opens one, and an open starts its own. Err: the
+    /// stream would not start. Nothing else changes then: it is kept, and not
+    /// opened again, which on a phone would take the session back from the
+    /// app that has it.
+    pub fn wake_output(&mut self) -> Result<(), String> {
+        if self.opening.as_ref().is_some_and(|rx| !rx.is_empty()) {
+            self.finish_opening();
+        }
+        match &self.stream {
+            Some(stream) => stream.play().map_err(|e| e.to_string()),
+            None => Ok(()),
+        }
+    }
+
     fn ensure_output(&mut self) {
         self.finish_opening();
         // Opening a device blocks for tens of ms: one that keeps failing (or
@@ -2097,6 +2122,44 @@ mod tests {
             player.set_device(Some(d.id.clone()));
             println!("open {}: {:.1} ms (fallback: {})", d.name, t.elapsed().as_secs_f64() * 1e3, player.on_fallback);
         }
+    }
+
+    /// The system can stop the output and say nothing (an iPhone, for
+    /// another app's interruption): the state says Playing and the playhead
+    /// stands still. `wake_output` starts it again from the same spot, and
+    /// leaves a running output alone. Skipped without a sound card.
+    #[test]
+    fn a_stopped_output_is_woken_and_plays_on() {
+        let p = tmp("wake-output.wav");
+        write_wav(&p, 48000, &tone(48000, 6.0, 440.0));
+        let mut player = Player::new(Arc::new(|| {}), None);
+        if player.device_error.is_some() {
+            return;
+        }
+        player.set_volume_db(MIN_DB);
+        player.play(p.clone(), 1.0);
+        std::thread::sleep(Duration::from_millis(300));
+        // What the system does: the stream stops, no error is reported.
+        player.stream.as_ref().unwrap().pause().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let at = player.position();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(player.position(), at, "a stopped output moved the playhead");
+        assert_eq!(player.state(), State::Playing, "nothing told the player");
+        assert!(!player.shared.dead.load(SeqCst));
+
+        player.wake_output().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let woken = player.position();
+        assert!(woken > at + 0.25 && woken < at + 0.75, "plays on from the same spot: {at} then {woken}");
+
+        // Waking an output that runs changes nothing: time passes as before.
+        player.wake_output().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let later = player.position();
+        assert!(later > woken + 0.15 && later < woken + 0.55, "{woken} then {later}");
+        assert_eq!(player.current.as_ref().unwrap().path, p);
+        let _ = std::fs::remove_file(&p);
     }
 
     /// B32: a device lost while paused dropped the sound but kept the

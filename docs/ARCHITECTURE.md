@@ -659,6 +659,17 @@ plays what is there; it is past the end only when the seek fails.
   kind and other words, so the rule reads cpal's words; a test fails when cpal's version
   changes, to have them read again. Read in cpal's source and in the player, not yet seen on
   a phone.
+- **An output the system stopped:** when another app takes an iPhone's audio session whole
+  (an interruption, not a turning down), cpal stops the audio unit and reports nothing, and
+  starts it again only on the system's word that playback may resume. Seen in the phone app's
+  log on 2026-12-26 with a dictation keyboard: interruptions began and none ended. The stream
+  is then alive and silent, and the player can't tell: a sound asked for says Playing with a
+  still playhead. `Player::wake_output` starts the stream we hold (cpal's `Stream::play`; a
+  running one is left alone, a missing one is the next play's to open). The phone app calls
+  it after an interruption, before a play, a resume or a seek, once its session is active
+  again. It is not part of `play`: only the app knows the session's state, and the desktop's
+  play path stays as it was. If the stream won't start the error is returned and nothing is
+  opened again, since an open would take the session back from the app that has it.
 - **At start-up** the output opens on a thread of its own (`Player::start`), so the first frame
   doesn't wait for it. `Player::poll` takes it in; a sound asked for sooner waits for it
   (`ensure_output`), and no second open starts meanwhile (`finish_opening`).
