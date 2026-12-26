@@ -257,8 +257,9 @@ peaks in it.
   car may send one). The simulator shows no player on its lock screen or in Control Centre, so
   this is checked on a phone only: **on Liam's iPhone 12 Pro (iOS 27.3.1, `7ea3763`,
   2026-12-26) the keys are there, Pause turns to Play when it pauses and back when it plays, and
-  Next and Previous work.** That settles a doubt: the core's output stream runs on at rest
-  (`player.rs` never pauses it), and iOS was reported to take "playing" from the audio running,
+  Next and Previous work.** That settled a doubt of the time, when the core's output stream ran on at rest
+  (since `5543926` it is stopped while nothing plays, and the keys have not been looked at
+  again since): iOS was reported to take "playing" from the audio running,
   not from the rate it is told (Apple's developer forums, for apps on `AVAudioEngine`). It goes
   by the rate here, so the core needs nothing for it, and each key does nothing where it has
   nothing to do (a pause while paused stays paused). Not checked: the position bar, a headset's
@@ -283,13 +284,39 @@ peaks in it.
   the waveform ... it'll play a tiny click and then still won't restart"]: after 4 of 9
   dictations in that log the microphone left the route and no "interruption ended" followed
   (after the other 5 it came 0.41 to 0.67 s later), so the file stayed paused, and a touch on
-  the waveform only moved it. A held file now also goes on (`goOn`) 1 s (`heldWait`) after a
-  route change that leaves no microphone in the route and no other app's audio playing, if
-  the word has not come by then; when the app comes to the front in that state; and at a touch
-  on the waveform or a seek from the lock screen. A background task is held from the pause
-  until then, so that the phone lets the app see the route change. If the output will not
-  start (`wake: output NOT started` in the log), the file stays held for the next of these.
-  **Not seen on a phone yet**: the simulator has no other app to take the audio.
+  the waveform only moved it. A held file now also goes on (`goOn`) 1 s (`heldWait`) after the
+  other app's microphone has been in the route and left it, with no other app's audio
+  playing, if the word has not come by then (a route without a microphone before one was
+  seen does not count: the log has one 0.14 s before the microphone came); when the app comes
+  to the front with nothing else playing; and at a touch on the waveform or a seek from the
+  lock screen. A background task is held from the pause until then, so that the phone lets
+  the app see the route change. If the output will not start (`wake: output NOT started` in
+  the log), the file stays held for the next of these. An interruption that is the output
+  going away (headphones, a car: reason `routeDisconnected`, from iOS 17) pauses the file
+  and does not hold it: it is not to go on from the loudspeaker. Pause from a headset and
+  Stop end a hold. **Not seen on a phone yet**: the simulator has no other app to take the
+  audio.
+  **The audio is let go while nothing plays** [Liam, 2026-12-26: "It should let go of audio
+  when it isn't playing anything"; the figures that led to it are below]. `Engine.rest`: once
+  nothing has played for 5 s in front (`restAfter`) or 0.5 s in the background, not under a
+  finger on the waveform and not while a file is held, the core's output is stopped
+  (`totems_output_rest`, `Player::rest_output`, `5543926`) and the session made inactive,
+  telling the others. `taken` then says the audio is not ours, as after an interruption.
+  Whatever the user does goes to the engine first; if the engine then says it plays, the
+  session is made active and the output started (`sounding`, `startOutput`), so a row
+  unticked, Next on the last row or a touch on a paused file takes the audio from no one.
+  Should the engine play into an output at rest all the same (the output would not start, or
+  the engine started the next file itself), `tend` starts it, once a second. When an
+  interruption begins the core is put to rest too, so that it opens no output again while
+  the audio is another app's; when one ends with nothing to go on with, the session, which
+  cpal makes active again at that word, is let go again 0.3 s later. In the simulator the
+  UI suite rests 17 times and starts the output again 13 times in 1 to 4 ms, never failing;
+  **on a phone neither the time to start from rest nor the lock screen's keys after a rest
+  have been seen.** The whole of it was read by a second model before it went on his phone
+  (2026-12-26): five faults it found are mended in the above (the loudspeaker after
+  headphones; the session left active after an interruption with nothing to resume; a
+  reopen during an interruption; a hold dropped by an action that plays nothing; the audio
+  taken by an action that plays nothing).
   **Dictation starts slower beside any app that holds the audio**, measured frame by frame in
   his two recordings against the log: the keyboard's "Starting..." appears within 0.03 s of
   our "interruption began", and "Listening..." 1.07 to 1.30 s after it while Totems played

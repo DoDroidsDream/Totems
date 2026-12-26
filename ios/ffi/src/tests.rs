@@ -996,3 +996,24 @@ fn the_output_is_woken_through_the_c_interface() {
     assert_eq!(unsafe { totems_output_wake(std::ptr::null_mut()) }, 0, "no engine");
     done(&dir, t);
 }
+
+/// The output is put to rest and woken again through the C interface, and
+/// a file plays after it as before.
+#[test]
+fn the_output_rests_and_wakes_through_the_c_interface() {
+    let (dir, t, _) = rig("rest");
+    assert_eq!(unsafe { totems_output_rest(t) }, 1, "nothing has played");
+    assert_eq!(unsafe { totems_output_rest(t) }, 1, "already at rest");
+    assert_eq!(unsafe { totems_output_wake(t) }, 1);
+    let (seq, _, names) = search(t, "kick");
+    assert_eq!(names, ["Kick 808.wav"]);
+    assert_eq!(unsafe { totems_play(t, seq, 0) }, 1);
+    let mut st = poll(t);
+    wait("the kick to play after a rest", Duration::from_secs(5), || {
+        st = poll(t);
+        st.state == 1 && st.loading == 0 || st.state == 3
+    });
+    assert!(unsafe { totems_error(t) }.is_null());
+    assert_eq!(unsafe { totems_output_rest(std::ptr::null_mut()) }, 0, "no engine");
+    done(&dir, t);
+}

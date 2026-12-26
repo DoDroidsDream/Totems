@@ -56,7 +56,11 @@ struct WaveStrip: View {
                     }
                 }
                 .updating($pressed) { _, pressed, _ in pressed = true }
-                .onEnded { _ in (touched, finger) = (-1, nil) })
+                // Also here, should a flick be over before `pressed` is seen to change.
+                .onEnded { _ in
+                    (touched, finger) = (-1, nil)
+                    engine.hold(false)
+                })
             // A file that ends under the finger waits there: the next one
             // plays once the finger is lifted.
             .onChange(of: pressed) {

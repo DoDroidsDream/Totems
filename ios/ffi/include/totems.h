@@ -78,6 +78,10 @@ void totems_stop(Totems *t);
 // session is active again: start the output, which the system stopped.
 // Nothing happens if it runs. 0 if it would not start.
 int32_t totems_output_wake(Totems *t);
+// On an iPhone, when nothing plays: stop the output, so that the session can
+// be made inactive and the audio is another app's to take without a wait.
+// totems_output_wake starts it again. 0 if it would not stop.
+int32_t totems_output_rest(Totems *t);
 // Pause, or go on. At the end, or stopped: play the selected file from its start.
 void totems_toggle_pause(Totems *t);
 // Go to `secs` in the selected file. Stopped or at its end, it plays from there.

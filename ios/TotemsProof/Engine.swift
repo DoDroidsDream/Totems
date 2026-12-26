@@ -152,6 +152,23 @@ final class Engine: ObservableObject {
     private var heldLater: DispatchWorkItem?
     /// Keeps the app running in the background while a file is held.
     private var heldTask = UIBackgroundTaskIdentifier.invalid
+    /// [Liam, 2026-12-26: "It should let go of audio when it isn't playing
+    /// anything."] While Totems holds the phone's audio, playing or
+    /// silent, a dictation keyboard is a second slower to listen (the
+    /// docs have the figures). So once nothing has played for this long
+    /// the output is stopped and the session made inactive, and both are
+    /// started again before anything the user starts (`wake`). Longer in
+    /// front, where one sound is played after another and each start
+    /// from rest costs the time to take the audio back.
+    static let restAfter = 5.0
+    static let restAfterBehind = 0.5
+    /// When nothing was playing any more; nil while something plays.
+    private var quietSince: Double?
+    /// A finger is on the waveform.
+    private var holding = false
+    /// While a file is held: the other app's microphone has been in the route.
+    private var micSeen = false
+    private var tendedAt = 0.0
     /// How long the system is given to say "go on" before the engine goes
     /// on by itself: on his phone its word came 0.41 to 0.67 s after the
     /// microphone left, when it came.
@@ -181,10 +198,11 @@ final class Engine: ObservableObject {
         interruptions = NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
             let began = (n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) == AVAudioSession.InterruptionType.began.rawValue
             let resume = AVAudioSession.InterruptionOptions(rawValue: n.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0).contains(.shouldResume)
-            self?.audioTaken(began: began, resume: resume)
+            let unplugged = (n.userInfo?[AVAudioSessionInterruptionReasonKey] as? UInt) == AVAudioSession.InterruptionReason.routeDisconnected.rawValue
+            self?.audioTaken(began: began, resume: resume, unplugged: unplugged)
         }
         routes = NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.otherMayBeDone()
+            self?.routeChanged()
         }
         #endif
         // For the UI test, which plays through the Mac's speakers.
@@ -277,6 +295,8 @@ final class Engine: ObservableObject {
             loadMore(row - hits.count + 100)
         }
         readWave()
+        tend(s)
+        rest(s)
         if let e = totems_error(core) {
             let text = String(cString: e)
             totems_string_free(e)
@@ -418,31 +438,57 @@ final class Engine: ObservableObject {
     /// play a tiny click and then still won't restart"] The system's word
     /// does not always come: after 4 of his 9 dictations there was none,
     /// and the file stayed paused. So a held file also goes on when the
-    /// other app has let the microphone go, nothing else plays, and
-    /// `heldWait` has passed without that word (`otherMayBeDone`); when
-    /// the app comes to the front in that state (`front`); and at a touch
-    /// on the waveform, which had only moved the paused file (`seek`).
-    private func audioTaken(began: Bool, resume: Bool) {
+    /// other app has had a microphone and let it go, nothing else plays,
+    /// and `heldWait` has passed without that word (`routeChanged`); when
+    /// the app comes to the front with nothing else playing (`front`);
+    /// and at a touch on the waveform, which had only moved the paused
+    /// file (`seek`).
+    ///
+    /// `unplugged`: the interruption is the output going away (the
+    /// headphones, a car; the system says so from iOS 17). The file is
+    /// paused and stays so: it is not to go on from the loudspeaker.
+    private func audioTaken(began: Bool, resume: Bool, unplugged: Bool) {
         if began {
             taken = true
+            micSeen = false
+            // A drag's seek still to come would take the audio back.
+            scrubPending?.cancel()
+            (scrubPending, scrubWanted) = (nil, nil)
             tick()
             if status.state == 1 {
                 totems_toggle_pause(core)
-                heldForOther = true
-                audioLog.note("held: paused for the other app")
-                // A phone stops a silent app in the background within
-                // seconds: asked for the time to see the audio come back.
-                if heldTask == .invalid {
-                    heldTask = UIApplication.shared.beginBackgroundTask(withName: "held") { [weak self] in self?.endHeldTask() }
+                if unplugged {
+                    audioLog.note("paused: the output went away")
+                } else {
+                    heldForOther = true
+                    audioLog.note("held: paused for the other app")
+                    // A phone stops a silent app in the background within
+                    // seconds: asked for the time to see the audio come back.
+                    if heldTask == .invalid {
+                        heldTask = UIApplication.shared.beginBackgroundTask(withName: "held") { [weak self] in self?.endHeldTask() }
+                    }
                 }
+            }
+            // At rest in the core too, which then opens no output again
+            // while the audio is another app's (it would, if the route
+            // went away meanwhile, and take the audio back).
+            if totems_output_rest(core) == 0 {
+                audioLog.note("rest: the output would NOT stop")
             }
         } else if resume, heldForOther {
             goOn("given back")
         } else if resume {
-            // The engine's own output has started again by itself.
-            taken = false
+            // Nothing to go on with, but cpal makes the session active
+            // again at this word, after this has run: let go again then.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.letGoAgain() }
         }
         tick()
+    }
+
+    private func letGoAgain() {
+        guard taken, !heldForOther, status.state != 1 else { return }
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        audioLog.note("let go again: given back with nothing to go on with  |  " + AudioLog.session())
     }
 
     private func endHeldTask() {
@@ -452,16 +498,72 @@ final class Engine: ObservableObject {
         }
     }
 
+    /// The engine plays and the output is at rest: start it. That is the
+    /// case if the output would not start when asked, or if the engine
+    /// started a file by itself (the next one, when a finger lifts from the
+    /// waveform after an interruption). Once a second, and not while
+    /// another app records or plays.
+    private func tend(_ s: TotemsStatus) {
+        guard s.state == 1, taken, !heldForOther else { return }
+        let now = CACurrentMediaTime()
+        if now - tendedAt >= 1, Self.otherIsDone {
+            tendedAt = now
+            startOutput()
+        }
+    }
+
+    /// Let the audio go once nothing has played for a while. Not a file
+    /// that is held for another app: that one is to go on.
+    private func rest(_ s: TotemsStatus) {
+        // Nor under a finger on the waveform: the file that ended there
+        // is followed by the next when the finger lifts, from the engine.
+        guard s.state != 1, s.loading == 0, !heldForOther, !holding, !scrubbing, scrubRise == nil else {
+            quietSince = nil
+            return
+        }
+        let now = CACurrentMediaTime()
+        guard let since = quietSince else {
+            quietSince = now
+            return
+        }
+        guard !taken, now - since >= (inFront ? Self.restAfter : Self.restAfterBehind) else { return }
+        guard totems_output_rest(core) != 0 else {
+            audioLog.note("rest: the output would NOT stop")
+            quietSince = nil
+            return
+        }
+        var said = ""
+        do {
+            // The others are told: one that this app interrupted may go on.
+            try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        } catch {
+            said = " (\(error.localizedDescription))"
+        }
+        // As after an interruption: taken again before the next thing played.
+        taken = true
+        audioLog.note("rest: nothing plays, the audio is let go\(said)  |  " + AudioLog.session())
+    }
+
     /// The other app has no microphone in use and nothing of another app's plays.
     private static var otherIsDone: Bool {
         let session = AVAudioSession.sharedInstance()
         return session.currentRoute.inputs.isEmpty && !session.isOtherAudioPlaying
     }
 
-    /// The audio's route changed. If a file is held and the other app
-    /// looks done, the system has `heldWait` to say so itself.
-    private func otherMayBeDone() {
-        guard heldForOther, heldLater == nil, Self.otherIsDone else { return }
+    /// The audio's route changed. While a file is held: a microphone in
+    /// it is the other app's; once that has been and gone, the system has
+    /// `heldWait` to say "go on" itself. (A route without a microphone
+    /// before one was seen is not the end: his phone's log has one 0.14 s
+    /// before the microphone came.)
+    private func routeChanged() {
+        guard heldForOther else { return }
+        if !AVAudioSession.sharedInstance().currentRoute.inputs.isEmpty {
+            micSeen = true
+            heldLater?.cancel()
+            heldLater = nil
+            return
+        }
+        guard micSeen, heldLater == nil, Self.otherIsDone else { return }
         let later = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.heldLater = nil
@@ -482,8 +584,7 @@ final class Engine: ObservableObject {
         heldLater = nil
         audioLog.note("\(why): going on")
         guard startOutput() else { return }
-        heldForOther = false
-        endHeldTask()
+        dropHold()
         playOn()
     }
 
@@ -496,38 +597,49 @@ final class Engine: ObservableObject {
         tick()
     }
 
-    /// Before anything the user starts: if another app took the audio and
-    /// did not give it back, take it again and start the output. True if a
-    /// file was paused for that app: it is the user's again.
-    @discardableResult
-    private func wake() -> Bool {
-        let held = heldForOther
+    /// The file paused for another app is the user's again: it is not to
+    /// go on by itself any more.
+    private func dropHold() {
         heldForOther = false
         heldLater?.cancel()
         heldLater = nil
         endHeldTask()
-        startOutput()
-        return held
     }
 
+    /// After anything the user did that may have started a sound. If the
+    /// engine now plays, the audio is taken (again, if another app has it
+    /// or it was let go) and the output started, and a hold is over. If it
+    /// does not (a row unticked, Next on the last row, a touch on a paused
+    /// file), nothing is taken from anyone and a held file stays held.
+    private func sounding() {
+        var s = TotemsStatus()
+        totems_poll(core, &s)
+        if s.state == 1 {
+            dropHold()
+            startOutput()
+        }
+        tick()
+    }
+
+    /// Make the session active and start the output, if it is at rest or
+    /// another app's. False if it would not start: asked again by `tend`.
     @discardableResult
     private func startOutput() -> Bool {
         guard taken else { return true }
         taken = false
+        let from = CACurrentMediaTime()
         try? AVAudioSession.sharedInstance().setActive(true)
         let started = totems_output_wake(core) != 0
-        // Not started: asked again at the next occasion.
         taken = !started
-        audioLog.note("wake: output \(started ? "started" : "NOT started")  |  " + AudioLog.session())
+        quietSince = nil
+        audioLog.note("wake: output \(started ? "started" : "NOT started") in \(Int(((CACurrentMediaTime() - from) * 1000).rounded())) ms  |  " + AudioLog.session())
         return started
     }
 
     func play(row: Int) {
         message = ""
-        wake()
-        if totems_play(core, seq, UInt32(row)) != 0 {
-            tick()
-        }
+        _ = totems_play(core, seq, UInt32(row))
+        sounding()
     }
 
     /// Files are being ticked: a touch on a row ticks it, or unticks it.
@@ -548,9 +660,8 @@ final class Engine: ObservableObject {
     /// untick it. The first tick is a long press.
     func tick(row: Int) {
         message = ""
-        wake()
         _ = totems_select(core, seq, UInt32(row))
-        tick()
+        sounding()
     }
 
     func clearTicks() {
@@ -561,31 +672,31 @@ final class Engine: ObservableObject {
     /// The row below the selected one (`forward` false: above); in a
     /// playlist view as Shuffle Playlist and Loop Playlist have it.
     func step(forward: Bool) {
-        wake()
         totems_step(core, forward ? 1 : 0)
-        tick()
+        sounding()
     }
 
     /// Pause or go on; stopped or at the end, play the current file again.
     func togglePause() {
-        wake()
         totems_toggle_pause(core)
+        sounding()
     }
 
     /// Go to `fraction` (0 to 1) of the current file. Stopped, it plays from there.
     func seek(fraction: Double) {
         guard current != nil, length > 0 else { return }
-        let held = wake()
         totems_seek(core, min(max(fraction, 0), 1) * length)
         // Paused for another app, not by the user: the touch plays it.
-        if held {
-            playOn()
+        if heldForOther {
+            totems_toggle_pause(core)
         }
+        sounding()
     }
 
     /// A finger is on the waveform: the next file waits until it is lifted.
     func hold(_ on: Bool) {
         totems_hold(core, on ? 1 : 0)
+        holding = on
         if !on {
             scrubEnded()
         }
@@ -665,11 +776,11 @@ final class Engine: ObservableObject {
     /// Go to `seconds` in the current file (the lock screen's bar).
     func seek(seconds: Double) -> Bool {
         guard current != nil else { return false }
-        let held = wake()
         totems_seek(core, max(seconds, 0))
-        if held {
-            playOn()
+        if heldForOther {
+            totems_toggle_pause(core)
         }
+        sounding()
         return true
     }
 
@@ -679,11 +790,12 @@ final class Engine: ObservableObject {
         case .next: step(forward: true)
         case .previous: step(forward: false)
         case _ where current == nil: return false
-        // Each does nothing where it has nothing to do. (The engine's
-        // output runs on at rest; iOS shows Play all the same, going by the
-        // rate it is told: seen on an iPhone 12 Pro, iOS 27.3.1.)
+        // Each does nothing where it has nothing to do. (iOS shows Play
+        // or Pause by the rate it is told: seen on an iPhone 12 Pro, iOS
+        // 27.3.1, when the engine's output still ran on at rest.)
         case .play: if status.state != 1 { togglePause() }
-        case .pause: if status.state == 1 { togglePause() }
+        // A file held for another app is paused already: it stays so.
+        case .pause: if status.state == 1 { togglePause() } else { dropHold() }
         case .toggle: togglePause()
         case .stop: stop()
         }
@@ -698,6 +810,7 @@ final class Engine: ObservableObject {
 
     func stop() {
         totems_stop(core)
+        dropHold()
     }
 
     func toggle(_ option: PlayOption) {

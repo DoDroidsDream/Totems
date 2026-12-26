@@ -136,6 +136,14 @@ pub unsafe extern "C" fn totems_output_wake(t: *mut Totems) -> i32 {
 /// # Safety
 /// `t` came from `totems_start`.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn totems_output_rest(t: *mut Totems) -> i32 {
+    // SAFETY: see above.
+    unsafe { t.as_ref() }.is_some_and(|t| t.lock().player.rest_output().is_ok()) as i32
+}
+
+/// # Safety
+/// `t` came from `totems_start`.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn totems_seek(t: *mut Totems, secs: f64) {
     // SAFETY: see above.
     if let Some(t) = unsafe { t.as_ref() } {
