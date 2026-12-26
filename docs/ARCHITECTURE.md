@@ -709,10 +709,20 @@ the same PC (paired with the code read off the window, 219 MB fetched, a report 
 five wrong codes, ×); the phone app in the simulator, and then on a real iPhone over Wi-Fi by
 Liam's hand, against `sync_serve` on a Mac (the Mac session's report: found by Bonjour, paired
 by code, `Authorization: Bearer` through URLSession, 5 files of 81,655,718 bytes within 6 s of
-pairing; see "iPhone proof"). Not checked by anyone yet: a phone or any other machine against
-the desktop app on Windows. The Windows Firewall asks at its first listen, and Liam's PC has
-its network set to Public (2026-12-26): the answer has to cover public networks, or the port
-stays shut to the phone. The announcement gets out on that network as it is (the Mac saw it).
+pairing; see "iPhone proof").
+
+The first sync of a real iPhone with the desktop app, 2026-12-26 12:29–12:35, on Liam's PC
+(the build of `79c0af9`) over Wi-Fi, as seen from the PC: he ticked Phone Sync and allowed it
+in the Windows Firewall for private and public networks (the rule: inbound, allow, both); the
+app listened on 0.0.0.0:47816 and answered `/v1/hello`; the Mac saw the announcement; the
+phone's first connection came in 4 minutes later, it paired with the code off the window at
+the first try (the settings held "iPhone" 38 s after), and on Sync it opened five connections
+for about 8 s and reported 15 files of 542,366,313 bytes. Liam played one of them on the
+phone. The desktop app writes no log: single
+requests weren't seen, only connections and what the phone reported. His PC's network is set
+to Public: an answer to the firewall's question that covers private networks alone leaves the
+port shut to the phone. Not checked yet: a later sync that has something to move, remove or
+write again; × against a real phone; a transfer that breaks half-way.
 
 ## Export for Phone
 
