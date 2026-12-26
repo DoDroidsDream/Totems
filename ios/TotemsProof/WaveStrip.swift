@@ -6,9 +6,9 @@ import SwiftUI
 /// sides.
 ///
 /// [Liam, 2026-12-26] A loud file was "a block of bright blue": every peak
-/// is near the top. He chose two drawings from mock-ups to try on the phone
-/// ("I like your G and E", in the mock-ups' purples), and Waveform Bars in
-/// the menu changes between them:
+/// is near the top. He chose two drawings from mock-ups ("I like your G and
+/// E", in the mock-ups' purples) and, with both on his phone, kept both:
+/// Waveform Bars in the menu changes between them:
 /// - the peaks in a dark tone with the loudness (RMS) in a light tone inside
 ///   them, a column a pixel;
 /// - bars as tall as the loudness, 2 points wide and 3 apart.

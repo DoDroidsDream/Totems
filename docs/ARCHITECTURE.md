@@ -126,14 +126,13 @@ peaks in it.
   start and end, "gets pushed"; the mark never leaves the line and runs out over the right
   edge in the last 5 points]; [Liam, 2026-12-26: a loud file was "a block of bright blue", every
   peak being near the top; from mock-ups, "I like your G and E" and "I like your version of the
-  colours more", both to try on his phone] it is drawn in purple, grey once played, one of
+  colours more"; with both on his phone: "Can we keep both these waveform options?"] it is drawn in purple, grey once played, one of
   two ways, `≡` › Waveform Bars changing between them, kept between runs: the peaks dark
   (`#5A3FB0`) with the loudness of each column light (`#B497FF`) inside them, a column a pixel
   (1,170 on his phone; the RMS at 1.4 times its height, never out of the peaks), or bars as
   tall as the loudness (`#9A6BFF`, 2 points wide and 3 apart, the RMS at 1.9 times). The
   loudness comes from the core's `Waves::with_power` (the mean square of each block, read
-  under the peaks' guard) and `totems_wave` gives it beside the (min, max) pairs. The one he
-  does not choose is to be taken out with the tick; a touch seeks, a drag
+  under the peaks' guard) and `totems_wave` gives it beside the (min, max) pairs. Both stay, and the tick with them; a touch seeks, a drag
   scrubs, and a file that ends under the finger waits for it to lift; [Liam, 2026-12-26] its top edge is dragged to make it taller or
   shorter, as on the desktop: 32 to 400 points, never so tall that the list has fewer than
   three rows, kept between runs; the edge takes a finger 24 points high and draws nothing); previous / play or pause / stop / next, and right of Next [Liam, 2026-12-26] a key for Loop

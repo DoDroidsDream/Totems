@@ -80,7 +80,7 @@ final class Engine: ObservableObject {
     /// The loudness (RMS, 0...1) of each of the strip's columns.
     @Published var loud: [Float] = []
     @Published var waveFilled = 0
-    /// [Liam, 2026-12-26, to choose between the two] The waveform as bars of
+    /// [Liam, 2026-12-26: both drawings stay] The waveform as bars of
     /// loudness; else the peaks with the loudness inside them.
     @Published private(set) var waveBars = false
     @Published var waveFailed = false
