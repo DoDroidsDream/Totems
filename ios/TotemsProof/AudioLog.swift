@@ -76,3 +76,35 @@ final class AudioLog {
         return "\(s.category.rawValue) options=\(s.categoryOptions.rawValue) rate=\(Int(s.sampleRate)) buffer=\(String(format: "%.4f", s.ioBufferDuration)) \(route(s.currentRoute)) otherAudio=\(s.isOtherAudioPlaying) silenceHint=\(s.secondaryAudioShouldBeSilencedHint)"
     }
 }
+
+/// [Liam, 2026-12-26: the app "when entering and exiting, is also pretty
+/// laggy"] A line in the log for each time the main thread kept the screen
+/// waiting more than three frames while the app was on it, and how long
+/// after it came on: what only a phone can show.
+final class LateFrames {
+    var report: ((String) -> Void)?
+    private var link: CADisplayLink?
+    private var last = 0.0
+    private var since = 0.0
+
+    func run(_ on: Bool) {
+        if on, link == nil {
+            let link = CADisplayLink(target: self, selector: #selector(step))
+            link.add(to: .main, forMode: .common)
+            // From now: the wait for the first frame is the coming on itself.
+            since = CACurrentMediaTime()
+            (self.link, last) = (link, since)
+        } else if !on {
+            link?.invalidate()
+            link = nil
+        }
+    }
+
+    @objc private func step() {
+        let now = CACurrentMediaTime()
+        if now - last > 0.05 {
+            report?(String(format: "late: the screen waited %.0f ms, %.1f s after the app came on", (now - last) * 1000, last - since))
+        }
+        last = now
+    }
+}

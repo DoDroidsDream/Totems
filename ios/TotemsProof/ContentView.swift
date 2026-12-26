@@ -171,7 +171,7 @@ struct ContentView: View {
         }
         // Back in front: files and playlists may have been copied in meanwhile.
         .onChange(of: phase) { _, now in
-            engine.front(now == .active)
+            engine.front(now == .active, seen: now != .background)
             // A sync needs the app in front (docs: Phone Sync): the next one carries on.
             if now == .background {
                 sync.stop()
@@ -483,13 +483,7 @@ struct ContentView: View {
             key(.loopPlaylist, "loop-key", width: 40, colour: engine.options.contains(.loopPlaylist) ? Pal.accent : Pal.text) { engine.toggle(.loopPlaylist) }
                 .accessibilityValue(engine.options.contains(.loopPlaylist) ? "on" : "off")
             Spacer(minLength: 4)
-            Text(times)
-                .font(.system(size: 13).monospacedDigit())
-                .foregroundColor(Pal.text)
-                .lineLimit(1)
-                .minimumScaleFactor(0.65)
-                .accessibilityIdentifier("time")
-                .accessibilityValue(probe)
+            TimeLabel(playhead: engine.playhead, state: Int(engine.status.state), length: engine.length, file: engine.current?.name)
             // Ctrl+P and the other playlist keys; the Playback menu.
             key(.add, "add", width: 40) { open(.add(all: false)) }
             key(.menu, "playback", width: 40) { open(.playback) }
@@ -799,16 +793,28 @@ struct ContentView: View {
         return at.formatted(Calendar.current.isDateInToday(at) ? .dateTime.hour().minute() : .dateTime.day().month())
     }
 
-    private var times: String {
-        guard engine.current != nil else { return "" }
-        let s = engine.status
-        return clock(s.state == 0 ? 0 : s.position) + " / " + clock(engine.length)
-    }
+}
 
-    /// For the UI test: the state, the position, the length and the file.
-    private var probe: String {
-        let s = engine.status
-        return String(format: "%d %.2f %.2f %@", Int(s.state), s.state == 0 ? 0 : s.position, engine.length, engine.current?.name ?? "")
+/// Where the file is at and how long it is, in the transport. A view of
+/// its own with the playhead to watch, so that the rest of the screen is
+/// not worked out again as the file plays.
+private struct TimeLabel: View {
+    @ObservedObject var playhead: Playhead
+    let state: Int
+    let length: Double
+    /// The selected file's name; nil with none.
+    let file: String?
+
+    var body: some View {
+        let at = state == 0 ? 0 : playhead.position
+        Text(file == nil ? "" : clock(at) + " / " + clock(length))
+            .font(.system(size: 13).monospacedDigit())
+            .foregroundColor(Pal.text)
+            .lineLimit(1)
+            .minimumScaleFactor(0.65)
+            .accessibilityIdentifier("time")
+            // For the UI test: the state, the position, the length and the file.
+            .accessibilityValue(String(format: "%d %.2f %.2f %@", state, at, length, file ?? ""))
     }
 }
 

@@ -157,6 +157,33 @@ peaks in it.
   to" or "Add 3 to", the playlists, "New…", "All N Results…", and in a playlist view Remove, Move
   Up, Move Down, Undo Remove); `≡` (the Playback menu's ticks, kept between runs); the status bar (counts,
   notices with Undo, and on the right the ticks that count for this list).
+- **What is worked out again as a file plays** [Liam, 2026-12-26, with a recording: the app
+  "when entering and exiting, is also pretty laggy"; in the recording the screen stood still for
+  100, 133 and 83 ms each time Totems came on]. `Engine` is the one object the whole screen
+  watches, and its `status` held the playhead: 30 times a second, while a file played, the
+  whole of `ContentView` was worked out again, list and all, and the strip's full-size Canvas
+  drawn again for the playhead. Now the playhead is an object of its own (`Playhead`, watched
+  by `TimeLabel` and by `Played` in `WaveStrip.swift` and by nothing else), and so are the
+  waveform's columns (`WaveFeed`, for the strip alone: they come 30 times a second while a
+  file is read). `status` is published when anything but the position changes, so
+  **`status.position` is stale: read `playhead.position`.** In the strip nothing is drawn again
+  as the playhead moves: the played tones are cut off at it by a frame (it was a mask) and the
+  mark is a small Canvas drawn once and moved (`PlayMark`). In the background the playhead is
+  not sent to the views at all, and the columns once, when all are read (asking
+  `totems_wave` goes on there: it is also what has the file read and its true length told
+  to the player). Measured in the simulator with `sample`, a long MP3 playing while the app
+  is left and come back to seven times (`testInAndOut`), 20 s: the main thread was busy 31 %
+  of the time before and 14 % after; of that the system's own wait for its picture of the app
+  on leaving is 6 points both times and the test's questions 1, so the app's own share went
+  from about 24 % to about 6 %; `ContentView.body` from 231 samples to 6, RenderBox's drawing
+  from 695 to 164. The phone build is now made with `-configuration Release` (it was Debug).
+  **Not seen on a phone**: whether the stops on coming on are gone. `LateFrames` writes a line
+  in the audio log (`late: the screen waited N ms`) whenever the main thread keeps the screen
+  waiting more than 50 ms while the app is on it, the wait for the first frame included, and
+  `wave: N s of sound read in M ms` says how long a file's waveform took: both are there to
+  be read off his phone. A second model read the change before it went on his phone and found
+  that skipping `totems_wave` in the background (the first version) left a file started
+  there without waveform or true length; that is mended above.
 - **The bars, put by.** [Liam, 2026-12-26: "save the design somewhere but remove waveform bars as
   an option. I like the other version more"] A second drawing of the waveform that was on his
   phone beside the one above, under `≡` › Waveform Bars (commits `c34524c` to `46643ef` hold

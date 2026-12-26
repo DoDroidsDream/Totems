@@ -20,6 +20,7 @@ enum WaveLook {
 
 struct WaveStrip: View {
     @ObservedObject var engine: Engine
+    @ObservedObject private var feed: WaveFeed
     @Environment(\.displayScale) private var scale
     @State private var touched = -1
     /// Where the finger is, while it is down: the playhead stands there,
@@ -28,22 +29,31 @@ struct WaveStrip: View {
     /// A finger is on the strip (false again also when the touch is called off).
     @GestureState private var pressed = false
 
+    init(engine: Engine) {
+        self.engine = engine
+        feed = engine.strip
+    }
+
     var body: some View {
         GeometryReader { geo in
             let width = max(geo.size.width, 1)
-            let playX = playhead(width)
-            ZStack {
+            let (columns, s) = (feed.columns, engine.status)
+            ZStack(alignment: .topLeading) {
                 // What is still to come, whole; over it what has played, as
                 // far as the playhead. Neither is drawn again as it moves.
-                WaveColumns(wave: engine.wave, loud: engine.loud, filled: engine.waveFilled, peak: Pal.wavePeak, inner: Pal.waveLoud, scale: scale)
+                WaveColumns(wave: columns.wave, loud: columns.loud, filled: columns.filled, peak: Pal.wavePeak, inner: Pal.waveLoud, scale: scale)
                     .equatable()
-                WaveColumns(wave: engine.wave, loud: engine.loud, filled: engine.waveFilled, peak: Pal.wavePlayedPeak, inner: Pal.wavePlayedLoud, scale: scale)
-                    .equatable()
-                    .mask(alignment: .leading) { Rectangle().frame(width: playX ?? 0) }
-                Canvas { context, size in
-                    draw(&context, size, playX)
+                // Not stopped; the mark not while loading, nor once the sound has ended.
+                Played(playhead: engine.playhead, columns: columns, live: engine.current != nil && s.state != 0,
+                       marked: s.state != 3 && s.loading == 0, length: engine.length, finger: finger, width: width, scale: scale)
+                if columns.failed {
+                    Text("No preview")
+                        .font(.system(size: 12))
+                        .foregroundColor(Pal.dim)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
+            .clipped()
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance: 0)
                 .onChanged { touch in
@@ -76,27 +86,61 @@ struct WaveStrip: View {
         .accessibilityElement()
         .accessibilityIdentifier("waveform")
     }
+}
+
+/// What has played, uncovered as far as the playhead, and the playhead
+/// over it. [Liam, 2026-12-26: the app "when entering and exiting, is also
+/// pretty laggy"] The one part of the strip that is worked out again as
+/// the file plays, and nothing in it is drawn again for that: the played
+/// tones are cut off at the playhead (a frame; it was a mask) and the mark
+/// is moved (it was drawn anew 30 times a second).
+private struct Played: View {
+    @ObservedObject var playhead: Playhead
+    let columns: WaveFeed.Columns
+    let live: Bool
+    let marked: Bool
+    let length: Double
+    let finger: CGFloat?
+    let width: CGFloat
+    let scale: CGFloat
+
+    var body: some View {
+        let x = place
+        ZStack(alignment: .topLeading) {
+            WaveColumns(wave: columns.wave, loud: columns.loud, filled: columns.filled, peak: Pal.wavePlayedPeak, inner: Pal.wavePlayedLoud, scale: scale)
+                .equatable()
+                .frame(width: width)
+                .frame(width: x ?? 0, alignment: .leading)
+                .clipped()
+            if let x, marked {
+                PlayMark(scale: scale)
+                    .equatable()
+                    .frame(width: PlayMark.width)
+                    .offset(x: x - PlayMark.lead)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .allowsHitTesting(false)
+    }
 
     /// Where the playhead stands, on a whole pixel; nil at rest.
-    private func playhead(_ width: CGFloat) -> CGFloat? {
-        let s = engine.status
-        let live = engine.current != nil && s.state != 0
-        let fraction = live && engine.length > 0 ? min(max(s.position / engine.length, 0), 1) : 0
+    private var place: CGFloat? {
+        let fraction = live && length > 0 ? min(max(playhead.position / length, 0), 1) : 0
         let x = live ? finger ?? (fraction > 0 ? CGFloat(fraction) * width : nil) : nil
         return x.map { ($0 * scale).rounded() / scale }
     }
+}
 
-    /// The playhead and its crown, over the columns.
-    private func draw(_ context: inout GraphicsContext, _ size: CGSize, _ playX: CGFloat?) {
-        let px = 1 / scale
-        let s = engine.status
-        let mid = size.height / 2
-        if engine.waveFailed {
-            context.draw(Text("No preview").font(.system(size: 12)).foregroundColor(Pal.dim), at: CGPoint(x: size.width / 2, y: mid))
-        }
-        // Not while loading, and not once the sound has ended.
-        if let playX, s.state != 3, s.loading == 0 {
-            let x = playX
+/// The playhead and its crown, drawn once and moved along the strip.
+private struct PlayMark: View, Equatable {
+    /// Left of the line, for the crown's outline; and the whole of it.
+    static let lead: CGFloat = 1
+    static let width: CGFloat = 8
+    let scale: CGFloat
+
+    var body: some View {
+        Canvas { context, size in
+            let (px, x) = (1 / scale, Self.lead)
             context.fill(Path(CGRect(x: x, y: 0, width: px, height: size.height)), with: .color(Pal.playhead))
             // The crown, flush under the strip's top line. [Liam, 2026-12-26]
             // White like the line, "with a very thin black outline like it

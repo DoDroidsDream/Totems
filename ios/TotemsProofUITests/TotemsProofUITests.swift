@@ -371,6 +371,32 @@ final class TotemsProofUITests: XCTestCase {
         wait("stopped") { self.player.state == 0 }
     }
 
+    /// A long track plays on while the app is left and come back to.
+    func testInAndOut() throws {
+        app.launchEnvironment["TOTEMS_VOLUME_DB"] = "-40"
+        app.launch()
+        XCTAssert(row("Kick 808.wav").waitForExistence(timeout: 15), "the demo sounds were not indexed")
+        let field = app.textFields["Search"]
+        field.tap()
+        field.typeText(".mp3\n")
+        wait("the search") { self.app.staticTexts["status"].label.contains(" of ") && !self.row("Kick 808.wav").exists }
+        let track = app.buttons.matching(NSPredicate(format: "label CONTAINS '.mp3'")).firstMatch
+        try XCTSkipUnless(track.exists, "no MP3 in Documents")
+        track.tap()
+        wait("the track playing") { self.player.state == 1 && self.player.position > 1.0 }
+        let times = Int(ProcessInfo.processInfo.environment["IN_AND_OUT"] ?? "") ?? 2
+        for _ in 0..<times {
+            let before = player.position
+            XCUIDevice.shared.press(.home)
+            sleep(2)
+            app.activate()
+            wait("in front and playing on") { self.player.state == 1 && self.player.position > before + 1.5 }
+            sleep(1)
+        }
+        app.buttons["stop"].tap()
+        wait("stopped") { self.player.state == 0 }
+    }
+
     /// Two PCs on the network (SYNC_PC with SYNC_CODE, SYNC_OTHER with
     /// SYNC_OTHER_CODE): the one touched is paired, and a touch on the other
     /// under it lets the first go and pairs with that one.

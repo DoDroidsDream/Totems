@@ -59,6 +59,30 @@ struct Notice: Equatable {
 }
 
 /// totems-core behind its C interface (ios/ffi): no UI code here.
+/// Where the file is at, 30 times a second while it plays. [Liam,
+/// 2026-12-26: the app "when entering and exiting, is also pretty laggy"]
+/// An object of its own: as part of the engine's status every step of it
+/// had the whole screen worked out again, list and all (a third of the
+/// main thread, measured in the simulator). Only the playhead and the
+/// time watch it.
+final class Playhead: ObservableObject {
+    @Published fileprivate(set) var position = 0.0
+}
+
+/// The waveform's columns as they are read: for the strip alone.
+final class WaveFeed: ObservableObject {
+    struct Columns {
+        /// (min, max) for each of the strip's columns; the first `filled` are read.
+        var wave: [Float] = []
+        /// The loudness (RMS, 0...1) of each of the strip's columns.
+        var loud: [Float] = []
+        var filled = 0
+        var failed = false
+    }
+
+    @Published fileprivate(set) var columns = Columns()
+}
+
 final class Engine: ObservableObject {
     /// The rows read so far of the `found` there are (`loadMore`).
     @Published var hits: [Hit] = []
@@ -76,12 +100,10 @@ final class Engine: ObservableObject {
     @Published var current: Hit?
     /// Its length in seconds; 0 until known.
     @Published var length = 0.0
-    /// (min, max) for each of the strip's columns; the first `waveFilled` are read.
-    @Published var wave: [Float] = []
-    /// The loudness (RMS, 0...1) of each of the strip's columns.
-    @Published var loud: [Float] = []
-    @Published var waveFilled = 0
-    @Published var waveFailed = false
+    /// The engine's status but for where the file is at, which is `playhead`'s
+    /// (`status.position` is as old as the last change of anything else).
+    let playhead = Playhead()
+    let strip = WaveFeed()
     @Published var options: Set<PlayOption> = []
     /// The selected file's picture, while Album Artwork is ticked and the
     /// file has one.
@@ -136,6 +158,12 @@ final class Engine: ObservableObject {
     private let frames = FrameLink()
     private var curves = [Float](repeating: 0, count: 4 * SpectrumFrame.bands)
     private var inFront = true
+    /// The app is on the screen (in front, or on its way in or out), not
+    /// in the background: nothing is drawn there, so the playhead and the
+    /// waveform's columns as they come are not sent to the views.
+    private var seen = true
+    private let late = LateFrames()
+    private var waveFrom = 0.0
     /// tmp/totems-audio.txt: what the audio session reported, and the
     /// engine's state beside it.
     private let audioLog = AudioLog(file: FileManager.default.temporaryDirectory.appendingPathComponent("totems-audio.txt"))
@@ -169,6 +197,8 @@ final class Engine: ObservableObject {
     /// While a file is held: the other app's microphone has been in the route.
     private var micSeen = false
     private var tendedAt = 0.0
+    /// When another app last took the audio.
+    private var takenAt = 0.0
     /// How long the system is given to say "go on" before the engine goes
     /// on by itself: on his phone its word came 0.41 to 0.67 s after the
     /// microphone left, when it came.
@@ -201,6 +231,7 @@ final class Engine: ObservableObject {
             let unplugged = (n.userInfo?[AVAudioSessionInterruptionReasonKey] as? UInt) == AVAudioSession.InterruptionReason.routeDisconnected.rawValue
             self?.audioTaken(began: began, resume: resume, unplugged: unplugged)
         }
+        late.report = { [weak self] line in self?.audioLog.note(line) }
         routes = NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
             self?.routeChanged()
         }
@@ -262,11 +293,14 @@ final class Engine: ObservableObject {
             audioLog.note("engine state=\(s.state) loading=\(s.loading) at=\(String(format: "%.2f", s.position))  |  " + AudioLog.session())
         }
         if s.index_version != old.index_version || s.files != old.files || s.scanning != old.scanning
-            || s.state != old.state || s.loading != old.loading || s.position != old.position
+            || s.state != old.state || s.loading != old.loading
             || s.duration != old.duration || s.undo != old.undo || s.seq != old.seq || s.row != old.row
             || s.shown != old.shown || s.playlists != old.playlists || s.playlists_ready != old.playlists_ready
             || s.selected != old.selected || s.selection != old.selection {
             status = s
+        }
+        if seen, s.position != playhead.position {
+            playhead.position = s.position
         }
         if s.shown != old.shown {
             readShown()
@@ -325,8 +359,9 @@ final class Engine: ObservableObject {
         let hit = Hit(line: Substring(String(cString: raw)))
         totems_string_free(raw)
         guard let hit, hit != current else { return }
-        (wave, loud, waveFilled, waveFailed, length) = ([], [], 0, false, 0)
-        (current, waveDone) = (hit, false)
+        strip.columns = WaveFeed.Columns()
+        length = 0
+        (current, waveDone, waveFrom) = (hit, false, 0)
         message = ""
         readArtwork()
     }
@@ -384,11 +419,22 @@ final class Engine: ObservableObject {
         var columns = [Float](repeating: 0, count: waveColumns * 2)
         var levels = [Float](repeating: 0, count: waveColumns)
         var w = TotemsWave()
-        totems_wave(core, &columns, &levels, UInt32(waveColumns), &w)
-        if Int(w.filled) != waveFilled || columns.count != wave.count || w.done != 0 {
-            (wave, loud, waveFilled) = (columns, levels, Int(w.filled))
+        if waveFrom == 0 {
+            waveFrom = CACurrentMediaTime()
         }
-        (waveDone, waveFailed) = (w.done != 0, w.failed != 0)
+        // (Asking is also what has the file read, and its true length
+        // told to the player: so in the background too.)
+        totems_wave(core, &columns, &levels, UInt32(waveColumns), &w)
+        let had = strip.columns
+        // In the background the strip gets the columns once, when all are read.
+        if seen || w.done != 0, Int(w.filled) != had.filled || columns.count != had.wave.count || w.done != 0 || (w.failed != 0) != had.failed {
+            strip.columns = WaveFeed.Columns(wave: columns, loud: levels, filled: Int(w.filled), failed: w.failed != 0)
+        }
+        waveDone = w.done != 0
+        if waveDone, waveFrom > 0 {
+            audioLog.note("wave: \(Int(w.duration.rounded())) s of sound read in \(Int(((CACurrentMediaTime() - waveFrom) * 1000).rounded())) ms")
+            waveFrom = 0
+        }
         if w.duration > 0, w.duration != length {
             length = w.duration
         }
@@ -449,13 +495,16 @@ final class Engine: ObservableObject {
     /// paused and stays so: it is not to go on from the loudspeaker.
     private func audioTaken(began: Bool, resume: Bool, unplugged: Bool) {
         if began {
-            taken = true
+            (taken, takenAt) = (true, CACurrentMediaTime())
             micSeen = false
             // A drag's seek still to come would take the audio back.
             scrubPending?.cancel()
             (scrubPending, scrubWanted) = (nil, nil)
-            tick()
-            if status.state == 1 {
+            // (Not `tick`, which tends the output: on his phone that
+            // started it again 18 ms into a dictation, before the pause.)
+            var s = TotemsStatus()
+            totems_poll(core, &s)
+            if s.state == 1 {
                 totems_toggle_pause(core)
                 if unplugged {
                     audioLog.note("paused: the output went away")
@@ -506,7 +555,9 @@ final class Engine: ObservableObject {
     private func tend(_ s: TotemsStatus) {
         guard s.state == 1, taken, !heldForOther else { return }
         let now = CACurrentMediaTime()
-        if now - tendedAt >= 1, Self.otherIsDone {
+        // An app that has just taken the audio has no microphone in the
+        // route yet (0.3 s on his phone): it is not done.
+        if now - tendedAt >= 1, now - takenAt >= 2, Self.otherIsDone {
             tendedAt = now
             startOutput()
         }
@@ -533,15 +584,17 @@ final class Engine: ObservableObject {
             return
         }
         var said = ""
+        let from = CACurrentMediaTime()
         do {
             // The others are told: one that this app interrupted may go on.
             try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         } catch {
             said = " (\(error.localizedDescription))"
         }
+        said += " in \(Int(((CACurrentMediaTime() - from) * 1000).rounded())) ms"
         // As after an interruption: taken again before the next thing played.
         taken = true
-        audioLog.note("rest: nothing plays, the audio is let go\(said)  |  " + AudioLog.session())
+        audioLog.note("rest: nothing plays, the audio is let go,\(said)  |  " + AudioLog.session())
     }
 
     /// The other app has no microphone in use and nothing of another app's plays.
@@ -616,6 +669,8 @@ final class Engine: ObservableObject {
         totems_poll(core, &s)
         if s.state == 1 {
             dropHold()
+            // The user's own: `tend` need not wait on the other app.
+            takenAt = 0
             startOutput()
         }
         tick()
@@ -896,9 +951,15 @@ final class Engine: ObservableObject {
 
     /// The app is in front, or no longer: only in front does the engine look
     /// for files and playlists that were copied in.
-    func front(_ on: Bool) {
+    func front(_ on: Bool, seen: Bool) {
         totems_front(core, on ? 1 : 0)
         inFront = on
+        late.run(seen)
+        if seen, !self.seen {
+            self.seen = true
+            tick()
+        }
+        self.seen = seen
         // Back in front with a file still held: the other app is done.
         if on, heldForOther, Self.otherIsDone {
             goOn("in front again, the microphone is free")
