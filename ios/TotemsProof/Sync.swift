@@ -263,7 +263,9 @@ final class Sync: ObservableObject {
             let room = await Task.detached {
                 (try? place.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage
             }.value
-            guard self.progress == nil else { return }
+            // Not an older request's answer (another PC was touched
+            // meanwhile): its plan under the new PC's name could be run.
+            guard mine == self.asking, self.progress == nil else { return }
             var t = TotemsSyncTodo()
             totems_sync_todo(plan.p, &t)
             let lists = plan.names(0).compactMap { line -> Offer.List? in
@@ -798,7 +800,10 @@ final class Fetcher: NSObject, URLSessionDownloadDelegate {
         let size = sizes.removeValue(forKey: task.taskIdentifier) ?? 0
         flying.removeValue(forKey: task.taskIdentifier)
         let failed = (error.map { ($0 as NSError).code != NSURLErrorCancelled } ?? false) || unready.remove(task.taskIdentifier) != nil
-        if failed, !halted, !settled.contains(task.taskIdentifier), let id = task.taskDescription, again.insert(id).inserted {
+        // (Not one that ran to its timeout: a PC that says nothing for
+        // 30 s is gone, and is not waited for twice.)
+        let silent = (error as NSError?)?.code == NSURLErrorTimedOut
+        if failed, !silent, !halted, !settled.contains(task.taskIdentifier), let id = task.taskDescription, again.insert(id).inserted {
             pending += 1
             DispatchQueue.global().asyncAfter(deadline: .now() + Self.retryAfter) { [self] in
                 queue.addOperation { [self] in

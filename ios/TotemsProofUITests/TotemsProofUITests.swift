@@ -386,14 +386,18 @@ final class TotemsProofUITests: XCTestCase {
         app.launch()
         XCTAssert(app.buttons["playback"].waitForExistence(timeout: 15))
         let until = Date().addingTimeInterval(45)
-        while !status.contains(" of 5000 files"), Date() < until {
+        // (An empty folder gets the four demo sounds: then there is no library.)
+        while !status.contains(" of 5000 files"), !status.contains(" of 4 files"), Date() < until {
             usleep(200_000)
         }
-        try XCTSkipUnless(status.contains(" of 5000 files"), "no big library in tmp/Big/Documents: \(status)")
+        try XCTSkipIf(status.contains(" of 4 files"), "no big library in tmp/Big/Documents: \(status)")
+        XCTAssert(status.contains(" of 5000 files"), "the library was not read within 45 s: \(status)")
         let list = app.scrollViews.firstMatch
+        let top = list.buttons.firstMatch.label
         for _ in 0..<6 {
             list.swipeUp(velocity: .fast)
         }
+        XCTAssertNotEqual(list.buttons.firstMatch.label, top, "six swipes moved nothing")
         type("0042")
         wait("the one file") { self.status.hasPrefix("1 of ") }
         row("0042").tap()
@@ -684,6 +688,30 @@ final class TotemsProofUITests: XCTestCase {
         wait("far down the playlist") { self.row(name).exists && place > 20 }
         XCTAssertEqual(player.file, "", "a drag played something")
         shot("45-long-playlist")
+
+        // Move Up keeps the file it moves in view: the third row on the
+        // screen, eight rows up, is still on it. (The list is read again
+        // at every move with the same file selected, which it does not
+        // otherwise follow.)
+        let seen = list.buttons.allElementsBoundByIndex.filter { $0.isHittable }
+        XCTAssertGreaterThan(seen.count, 4)
+        let moving = String(seen[2].label.prefix(12))
+        func at() -> Int { (row(moving).value as? String).flatMap { Int($0.dropFirst()) } ?? 0 }
+        let from = at()
+        XCTAssertGreaterThan(from, 9, "the list is not far down: \(names)")
+        row(moving).tap()
+        app.buttons["add"].tap()
+        let up = app.buttons["Move Up"]
+        XCTAssert(up.waitForExistence(timeout: 3))
+        for step in 1...8 {
+            wait("Move Up to be there") { up.isEnabled }
+            up.tap()
+            wait("moved up \(step)") { !self.row(moving).exists || at() == from - step }
+        }
+        closePopOut()
+        app.buttons["stop"].tap()
+        XCTAssert(row(moving).exists && row(moving).isHittable, "the moved file went out of sight: \(names)")
+        XCTAssertEqual(at(), from - 8)
     }
 
     /// Names and folders too long for a row, if a playlist "Set" of files

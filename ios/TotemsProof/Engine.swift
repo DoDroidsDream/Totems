@@ -161,6 +161,9 @@ final class Engine: ObservableObject {
     /// The rows are the last search's once more (`search(_:again:)`), not
     /// another list: nothing for the list to follow.
     private(set) var sameList = false
+    /// Until then a list read again is followed all the same: the selected
+    /// file was just moved in it (Move Up, Move Down, Undo).
+    private var followUntil = 0.0
     private let artQueue = DispatchQueue(label: "artwork", qos: .userInitiated)
     private var artAsked = 0
     private let frames = FrameLink()
@@ -528,7 +531,7 @@ final class Engine: ObservableObject {
             let rows = lines.dropFirst().compactMap(Hit.init(line:))
             DispatchQueue.main.async {
                 guard mine == self.asked else { return }
-                (self.unanswered, self.sameList) = (false, again)
+                (self.unanswered, self.sameList) = (false, again && CACurrentMediaTime() > self.followUntil)
                 if head[0] == "ok", head.count >= 5 {
                     (self.hits, self.found, self.searchMicros) = (rows, Int(head[1]) ?? 0, Int(head[2]) ?? 0)
                     (self.seq, self.missing, self.lists) = (UInt32(head[3]) ?? 0, Int(head[4]) ?? 0, Array(head[5...]))
@@ -621,16 +624,13 @@ final class Engine: ObservableObject {
     /// The phone started its audio afresh (rare: its media services had
     /// stopped). The session is then a new app's, without the category
     /// (the mute switch silences playback, and it stops in the
-    /// background), and the output of the old one is dead: the category
-    /// is set again and the output put to rest, to be started as after
-    /// any rest, at once if a file plays. (Not seen happen: no phone or
-    /// simulator did it when asked.)
+    /// background): the category is set again. The output of the old
+    /// session is the core's to open again, as after any output that
+    /// died (`Player::poll`, or the next play); it is not put to rest
+    /// here, which would keep `poll` from it. (Not seen happen.)
     private func audioReset() {
         try? AVAudioSession.sharedInstance().setCategory(.playback)
-        _ = totems_output_rest(core)
-        taken = true
-        audioLog.note("reset: the category is set again, the output is at rest", session: true)
-        sounding()
+        audioLog.note("reset: the category is set again", session: true)
     }
 
     private func letGoAgain() {
@@ -995,6 +995,7 @@ final class Engine: ObservableObject {
     }
 
     func undoRemove() {
+        followUntil = CACurrentMediaTime() + 1
         totems_playlist_undo(core)
         tick()
     }
@@ -1021,7 +1022,12 @@ final class Engine: ObservableObject {
         self.byName = byName
         settings.set(byName, forKey: "playlistByName")
         totems_playlist_order(core, byName ? 1 : 0)
-        search(query)
+        // (With a refused search typed, the last good one: `tick`.)
+        if refused, let good {
+            search(good, again: true)
+        } else {
+            search(query)
+        }
     }
 
     /// In a playlist view: take row `row` out and put it where row `to` is.
@@ -1047,6 +1053,7 @@ final class Engine: ObservableObject {
 
     /// In a playlist view: move the selected file one row up or down.
     func moveInPlaylist(up: Bool) {
+        followUntil = CACurrentMediaTime() + 1
         totems_playlist_move(core, up ? 1 : 0)
         tick()
     }

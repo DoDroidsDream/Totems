@@ -206,7 +206,8 @@ peaks in it.
   cable copy) or a playlist changes, the same search is asked again, several times a second.
   It is then asked for as many rows as the list has (`search(_:again:)`; it was 500, and a
   list scrolled past them was cut back under the finger), and the list goes to the selected
-  file only when another file is selected or another search is shown (`Engine.sameList`,
+  file only when another file is selected or another search is shown, or the selected file was just moved (Move Up,
+  Move Down, Undo) (`Engine.sameList`,
   `followed` in `ContentView`; it went back to it at every reading, as the row is unknown for
   a moment each time). The desktop's rule is `ScrollIntent`. With a search typed that the
   engine refused ("size:>"), it is the last good one that is read again, as the engine's rows
@@ -404,8 +405,7 @@ peaks in it.
   own thread, so a moment after the line's time: each word of it is asked of another process);
   it starts again past 256 KB. A line that can't be written is dropped (`write(contentsOf:)`;
   `write(_:)` stops the app, at every start on a phone that is full). When the phone starts
-  its audio afresh (`mediaServicesWereReset`) the category is set again and the output put
-  to rest, to start as after any rest; not seen happen. For faults that show only beside another app, which the simulator cannot run. Read it
+  its audio afresh (`mediaServicesWereReset`) the category is set again; not seen happen. For faults that show only beside another app, which the simulator cannot run. Read it
   off a phone with `xcrun devicectl device copy from --domain-type appDataContainer
   --domain-identifier app.totems.TotemsProof --source tmp/totems-audio.txt`.
 - **Not the desktop's, decided here (2026-12-25) and open to Liam:** Next and Previous follow
@@ -476,7 +476,8 @@ peaks in it.
     other end the sync ("Sync stopped · 2 new · the PC stopped answering") instead of every
     remaining request running to its timeout. **But a moment without Wi-Fi does not end it:** a
     file that fails is asked for once more, 3 s later (`Fetcher.retryAfter`), and only its
-    second failure counts. Before, the four requests under way failed together and were the
+    second failure counts (not one that ran to its 30 s timeout: a PC that says nothing that
+    long is gone, and is noticed as soon as before). Before, the four requests under way failed together and were the
     four. Checked through a relay that cuts the first four file requests off after 1,500 bytes
     of each answer: "Synced · 5 new"; with the code before, one file of five came and the sync
     stopped.
