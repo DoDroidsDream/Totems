@@ -1795,7 +1795,7 @@ mod tests {
         let mut h = harness(48000);
         h.shared.looping.store(true, SeqCst);
         h.tx.send(Cmd::Load { path: p, generation: 2, start: 0.0, end: None }).unwrap();
-        std::thread::sleep(Duration::from_millis(30));
+        wait_queued(&h, 2, 9600);
         let got = render_for(&mut h, 4800 * 3 + 100);
         for (i, g) in got.iter().enumerate().take(4800 * 3) {
             assert_eq!(*g, s16(src[i % 4800]), "sample {i}");
@@ -1820,7 +1820,10 @@ mod tests {
         h.shared.looping.store(true, SeqCst);
         h.shared.loop_xfade.store(true, SeqCst);
         h.tx.send(Cmd::Load { path: p, generation: 2, start: 0.0, end: None }).unwrap();
-        std::thread::sleep(Duration::from_millis(30));
+        // Not a fixed wait: on a busy machine the decoder had queued nothing
+        // after 30 ms, and sample 0 came out as silence (seen 2026-12-26).
+        // 0.2 s of it: the decoder keeps a quarter of a second ahead.
+        wait_queued(&h, 2, 9600);
         let got = render_for(&mut h, 3 * n);
         // First pass up to the fade: exact.
         for i in 0..n - x {
@@ -1925,7 +1928,7 @@ mod tests {
         let mut h = harness(48000);
         h.shared.looping.store(true, SeqCst);
         h.tx.send(Cmd::Load { path: p, generation: 2, start: 0.02, end: Some(0.05) }).unwrap();
-        std::thread::sleep(Duration::from_millis(30));
+        wait_queued(&h, 2, 1440 * 4);
         let got = render_for(&mut h, 1440 * 4);
         // The first 5 ms fade in (a range starts mid-file, like a seek);
         // the joins don't.
@@ -1961,7 +1964,7 @@ mod tests {
         let mut h = harness(48000);
         h.shared.looping.store(true, SeqCst);
         h.tx.send(Cmd::Load { path: p, generation: 2, start: 0.0, end: None }).unwrap();
-        std::thread::sleep(Duration::from_millis(30));
+        wait_queued(&h, 2, 9600);
         render_for(&mut h, 4800 * 2);
         h.shared.looping.store(false, SeqCst);
         // Up to 0.25 s is already queued (2.5 passes here), then the last.
