@@ -234,8 +234,17 @@ peaks in it.
     Allow, the server found by Bonjour, paired by code (so the Keychain and `Authorization`
     through `URLSession` work), five files of 81,655,718 bytes fetched, and the server was told
     new 5, removed 0, failed 0, all within 6 s of pairing.
+  - **Its first sync against the desktop app on Windows** (2026-12-26; `ffc0f20` on the phone,
+    the PC's build of `79c0af9`, the PC's network Public in Windows with the firewall answered
+    for it). The phone was still paired with the stand-in, so the PC was taken from the list
+    under it and its code typed: accepted at the first try. Then one sync with every playlist
+    ticked on the PC. The PC's settings hold the phone's end report, 15 files of 542,366,313
+    bytes, 80 s after the phone's first connection, and Liam played a synced track ("Yeah I
+    managed to play back a track", to the PC's session). Not read off the phone: how many of
+    the stand-in's five files it removed. From the Mac only Bonjour was checked (the PC's
+    name, port, `v=1`, id): the Mac's shell is kept off the local network by macOS.
   - Not checked: the local-network question refused, whether the screen stays on through a long
-    sync, a sync from the real Windows server, more files than a handful, a full disk, a name
+    sync, a later sync with the real PC that has something to remove or replace, more files than fifteen, a full disk, a name
     that differs by case alone (the simulator's file system ignores case, the phone's doesn't).
     An app signed by a free team stops opening after 7 days and is installed again by cable.
   - **Seen once, cause not found (2026-12-26):** in 1 of 13 runs of the sync UI test in the
