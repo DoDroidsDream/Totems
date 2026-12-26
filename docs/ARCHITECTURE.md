@@ -277,8 +277,29 @@ peaks in it.
   works"): three dictations over a playing track, each paused within 5 ms of the interruption
   and going on 0.07 to 0.11 s after it ended, at the same position.** The fade before the
   interruption and the 0.4 to 0.5 s until the other app's microphone is in the route are the
-  system's: nothing tells the app before its audio is stopped. Not checked: a call, Siri, an
-  interruption that is not given back.
+  system's: nothing tells the app before its audio is stopped. Not checked: a call, Siri.
+  **The system's word does not always come** [Liam, 2026-12-26, a recording and his phone's
+  log: playback "will completely stop if I'm turning dictation on and off ... When I click on
+  the waveform ... it'll play a tiny click and then still won't restart"]: after 4 of 9
+  dictations in that log the microphone left the route and no "interruption ended" followed
+  (after the other 5 it came 0.41 to 0.67 s later), so the file stayed paused, and a touch on
+  the waveform only moved it. A held file now also goes on (`goOn`) 1 s (`heldWait`) after a
+  route change that leaves no microphone in the route and no other app's audio playing, if
+  the word has not come by then; when the app comes to the front in that state; and at a touch
+  on the waveform or a seek from the lock screen. A background task is held from the pause
+  until then, so that the phone lets the app see the route change. If the output will not
+  start (`wake: output NOT started` in the log), the file stays held for the next of these.
+  **Not seen on a phone yet**: the simulator has no other app to take the audio.
+  **Dictation starts slower beside any app that holds the audio**, measured frame by frame in
+  his two recordings against the log: the keyboard's "Starting..." appears within 0.03 s of
+  our "interruption began", and "Listening..." 1.07 to 1.30 s after it while Totems played
+  (4 times) and 1.03 and 1.17 s with Totems open and silent since its launch; with Totems in
+  the background and its session no longer in use (no interruption reached it), 0.20 to
+  0.23 s (3 times). Of the 1.1 s, the pause here is under 10 ms and the microphone is in the
+  route 0.33 to 0.38 s after the interruption; the rest is the other app starting its
+  capture again. My reading, not checked: that app keeps its capture warm, and any player
+  that takes the audio (ours does at launch and whenever it plays) makes its next start a
+  cold one. Not compared with another music app.
 - **`tmp/totems-audio.txt`** (`AudioLog.swift`): a line for each thing the audio session reports
   (interruptions, route changes with their reason and the ports by kind, never by name, a reset)
   and for each change of the engine's state, with the session as it stood; it starts again past
