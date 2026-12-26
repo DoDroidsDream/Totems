@@ -120,7 +120,11 @@ peaks in it.
   last 24 points; the folder under it fades at the right too, never at the left. `≡` › File
   Path, ticked at first and kept between runs: unticked, a row is its name alone, in line with
   its number, and 36 points high instead of 44 (his figure, after 28 and 32);
-  the waveform strip (from screen edge to screen edge [Liam, 2026-12-26]; a touch seeks, a drag
+  the waveform strip (from screen edge to screen edge [Liam, 2026-12-26]; the playhead's crown is
+  a small orange play mark, 5.4 points, with its back on the line [Liam, 2026-12-26: the
+  desktop's 6-point square, kept whole inside the strip, stood beside the line at a file's
+  start and end, "gets pushed"; the mark never leaves the line and runs out over the right
+  edge in the last 5 points]; a touch seeks, a drag
   scrubs, and a file that ends under the finger waits for it to lift; [Liam, 2026-12-26] its top edge is dragged to make it taller or
   shorter, as on the desktop: 32 to 400 points, never so tall that the list has fewer than
   three rows, kept between runs; the edge takes a finger 24 points high and draws nothing); previous / play or pause / stop / next, and right of Next [Liam, 2026-12-26] a key for Loop

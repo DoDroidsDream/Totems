@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// The waveform strip, as on the desktop: the whole file, blue turning grey
-/// as it plays, a white playhead with an orange crown. A touch seeks, and a
+/// as it plays, a white playhead with an orange play mark for a crown. A touch seeks, and a
 /// drag scrubs. [Liam, 2026-12-26] From border to border: no margin at the
 /// sides.
 struct WaveStrip: View {
@@ -68,12 +68,21 @@ struct WaveStrip: View {
         if let playX, s.state != 3, s.loading == 0 {
             let x = (playX * scale).rounded() / scale
             context.fill(Path(CGRect(x: x, y: 0, width: px, height: size.height)), with: .color(Pal.playhead))
-            // The crown, flush under the strip's top line, whole inside the strip.
-            let half: CGFloat = 3
-            let cx = min(max(x, half + px), size.width - half - px)
-            let crown = CGRect(x: cx - half, y: 0, width: half * 2, height: half * 2)
-            context.fill(Path(crown.insetBy(dx: -px, dy: 0).union(CGRect(x: cx - half - px, y: 0, width: half * 2 + px * 2, height: half * 2 + px))), with: .color(Pal.line))
-            context.fill(Path(crown), with: .color(Pal.crown))
+            // The crown, flush under the strip's top line. [Liam, 2026-12-26]
+            // A small play mark, a tenth smaller than the square it was
+            // (6 points), with its back on the playhead: it never leaves
+            // the line. The square was kept whole inside the strip, so at
+            // the file's start and end it stood beside the line ("gets
+            // pushed"); the mark runs out over the strip's right edge
+            // instead, in the last 5 points.
+            let side: CGFloat = 5.4
+            var crown = Path()
+            crown.move(to: CGPoint(x: x, y: 0))
+            crown.addLine(to: CGPoint(x: x + side, y: side / 2))
+            crown.addLine(to: CGPoint(x: x, y: side))
+            crown.closeSubpath()
+            context.stroke(crown, with: .color(Pal.line), style: StrokeStyle(lineWidth: 2 * px, lineJoin: .miter))
+            context.fill(crown, with: .color(Pal.crown))
         }
     }
 }
