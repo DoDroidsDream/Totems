@@ -174,7 +174,7 @@ peaks in it.
   phone] It was a column of its own three times, each "too wide" (26 points, 28, then 20 with a
   line); what he approved is the desktop's gutter. With so small a `#` in the header, `Name` is
   touched again to go back to it. In the playlist's own order, with nothing
-  ticked, a row that is pressed (0.4 s) is lifted and follows the finger: the rows between its
+  ticked, a row that is pressed (0.3 s; 0.4 s was "very slightly too long") is lifted and follows the finger: the rows between its
   place and the finger stand aside by one, and it goes where it is let go
   (`totems_playlist_move_to`: taken out and put in where that row is, saved as every playlist
   edit is; refused across two playlists, as Move Up is). Let go where it was (within 8 points) it
@@ -188,6 +188,10 @@ peaks in it.
     and `Engine.move` puts its own rows in the new order in the same turn. Measured in a
     recording of the simulator's screen (`testPlaylistOrder`, each frame's four rows read back):
     before, one frame of the old order at a drop; after, none at any of three drops.
+  - **A drop shows where.** [Liam, 2026-12-26] The row put down "should very, very, very subtly
+    flash blue": Totems' blue at 16 % over it, between the two lines, fading evenly to nothing
+    in 0.8 s (`Landed`). Measured the same way: the row is 45,61,73 in the first frame after a
+    drop and the list's 43,43,43 again about 0.75 s later, at each of three drops.
   - The press is UIKit's `UILongPressGestureRecognizer` on the rows as a whole
     (`UIGestureRecognizerRepresentable`, so the app needs iOS 18, was 17): a SwiftUI
     `DragGesture` on the rows, in a sequence after the long press or beside the other gestures

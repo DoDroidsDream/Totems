@@ -7,6 +7,9 @@ struct ContentView: View {
     @StateObject private var reorder = Reorder()
     /// When a row was last put somewhere else.
     @State private var moved = Date.distantPast
+    /// The row last put somewhere else, and which move that was: it shows
+    /// where it went.
+    @State private var landed: (row: Int, move: Int)?
     @State private var query = ""
     @FocusState private var focus: Field?
     /// The pop-out that is open.
@@ -287,6 +290,11 @@ struct ContentView: View {
             case .some(let to) where to != row:
                 moved = Date()
                 engine.move(row: row, to: to)
+                let move = (landed?.move ?? 0) + 1
+                landed = (to, move)
+                DispatchQueue.main.asyncAfter(deadline: .now() + Landed.time + 0.2) {
+                    if landed?.move == move { landed = nil }
+                }
             case .some: break
             case .none: engine.tick(row: row)
             }
@@ -425,6 +433,11 @@ struct ContentView: View {
                 .padding(.horizontal, namePad)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
                 .background((engine.ticking ? ticked : current) || lifted ? Pal.sel : Pal.listBg)
+                .overlay {
+                    if let landed, landed.row == i, !lifted {
+                        Landed().id(landed.move)
+                    }
+                }
                 Pal.frame.frame(width: wavePad)
             }
             .frame(height: rowHeight)
@@ -789,5 +802,23 @@ struct ContentView: View {
     private var probe: String {
         let s = engine.status
         return String(format: "%d %.2f %.2f %@", Int(s.state), s.state == 0 ? 0 : s.position, engine.length, engine.current?.name ?? "")
+    }
+}
+
+/// [Liam, 2026-12-26] Over a row that was just put somewhere else in its
+/// playlist, so that the eye finds where it went: a faint blue, there at
+/// once and gone within the second ("very, very, very subtly").
+private struct Landed: View {
+    static let most = 0.16
+    static let time = 0.8
+    @State private var on = true
+
+    var body: some View {
+        Pal.accent
+            .opacity(on ? Self.most : 0)
+            .allowsHitTesting(false)
+            .onAppear {
+                withAnimation(.linear(duration: Self.time)) { on = false }
+            }
     }
 }
