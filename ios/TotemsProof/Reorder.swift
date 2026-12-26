@@ -14,7 +14,7 @@ struct RowsPress: UIGestureRecognizerRepresentable {
 
     func makeUIGestureRecognizer(context: Context) -> UILongPressGestureRecognizer {
         let press = UILongPressGestureRecognizer()
-        press.minimumPressDuration = 0.3
+        press.minimumPressDuration = 0.25
         return press
     }
 

@@ -174,7 +174,7 @@ peaks in it.
   phone] It was a column of its own three times, each "too wide" (26 points, 28, then 20 with a
   line); what he approved is the desktop's gutter. With so small a `#` in the header, `Name` is
   touched again to go back to it. In the playlist's own order, with nothing
-  ticked, a row that is pressed (0.3 s; 0.4 s was "very slightly too long") is lifted and follows the finger: the rows between its
+  ticked, a row that is pressed (0.25 s; 0.4 s was "very slightly too long", then 0.3 s) is lifted and follows the finger: the rows between its
   place and the finger stand aside by one, and it goes where it is let go
   (`totems_playlist_move_to`: taken out and put in where that row is, saved as every playlist
   edit is; refused across two playlists, as Move Up is). Let go where it was (within 8 points) it
