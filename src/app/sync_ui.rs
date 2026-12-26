@@ -319,11 +319,13 @@ mod tests {
     use crate::sync::server::{Last, Phone, Sending};
     use std::io::{Read, Write};
 
-    /// One request to the app's server, as a phone sends it: the status and
-    /// the body.
+    /// One request to the app's server, sealed as a phone's is: the status
+    /// and the body.
     fn ask(addr: std::net::SocketAddr, method: &str, path: &str, token: &str, body: &str) -> (u16, String) {
         let mut stream = std::net::TcpStream::connect(addr).unwrap();
-        write!(stream, "{method} {path} HTTP/1.1\r\nHost: pc\r\nConnection: close\r\nX-Totems-Token: {token}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        let nonce = totems_core::sync::random_hex(16).unwrap();
+        let mac = totems_core::sync::key::request(token, method, addr.ip(), path, &nonce, body.as_bytes());
+        write!(stream, "{method} {path} HTTP/1.1\r\nHost: pc\r\nConnection: close\r\nX-Totems-Auth: {nonce} {mac}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
         let mut all = String::new();
         let _ = stream.read_to_string(&mut all);
         let (head, body) = all.split_once("\r\n\r\n").expect("an answer");
@@ -489,7 +491,7 @@ mod tests {
         r.frames_until(|a| a.sync.server.is_some());
         let addr = r.app.sync.server.as_ref().unwrap().addr();
         assert_eq!(ask(addr, "GET", "/v1/manifest", &token, "").0, 200);
-        assert_eq!(ask(addr, "GET", "/v1/manifest", "someone else", "").0, 401);
+        assert_eq!(ask(addr, "GET", "/v1/manifest", "someone else", "").0, 403);
         assert_eq!(r.app.cfg.sync_id, id, "the same PC to its phones");
     }
 
@@ -522,7 +524,7 @@ mod tests {
         // The × beside the phone: its next request is refused, and the settings forget it.
         r.app.sync.server.as_ref().unwrap().forget(&token);
         r.frames_until(|a| a.cfg.sync_phones.is_empty());
-        assert_eq!(ask(addr, "GET", "/v1/manifest", &token, "").0, 401);
+        assert_eq!(ask(addr, "GET", "/v1/manifest", &token, "").0, 403);
     }
 
     #[test]

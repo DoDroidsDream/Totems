@@ -5,7 +5,8 @@
 use super::manifest::{Manifest, Served};
 use super::phone::tests::Phone as Handset;
 use super::phone::{Done, Kept, Sync, Todo};
-use super::server::{Last, Options, Sending, Server};
+use super::server::{Last, Options, Phone, Sending, Server};
+use super::{key, random_hex};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -54,6 +55,27 @@ fn ask(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, &str)], bod
     Reply { status, headers, body: all[start..].to_vec() }
 }
 
+/// The same as a paired phone asks: sealed with its token, and the answer is
+/// proven to be the PC's.
+fn sealed(addr: SocketAddr, token: &str, method: &str, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Reply {
+    let nonce = random_hex(16).unwrap();
+    let seal = format!("{nonce} {}", key::request(token, method, addr.ip(), path, &nonce, body));
+    let reply = ask(addr, method, path, &[&[("X-Totems-Auth", seal.as_str())][..], headers].concat(), body);
+    // A file's bytes aren't covered, and don't say they are.
+    let file = path.starts_with("/v1/file/") && matches!(reply.status, 200 | 206);
+    let proof = if file { String::new() } else { key::answer(token, &nonce, reply.status, &reply.body) };
+    assert_eq!(reply.header("x-totems-proof"), proof, "{method} {path}: {}", reply.status);
+    reply
+}
+
+/// Turned away as a phone the PC doesn't know: 403, and nothing proven.
+fn refused(addr: SocketAddr, token: &str) -> bool {
+    let nonce = random_hex(16).unwrap();
+    let seal = format!("{nonce} {}", key::request(token, "GET", addr.ip(), "/v1/manifest", &nonce, b""));
+    let reply = ask(addr, "GET", "/v1/manifest", &[("X-Totems-Auth", &seal)], b"");
+    (reply.status, reply.body.len(), reply.header("x-totems-proof")) == (403, 0, "")
+}
+
 /// A PC for a test: its files in the temp folder and a server on this machine.
 struct Pc {
     dir: PathBuf,
@@ -63,13 +85,23 @@ struct Pc {
 
 impl Pc {
     fn new(test: &str) -> Pc {
+        Pc::with(test, Vec::new())
+    }
+
+    /// With `phones` in its settings from the start.
+    fn with(test: &str, phones: Vec<Phone>) -> Pc {
+        Pc::at("127.0.0.1:0", test, phones)
+    }
+
+    /// Listening at `addr`.
+    fn at(addr: &str, test: &str, phones: Vec<Phone>) -> Pc {
         crate::indexer::sweep_test_temp();
         let dir = std::env::temp_dir().join(format!("totems-sync-pc-{test}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let paints = Arc::new(AtomicUsize::new(0));
         let counter = paints.clone();
-        let options = Options { name: "STUDIO-PC".into(), id: "install-1".into(), addr: "127.0.0.1:0".parse().unwrap(), phones: Vec::new(), repaint: Arc::new(move || _ = counter.fetch_add(1, Relaxed)) };
+        let options = Options { name: "STUDIO-PC".into(), id: "install-1".into(), addr: addr.parse().unwrap(), phones, repaint: Arc::new(move || _ = counter.fetch_add(1, Relaxed)) };
         Pc { dir, server: Server::start(options).unwrap(), paints }
     }
 
@@ -116,10 +148,8 @@ fn noise(len: usize, seed: u8) -> Vec<u8> {
 /// A whole sync over the socket, every file in two pieces: a download that
 /// broke off and carried on.
 fn sync(pc: &Pc, token: &str, phone: &Handset) -> (Todo, Done) {
-    let bearer = format!("Bearer {token}");
-    let auth = [("Authorization", bearer.as_str())];
-    let post = |json: String| assert_eq!(ask(pc.addr(), "POST", "/v1/report", &auth, json.as_bytes()).status, 204);
-    let m = ask(pc.addr(), "GET", "/v1/manifest", &auth, b"");
+    let post = |json: String| assert_eq!(sealed(pc.addr(), token, "POST", "/v1/report", &[], json.as_bytes()).status, 204);
+    let m = sealed(pc.addr(), token, "GET", "/v1/manifest", &[], b"");
     assert_eq!((m.status, m.header("content-type")), (200, "application/json"));
     let mut sync = Sync::plan(&m.body, &phone.root, &phone.kept).unwrap();
     post(format!(r#"{{"state":"start","files":{},"bytes":{}}}"#, sync.todo.fetch.len(), sync.todo.fetch_bytes));
@@ -127,8 +157,8 @@ fn sync(pc: &Pc, token: &str, phone: &Handset) -> (Todo, Done) {
     for f in sync.todo.fetch.clone() {
         let path = format!("/v1/file/{}", f.id);
         let half = f.size / 2;
-        let first = ask(pc.addr(), "GET", &path, &[auth[0], ("Range", &format!("bytes=0-{}", half.saturating_sub(1)))], b"");
-        let rest = ask(pc.addr(), "GET", &path, &[auth[0], ("Range", &format!("bytes={half}-")), ("If-Range", first.header("etag"))], b"");
+        let first = sealed(pc.addr(), token, "GET", &path, &[("Range", &format!("bytes=0-{}", half.saturating_sub(1)))], b"");
+        let rest = sealed(pc.addr(), token, "GET", &path, &[("Range", &format!("bytes={half}-")), ("If-Range", first.header("etag"))], b"");
         let bytes = if f.size < 2 { rest.body } else { [first.body, rest.body].concat() };
         let tmp = phone.dir.join("tmp").join(&f.id);
         std::fs::write(&tmp, bytes).unwrap();
@@ -148,13 +178,11 @@ fn a_pc_that_does_not_know_its_playlists_gives_no_manifest() {
     let pc = Pc::new("unknown");
     pc.put("F/a.wav", &noise(1000, 1));
     let token = pc.pair("iPhone", "d1");
-    let bearer = format!("Bearer {token}");
-    let auth = [("Authorization", bearer.as_str())];
-    let get = |path: &str| ask(pc.addr(), "GET", path, &auth, b"");
+    let get = |path: &str| sealed(pc.addr(), &token, "GET", path, &[], b"");
     // From the start: paired, and still told to ask again.
     let m = get("/v1/manifest");
     assert_eq!((m.status, m.header("retry-after"), m.body.len()), (503, "2", 0));
-    assert_eq!(get("/v1/hello").status, 200);
+    assert_eq!(ask(pc.addr(), "GET", "/v1/hello", &[], b"").status, 200);
     // Known: served. The phone has the file.
     pc.server.set_lists(vec![pc.list("Mix", &["F/a.wav"])]);
     let phone = Handset::new("unknown");
@@ -170,7 +198,7 @@ fn a_pc_that_does_not_know_its_playlists_gives_no_manifest() {
     assert_eq!(get(&format!("/v1/file/{id}")).status, 503);
     assert!(phone.has("F/a.wav"));
     // A phone that reports a finished sync meanwhile is still answered.
-    assert_eq!(ask(pc.addr(), "POST", "/v1/report", &auth, br#"{"state":"done","new":0,"removed":0,"failed":0}"#).status, 204);
+    assert_eq!(sealed(pc.addr(), &token, "POST", "/v1/report", &[], br#"{"state":"done","new":0,"removed":0,"failed":0}"#).status, 204);
     // An empty list that is known is an empty manifest: nothing is ticked.
     pc.server.set_lists(vec![]);
     let m = get("/v1/manifest");
@@ -191,8 +219,8 @@ fn a_phone_pairs_syncs_and_then_follows_the_pc() {
     // Anyone may ask who is there; nothing else comes without pairing.
     let hello = ask(pc.addr(), "GET", "/v1/hello", &[], b"");
     assert_eq!((hello.status, String::from_utf8_lossy(&hello.body).as_ref()), (200, r#"{"v":1,"name":"STUDIO-PC","id":"install-1"}"#));
-    for (path, headers) in [("/v1/manifest", vec![]), ("/v1/manifest", vec![("Authorization", "Bearer nobody")]), ("/v1/file/0", vec![]), ("/nothing", vec![]), ("/v1/manifest", vec![("X-Totems-Token", "")])] {
-        let refused = ask(pc.addr(), "GET", path, &headers, b"");
+    for path in ["/v1/manifest", "/v1/file/0", "/nothing"] {
+        let refused = ask(pc.addr(), "GET", path, &[], b"");
         assert_eq!((refused.status, refused.headers.contains_key("www-authenticate")), (401, false), "{path}");
     }
     assert_eq!(ask(pc.addr(), "POST", "/v1/pair", &[], br#"{"code":"000000"}"#).status, 403, "no code is showing");
@@ -218,17 +246,15 @@ fn a_phone_pairs_syncs_and_then_follows_the_pc() {
     assert!(pc.paints.load(Relaxed) > 0);
 
     // Nothing changed: the phone asks with the manifest's tag and gets no body.
-    let bearer = format!("Bearer {token}");
-    let auth = [("Authorization", bearer.as_str())];
-    let m = ask(pc.addr(), "GET", "/v1/manifest", &auth, b"");
-    let again = ask(pc.addr(), "GET", "/v1/manifest", &[auth[0], ("If-None-Match", m.header("etag"))], b"");
+    let m = sealed(pc.addr(), &token, "GET", "/v1/manifest", &[], b"");
+    let again = sealed(pc.addr(), &token, "GET", "/v1/manifest", &[("If-None-Match", m.header("etag"))], b"");
     assert_eq!((again.status, again.body.len(), again.header("etag")), (304, 0, m.header("etag")));
     assert_eq!(sync(&pc, &token, &phone).0.fetch.len(), 0);
 
     // On the PC: Kicks is un-ticked, and a.wav is replaced by a shorter file.
     pc.put("F/Kicks/a.wav", &big[..1000]);
     pc.server.set_lists(vec![pc.list("Mix", &["F/Kicks/a.wav", "UNC/nas/sfx/c.wav"])]);
-    let changed = ask(pc.addr(), "GET", "/v1/manifest", &[auth[0], ("If-None-Match", m.header("etag"))], b"");
+    let changed = sealed(pc.addr(), &token, "GET", "/v1/manifest", &[("If-None-Match", m.header("etag"))], b"");
     assert_eq!(changed.status, 200, "at once: what is on offer changed");
     let (todo, done) = sync(&pc, &token, &phone);
     assert_eq!((todo.fetch.len(), todo.remove.as_slice(), todo.dropped.as_slice()), (1, &["F/Kicks/b.wav".to_string()][..], &["Kicks".to_string()][..]));
@@ -237,15 +263,137 @@ fn a_phone_pairs_syncs_and_then_follows_the_pc() {
     assert!(!phone.has("F/Kicks/b.wav") && !phone.root.join("Playlists").join("Kicks.m3u8").exists());
     assert_eq!(Kept::load(&phone.kept).files.len(), 2);
 
-    // The same token in the other header (iOS may keep Authorization to itself).
-    assert_eq!(ask(pc.addr(), "GET", "/v1/manifest", &[("X-Totems-Token", &token)], b"").status, 200);
     // Pairing the same phone again replaces its line; unpairing shuts it out.
     let second = pc.pair("iPhone", "device-1");
     assert_eq!(pc.server.phones().len(), 1);
-    assert_eq!(ask(pc.addr(), "GET", "/v1/manifest", &auth, b"").status, 401, "the old token is void");
+    assert!(refused(pc.addr(), &token), "the old token is void");
+    assert_eq!(sealed(pc.addr(), &second, "GET", "/v1/manifest", &[], b"").status, 200);
     pc.server.forget(&second);
-    assert_eq!(ask(pc.addr(), "GET", "/v1/manifest", &[("X-Totems-Token", &second)], b"").status, 401);
+    assert!(refused(pc.addr(), &second));
     assert!(pc.server.phones().is_empty());
+}
+
+/// Any machine on the network can answer in the PC's place (at its last
+/// address while it is off, or under its id, which is announced), and was
+/// sent the token by every phone that asked it: it could then have a sync
+/// remove what it liked, and fetch from the PC. Now it learns nothing it can
+/// use and proves nothing.
+#[test]
+fn a_seal_is_good_for_one_request_to_this_pc() {
+    let pc = Pc::new("seal");
+    pc.put("F/a.wav", &noise(100, 1));
+    pc.server.set_lists(vec![pc.list("Mix", &["F/a.wav"])]);
+    let token = pc.pair("iPhone", "d1");
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let report = &br#"{"state":"stopped"}"#[..];
+    // Sealed as the first line says, and sent as the second does.
+    let send = |token: &str, method: &str, to: &str, path: &str, body: &[u8], sent: (&str, &str, &str, &[u8])| {
+        let seal = format!("{} {}", sent.2, key::request(token, method, to.parse().unwrap(), path, nonce, body));
+        let r = ask(pc.addr(), sent.0, sent.1, &[("X-Totems-Auth", &seal)], sent.3);
+        (r.status, r.header("x-totems-proof") == key::answer(token, nonce, r.status, &r.body), r.headers.contains_key("x-totems-proof"))
+    };
+    let (good, bad) = ((200, true, true), (403, false, false));
+    let as_is = ("GET", "/v1/manifest", nonce, &b""[..]);
+    assert_eq!(send(&token, "GET", "127.0.0.1", "/v1/manifest", b"", as_is), good);
+    // Made for another machine, which passes it on.
+    assert_eq!(send(&token, "GET", "127.0.0.2", "/v1/manifest", b"", as_is), bad);
+    // By someone with another key, or none.
+    assert_eq!(send(&"0".repeat(64), "GET", "127.0.0.1", "/v1/manifest", b"", as_is), bad);
+    assert_eq!(send("", "GET", "127.0.0.1", "/v1/manifest", b"", as_is), bad);
+    // Changed on the way: the method, the path, the number, the body.
+    assert_eq!(send(&token, "POST", "127.0.0.1", "/v1/report", report, ("POST", "/v1/report", nonce, report)), (204, true, true));
+    assert_eq!(send(&token, "HEAD", "127.0.0.1", "/v1/manifest", b"", as_is), bad);
+    assert_eq!(send(&token, "GET", "127.0.0.1", "/v1/file/0", b"", as_is), bad);
+    assert_eq!(send(&token, "GET", "127.0.0.1", "/v1/manifest", b"", ("GET", "/v1/manifest", "1123456789abcdef0123456789abcdef", b"")), bad);
+    assert_eq!(send(&token, "POST", "127.0.0.1", "/v1/report", report, ("POST", "/v1/report", nonce, br#"{"state":"started"}"#)), bad);
+    assert_eq!(send(&token, "GET", "127.0.0.1", "/v1/manifest", b"", ("GET", "/v1/manifest", nonce, b"x")), bad);
+    // Not written as the protocol says, though the seal fits.
+    let raw = |seal: &str, more: &[(&str, &str)]| {
+        let r = ask(pc.addr(), "GET", "/v1/manifest", &[&[("X-Totems-Auth", seal)][..], more].concat(), b"");
+        (r.status, r.headers.contains_key("x-totems-proof"))
+    };
+    let mac = |nonce: &str| key::request(&token, "GET", pc.addr().ip(), "/v1/manifest", nonce, b"");
+    for odd in ["0123456789ABCDEF0123456789ABCDEF", "0123456789abcdef", "", "0123456789abcdef\n123456789abcdef", "0123456789abcdef0123456789abcdeé"] {
+        assert_eq!(raw(&format!("{odd} {}", mac(odd)), &[]), (403, false), "{odd}");
+    }
+    for odd in [&mac(nonce).to_uppercase(), &mac(nonce)[..63], &mac(nonce)[..1], ""] {
+        assert_eq!(raw(&format!("{nonce} {odd}"), &[]), (403, false), "{odd}");
+    }
+    assert_eq!(raw(&format!("{nonce} {}", mac(nonce)), &[]), (200, true));
+    // The seal alone decides, whatever comes beside it.
+    let bearer = format!("Bearer {token}");
+    for junk in ["junk", nonce, ""] {
+        assert_eq!(raw(junk, &[("Authorization", &bearer)]), (403, false), "{junk}");
+    }
+    // Every answer but a file's bytes is proven (`sealed` checks it), for its own request alone.
+    let (a, b) = (key::answer(&token, nonce, 200, b"x"), key::answer(&token, nonce, 404, b"x"));
+    assert!(a != b && a != key::answer(&token, nonce, 200, b"y") && a != key::answer(&token, &nonce.replace('0', "1"), 200, b"x"));
+    let get = |path: &str| sealed(pc.addr(), &token, "GET", path, &[], b"").status;
+    let id = Manifest::parse(&sealed(pc.addr(), &token, "GET", "/v1/manifest", &[], b"").body).unwrap().files[0].id.clone();
+    assert_eq!((get("/v1/file/0"), get("/v1/file"), get("/nothing"), get(&format!("/v1/file/{id}"))), (404, 404, 404, 200));
+    assert_eq!(sealed(pc.addr(), &token, "GET", &format!("/v1/file/{id}"), &[("Range", "bytes=5-")], b"").status, 206);
+    assert_eq!(sealed(pc.addr(), &token, "GET", &format!("/v1/file/{id}"), &[("Range", "bytes=100-")], b"").status, 416);
+    assert_eq!(sealed(pc.addr(), &token, "POST", "/v1/report", &[], b"not json").status, 400);
+    // A second phone is let in by its own key, and the first still by its.
+    let second = pc.pair("iPad", "d2");
+    for token in [&second, &token] {
+        assert_eq!(sealed(pc.addr(), token, "GET", "/v1/manifest", &[], b"").status, 200);
+    }
+    pc.server.set_unknown();
+    assert_eq!((get("/v1/manifest"), get(&format!("/v1/file/{id}"))), (503, 503));
+}
+
+/// The address in a seal is the PC's end of the connection. In the other
+/// tests both ends are 127.0.0.1, which would hide a mix-up; at home it would
+/// refuse every phone. (macOS has no second loopback address without set-up.)
+#[cfg(windows)]
+#[test]
+fn a_seal_names_the_address_that_was_dialled() {
+    let pc = Pc::at("127.0.0.2:0", "dialled", Vec::new());
+    pc.server.set_lists(vec![]);
+    let token = pc.pair("iPhone", "d1");
+    let phone = TcpStream::connect(pc.addr()).unwrap().local_addr().unwrap().ip();
+    assert_ne!(phone, pc.addr().ip(), "or this test shows nothing");
+    assert_eq!(sealed(pc.addr(), &token, "GET", "/v1/manifest", &[], b"").status, 200);
+}
+
+/// A phone whose token was lost from the settings (an empty line, half a
+/// line) is nobody's: everybody has the empty key.
+#[test]
+fn a_phone_without_a_token_lets_nobody_in() {
+    let half = "0".repeat(31);
+    let pc = Pc::with("no-token", [String::new(), half.clone()].map(|token| Phone { token, ..Default::default() }).into());
+    for token in [String::new(), half] {
+        assert!(refused(pc.addr(), &token));
+        assert_eq!(ask(pc.addr(), "GET", "/v1/manifest", &[("Authorization", &format!("Bearer {token}"))], b"").status, 401);
+    }
+}
+
+/// The phone app of before the seals still syncs: it sends the token, and
+/// its answers prove nothing. Goes when `Shared::auth` stops taking it.
+#[test]
+fn an_app_from_before_the_seals_is_served() {
+    let pc = Pc::new("bearer");
+    pc.put("F/a.wav", &noise(1000, 1));
+    pc.put("F/b.wav", &[1; 10]);
+    pc.server.set_lists(vec![pc.list("Mix", &["F/a.wav", "F/b.wav"])]);
+    let bearer = format!("Bearer {}", pc.pair("iPhone", "d1"));
+    let old = |given: &str, method: &str, path: &str, body: &[u8]| ask(pc.addr(), method, path, &[("Authorization", given)], body);
+    let m = old(&bearer, "GET", "/v1/manifest", b"");
+    assert_eq!((m.status, m.headers.contains_key("x-totems-proof")), (200, false));
+    // A whole sync, which the window follows as it does a sealed one.
+    assert_eq!(old(&bearer, "POST", "/v1/report", br#"{"state":"start","files":2,"bytes":1010}"#).status, 204);
+    for f in Manifest::parse(&m.body).unwrap().files {
+        let got = old(&bearer, "GET", &format!("/v1/file/{}", f.id), b"");
+        assert_eq!((got.status, got.body.len() as u64), (200, f.size));
+    }
+    assert_eq!(pc.server.status().phones[0].sending, Some(Sending { files: 2, of_files: 2, bytes: 1010, of_bytes: 1010 }));
+    assert_eq!(old(&bearer, "POST", "/v1/report", br#"{"state":"done","new":2,"removed":0,"failed":0}"#).status, 204);
+    assert_eq!(pc.server.status().phones[0].last, Some(Last { new: 2, removed: 0, failed: 0 }));
+    for unknown in ["Bearer nobody", "Bearer ", "Bearer", "Basic x", "", &bearer[..bearer.len() - 1]] {
+        let r = old(unknown, "GET", "/v1/manifest", b"");
+        assert_eq!((r.status, r.headers.contains_key("www-authenticate")), (401, false), "{unknown}");
+    }
 }
 
 #[test]
@@ -256,17 +404,15 @@ fn a_file_is_sent_whole_or_in_the_piece_asked_for() {
     pc.put("F/b.wav", &[5; 9]);
     pc.server.set_lists(vec![pc.list("Mix", &["F/a.wav", "F/b.wav"])]);
     let token = pc.pair("iPhone", "");
-    let bearer = format!("Bearer {token}");
-    let auth = ("Authorization", bearer.as_str());
-    let m = Manifest::parse(&ask(pc.addr(), "GET", "/v1/manifest", &[auth], b"").body).unwrap();
+    let m = Manifest::parse(&sealed(pc.addr(), &token, "GET", "/v1/manifest", &[], b"").body).unwrap();
     let (a, b) = (format!("/v1/file/{}", m.files[0].id), format!("/v1/file/{}", m.files[1].id));
-    let get = |path: &str, more: &[(&str, &str)]| ask(pc.addr(), "GET", path, &[&[auth][..], more].concat(), b"");
+    let get = |path: &str, headers: &[(&str, &str)]| sealed(pc.addr(), &token, "GET", path, headers, b"");
 
     let whole = get(&a, &[]);
     let tag = whole.header("etag").to_string();
     assert_eq!((whole.status, whole.header("content-length"), whole.header("accept-ranges"), whole.body == bytes), (200, "1000", "bytes", true));
     assert_eq!(tag, format!("\"1000-{}\"", m.files[0].mtime), "the tag is the file's size and date");
-    let head = ask(pc.addr(), "HEAD", &a, &[auth], b"");
+    let head = sealed(pc.addr(), &token, "HEAD", &a, &[], b"");
     assert_eq!((head.status, head.header("content-length"), head.body.len()), (200, "1000", 0));
 
     let piece = get(&a, &[("Range", "bytes=100-199")]);
@@ -297,7 +443,6 @@ fn a_file_is_sent_whole_or_in_the_piece_asked_for() {
         let _ = stream.read_to_end(&mut all);
         assert!(matches!(head_of(&all).0, 400 | 411 | 413), "{}", String::from_utf8_lossy(junk));
     }
-    assert_eq!(ask(pc.addr(), "POST", "/v1/report", &[auth], b"not json").status, 400);
     assert_eq!(ask(pc.addr(), "GET", "/v1/hello", &[], b"").status, 200);
 }
 
@@ -307,11 +452,12 @@ fn one_connection_carries_request_after_request() {
     pc.put("F/a.wav", &noise(300_000, 1));
     pc.server.set_lists(vec![pc.list("Mix", &["F/a.wav"])]);
     let token = pc.pair("iPhone", "");
-    let auth = ("X-Totems-Token", token.as_str());
     let mut stream = TcpStream::connect(pc.addr()).unwrap();
     // The answer's head, then exactly as many bytes as it says.
     let mut exchange = |method: &str, path: &str| {
-        stream.write_all(&request(method, path, &[auth], b"", false)).unwrap();
+        let nonce = random_hex(16).unwrap();
+        let seal = format!("{nonce} {}", key::request(&token, method, pc.addr().ip(), path, &nonce, b""));
+        stream.write_all(&request(method, path, &[("X-Totems-Auth", &seal)], b"", false)).unwrap();
         let mut all = Vec::new();
         while !all.windows(4).any(|w| w == b"\r\n\r\n") {
             let mut one = [0u8; 1];
@@ -368,17 +514,16 @@ fn the_window_sees_a_sync_run() {
     pc.put("F/b.wav", &[1; 10]);
     pc.server.set_lists(vec![pc.list("Mix", &["F/a.wav", "F/b.wav"])]);
     let token = pc.pair("iPhone", "");
-    let bearer = format!("Bearer {token}");
-    let auth = ("Authorization", bearer.as_str());
-    let m = Manifest::parse(&ask(pc.addr(), "GET", "/v1/manifest", &[auth], b"").body).unwrap();
+    let m = Manifest::parse(&sealed(pc.addr(), &token, "GET", "/v1/manifest", &[], b"").body).unwrap();
+    let report = |json: &[u8]| sealed(pc.addr(), &token, "POST", "/v1/report", &[], json).status;
     let sending = || pc.server.status().phones[0].sending;
-    let file = |i: usize, range: &str| assert!(matches!(ask(pc.addr(), "GET", &format!("/v1/file/{}", m.files[i].id), &[auth, ("Range", range)], b"").status, 200 | 206));
+    let file = |i: usize, range: &str| assert!(matches!(sealed(pc.addr(), &token, "GET", &format!("/v1/file/{}", m.files[i].id), &[("Range", range)], b"").status, 200 | 206));
 
     // Before the phone says it has begun, a fetched file is no sync.
     file(1, "bytes=0-");
     assert_eq!(sending(), None);
     let paints = pc.paints.load(Relaxed);
-    assert_eq!(ask(pc.addr(), "POST", "/v1/report", &[auth], br#"{"state":"start","files":2,"bytes":1010}"#).status, 204);
+    assert_eq!(report(br#"{"state":"start","files":2,"bytes":1010}"#), 204);
     assert_eq!(sending(), Some(Sending { files: 0, of_files: 2, bytes: 0, of_bytes: 1010 }));
     file(0, "bytes=0-499");
     assert_eq!(sending(), Some(Sending { files: 0, of_files: 2, bytes: 500, of_bytes: 1010 }), "a piece is bytes, not yet a file");
@@ -387,12 +532,12 @@ fn the_window_sees_a_sync_run() {
     assert_eq!(sending(), Some(Sending { files: 2, of_files: 2, bytes: 1010, of_bytes: 1010 }));
     assert!(pc.paints.load(Relaxed) > paints, "and the window was told");
     // A look at a file's head is not a file sent.
-    assert_eq!(ask(pc.addr(), "HEAD", &format!("/v1/file/{}", m.files[0].id), &[auth], b"").status, 200);
+    assert_eq!(sealed(pc.addr(), &token, "HEAD", &format!("/v1/file/{}", m.files[0].id), &[], b"").status, 200);
     assert_eq!(sending().unwrap().files, 2);
-    assert_eq!(ask(pc.addr(), "POST", "/v1/report", &[auth], br#"{"state":"stopped"}"#).status, 204);
+    assert_eq!(report(br#"{"state":"stopped"}"#), 204);
     assert_eq!(sending(), None);
     assert_eq!(pc.server.status().phones[0].phone.synced, 0, "stopped is not synced");
-    assert_eq!(ask(pc.addr(), "POST", "/v1/report", &[auth], br#"{"state":"dancing"}"#).status, 400);
+    assert_eq!(report(br#"{"state":"dancing"}"#), 400);
 }
 
 #[test]

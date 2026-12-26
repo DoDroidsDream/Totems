@@ -5,6 +5,7 @@
 //! - `manifest`: what is on offer, as both sides read it.
 //! - `server`: the PC's side. Read-only: a phone can fetch what the manifest
 //!   lists and nothing else.
+//! - `key`: how the two show each other that they are paired.
 //! - `phone`: the phone's side, all but the transport: what to remove and
 //!   fetch, where a fetched file goes, the playlists, and the list of what
 //!   sync itself wrote (only that is ever removed).
@@ -14,6 +15,7 @@
 //! `docs/ARCHITECTURE.md`.
 
 mod http;
+pub mod key;
 pub mod manifest;
 pub mod phone;
 pub mod server;

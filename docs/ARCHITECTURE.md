@@ -36,7 +36,7 @@ switches the feature on as a dev-dependency only, so the shipped build never has
 | `core/src/workers.rs` | Background header probes (Length column) and waveform peak computation |
 | `core/src/region.rs` | Export a waveform selection to WAV; cleanup of exported files |
 | `core/src/export.rs` | File › Export for Phone: where each file goes in the export folder (`mirror`), counting (`plan`), copying and writing the playlists (`run`), each on an `export` thread. See "Export for Phone" |
-| `core/src/sync/` | Phone Sync, both ends but the phone's transport: `manifest.rs` (what is on offer, as JSON), `server.rs` (the PC's read-only server, pairing, tokens), `http.rs` (as much HTTP/1.1 as that needs), `phone.rs` (what a phone removes, fetches and writes; the list of what sync wrote), `round_trip_tests.rs`. See "Phone Sync" |
+| `core/src/sync/` | Phone Sync, both ends but the phone's transport: `manifest.rs` (what is on offer, as JSON), `server.rs` (the PC's read-only server, pairing, tokens), `http.rs` (as much HTTP/1.1 as that needs), `key.rs` (how the two prove to each other that they are paired), `phone.rs` (what a phone removes, fetches and writes; the list of what sync wrote), `round_trip_tests.rs`. See "Phone Sync" |
 | `core/src/playlist.rs` | Playlists: `.m3u8` files in one folder, parsed and written; the `playlists` I/O thread. Also which row plays when a file ends (`next_row`, `shuffled_row`) and a playlist's search (`playlist_query`): the desktop and the phone share them |
 | `core/src/selection.rs` | Several selected rows as sorted ranges (`Multi`), kept across new results; the text Ctrl+C copies |
 | `core/src/tap.rs` | The spectrum analyser's tap: the ring the audio callback copies its output into while the analyser is on |
@@ -1133,9 +1133,38 @@ The protocol, version 1 (**change neither side alone**; `sync/round_trip_tests.r
 over a socket):
 
 - HTTP/1.1 on IPv4, port 47816 (`sync::PORT`; a free one if that is taken), connections kept
-  open. Every request but the first two carries the token: `Authorization: Bearer <token>`, or
-  `X-Totems-Token` (iOS may keep the first for itself). No token, or an unknown one: 401
-  **without** `WWW-Authenticate`, which would start iOS's own sign-in.
+  open. Every request but the first two (`hello`, `pair`) is sealed.
+- **Sealed** (`sync/key.rs`): the phone sends `X-Totems-Auth: <nonce> <mac>`. The nonce is 32
+  characters 0-9a-f, new for every request; a mac is HMAC-SHA256 as 64 characters 0-9a-f, and
+  its key is the token's 64 characters as they are. Its text is five lines, each ended by a
+  line feed, and then the body as sent:
+
+  ```
+  totems request 1
+  <METHOD>
+  <ADDRESS>
+  <PATH>
+  <nonce>
+  ```
+
+  ADDRESS is the PC's IPv4 address as the phone dialled it: no port, never a name. PATH is
+  without the query. The PC takes the address its end of the connection has, so a request made
+  for another machine is no use at the PC.
+- Every answer to a sealed request carries `X-Totems-Proof: <mac>` over `totems answer 1`, the
+  request's nonce and the status, as lines again, and then the body (nothing for 204 and 304; for
+  a HEAD, the body a GET would bring). Three carry none: a file's bytes (200 and 206 of
+  `/v1/file`), the 403 below, and the answer to a request the PC can't read at all (400, 411,
+  413, 431). **A phone uses nothing that isn't proven, and no answer makes it forget its PC.**
+- 403 without a proof: the seal is no paired phone's. 401 **without** `WWW-Authenticate` (which
+  would start iOS's own sign-in): no seal. A 401 to a seal is a Totems from before there were
+  any.
+- For example, with the token `000102…1e1f` (32 bytes), the nonce `0123456789abcdef` twice and
+  the PC at 192.168.1.20: `GET /v1/manifest` has the mac `c0239935…13cb02`, and an empty 503 the
+  proof `a8c6b9d7…7b102c2a`. All seven, whole: `key::tests::the_worked_example`.
+- The phone app of before 2026-12-27 sends the token itself (`Authorization: Bearer <token>`)
+  and is still served, without a proof. To be deleted (`Shared::auth`) once Liam's phone has the
+  new app and has synced; what isn't sealed then gets 403, since the old app forgets its PC on a
+  401.
 - `GET /v1/hello` → `{"v":1,"name":"<PC>","id":"<this copy of Totems>"}`.
 - `POST /v1/pair` `{"code":"418207","name":"iPhone","device":"<the phone's id for its app>"}` →
   `{"token":…,"name":…,"id":…}`, or 403. Pairing the same `device` again replaces its line.
@@ -1185,16 +1214,32 @@ What must stay true:
   every guess at a fresh code is as good as the last). The token is 32 random bytes from the
   system.
 - **Home networks only:** a peer whose address is not private, link-local or loopback is not
-  answered. Plain HTTP: someone on the same network who listens in can read the token and with it
-  fetch the ticked playlists' files from the PC, and nothing else from the PC. The token is
-  kept as it is in the settings: whoever can read those can read the sounds. **Not covered,
-  and not decided (2026-12-26):** the phone can't tell the PC from a machine on the same
-  network that answers in its place (at the PC's last address while the PC is off, or under
-  the PC's id, which is announced). Such a machine is sent the token, and if the user then
-  taps Sync on what it offers, the phone removes, fetches and rewrites as that machine says,
-  within what sync itself wrote. Closing it needs both ends: the PC proving that it knows the
-  token (a keyed hash over a number the phone picks) before the phone sends it or keeps a new
-  address.
+  answered. The token is kept as it is in the settings: whoever can read those can read the
+  sounds.
+- **Both sides prove that they hold the token, and neither sends it** (2026-12-27, the PC's half;
+  the phone's follows). Any machine on the network can answer in the PC's place: at its last
+  address while the PC is off, or under its id, which is announced. It was sent the token by
+  every phone that asked it, and a tap on Sync then did to the phone's synced files whatever
+  that machine said. Now it can prove nothing, so the phone takes nothing from it, and what it
+  is sent is good for that one request at that one address. The seal alone decides: one that
+  doesn't fit is refused also beside a good Bearer token. A phone in the settings whose token
+  is gone or cut (under 32 characters) is nobody's, since everybody has the empty key.
+- **What that does not cover:**
+  - Pairing: the code and the new token cross the network once as they are. Only a
+    password-authenticated exchange or TLS would change it.
+  - Listening in: names and sounds are sent as they are.
+  - A file's bytes: a machine that takes over the traffic to the PC's own address (the router)
+    can swap them at the same length, and no later sync notices. A mac after the last byte,
+    checked before `place`, would close it.
+  - A request sent again to the PC by whoever saw it: no list of nonces is kept. It reads the
+    list as it then is, or that file, or makes the window's progress wrong.
+  - `Range`, `If-Range`, `If-None-Match`, `ETag` and `Content-Range`: the phone uses none of
+    them. Before it does, they go into the answer's text (`totems answer 2`).
+  - Being kept from syncing: a machine in the way can drop answers or say 403 or 401. The
+    phone then offers to pair, but forgets nothing, and is back when the PC proves itself.
+  - A token overheard before the seals: good until that phone is paired afresh.
+  - A network that changes the PC's address on the way (port forwarding, a virtual machine
+    behind NAT): every request gets 403 there.
 - **The phone's order is remove, fetch, playlists** (`phone::Sync`: `plan`, `clear`, `place`,
   `finish`). Removing first frees the space, and on a disk that ignores case a folder the PC now
   spells another way can't take its new file with it; a file whose place changed by case alone
@@ -1237,7 +1282,8 @@ and stops the server by it (`0.0.0.0:47816`; Windows asks about the firewall the
 - **A code is good only while the window shows it.** With nobody paired the window asks for one
   by itself; otherwise Pair… does. Closing the window takes it back (`pump_sync`), and so does
   a phone that pairs.
-- × beside a phone unpairs it: its next request gets 401. The settings follow the server
+- × beside a phone unpairs it: its next request gets 403 (the app of before the seals: 401,
+  and forgets the PC). The settings follow the server
   (`Server::changed`), never the other way round while it runs.
 - What the ticks come to ("15 files  ·  518 MB") is counted by an `export` thread
   (`export::spawn_plan`), as in the export window; nothing is counted while Phone Sync is off.

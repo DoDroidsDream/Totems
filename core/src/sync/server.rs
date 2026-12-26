@@ -2,9 +2,10 @@
 //!
 //! Read-only. A paired phone can read the manifest and fetch the files it
 //! lists, by id; no request names a path. Pairing takes the six digits the
-//! PC shows at that moment; from then on the phone sends the token it got.
-//! Plain HTTP: anyone on the same network who listens in could fetch the
-//! same files, and nothing more (see "Phone Sync" in `docs/ARCHITECTURE.md`).
+//! PC shows at that moment, and gives the phone a token. From then on neither
+//! sends it: the phone seals every request with it and the PC every answer
+//! (`key`). Plain HTTP: whoever listens in can read what is sent (see "Phone
+//! Sync" in `docs/ARCHITECTURE.md`).
 //!
 //! Threads: one (`sync`) takes connections, and each connection has its own
 //! (`sync-conn`), so nothing here is on the UI thread but the short locks of
@@ -12,7 +13,7 @@
 
 use super::http::{self, Bad, Body, Request, Response};
 use super::manifest::{self, Built, Served};
-use super::{random_code, random_hex, secs};
+use super::{key, random_code, random_hex, secs};
 use crate::playlist::Playlists;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -43,8 +44,8 @@ const REPAINT_MS: u64 = 200;
 #[serde(default)]
 pub struct Phone {
     pub name: String,
-    /// What the phone sends with every request. Kept as it is: whoever can
-    /// read the settings can read the sounds too.
+    /// The key the two of them share. Kept as it is: whoever can read the
+    /// settings can read the sounds too.
     pub token: String,
     /// The phone's own id for its copy of the app: pairing it again replaces
     /// its old line.
@@ -408,6 +409,8 @@ impl Shared {
 
     /// One connection: request after request until it closes.
     fn serve(&self, mut stream: TcpStream) {
+        // The address the phone dialled.
+        let Ok(here) = stream.local_addr() else { return };
         let mut buf = Vec::new();
         while !self.stop.load(Relaxed) {
             let req = match http::read(&mut stream, &mut buf) {
@@ -419,7 +422,7 @@ impl Shared {
                 }
             };
             let head_only = req.method == "HEAD";
-            let Answer { res, token, file_end } = self.route(&req);
+            let Answer { res, token, file_end } = self.route(&req, here.ip());
             let sent = |n: u64| {
                 if let Some(token) = &token {
                     self.sent(token, n, 0);
@@ -438,7 +441,7 @@ impl Shared {
         }
     }
 
-    fn route(&self, req: &Request) -> Answer {
+    fn route(&self, req: &Request, here: IpAddr) -> Answer {
         let get = matches!(req.method.as_str(), "GET" | "HEAD");
         match req.path.as_str() {
             "/v1/hello" if get => {
@@ -448,26 +451,57 @@ impl Shared {
             "/v1/pair" if req.method == "POST" => return Answer::plain(self.pair(req)),
             _ => {}
         }
-        let Some(token) = self.auth(req) else { return Answer::plain(Response::status(401)) };
+        let Some((token, nonce)) = self.auth(req, here) else {
+            // 403 to a seal: a Totems from before there were any looks for a
+            // token, says 401, and by that a phone knows it for one.
+            return Answer::plain(Response::status(if req.header("x-totems-auth").is_some() { 403 } else { 401 }));
+        };
         let mut answer = match req.path.as_str() {
             "/v1/manifest" if get => Answer::plain(self.manifest(req)),
             "/v1/report" if req.method == "POST" => Answer::plain(self.report(req, &token)),
             path if get && path.starts_with("/v1/file/") => self.file(req, &path["/v1/file/".len()..]),
             _ => Answer::plain(Response::status(404)),
         };
+        if let Some(nonce) = nonce {
+            let body = match &answer.res.body {
+                Body::None => Some(&b""[..]),
+                Body::Bytes(b) => Some(&b[..]),
+                // Read from the disk as they go out: nothing vouches for them.
+                Body::File { .. } => None,
+            };
+            if let Some(proof) = body.map(|b| key::answer(&token, &nonce, answer.res.status, b)) {
+                answer.res = answer.res.with("X-Totems-Proof", proof);
+            }
+        }
         answer.token = Some(token);
         answer
     }
 
-    /// The paired phone a request is from: its token.
-    fn auth(&self, req: &Request) -> Option<String> {
-        let bearer = |a: &'_ str| a.split_once(' ').filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer")).map(|(_, token)| token.trim().to_string());
-        // The second header: iOS may keep `Authorization` for itself.
-        let given = req.header("authorization").and_then(bearer).or_else(|| req.header("x-totems-token").map(str::to_string))?;
+    /// The paired phone a request is from: its token, and the number its
+    /// answer is sealed with (none for the token itself).
+    fn auth(&self, req: &Request, here: IpAddr) -> Option<(String, Option<String>)> {
         let mut s = self.state.lock();
-        let entry = s.phones.iter_mut().find(|e| e.phone.token.len() >= 32 && same(e.phone.token.as_bytes(), given.as_bytes()))?;
+        // A phone without a token (damaged settings) is nobody's: an empty
+        // key is one that everybody has.
+        let mut phones = s.phones.iter_mut().filter(|e| e.phone.token.len() >= 32);
+        let (entry, nonce) = if let Some(given) = req.header("x-totems-auth") {
+            let (nonce, mac) = given.split_once(' ')?;
+            if nonce.len() != 32 || !nonce.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                return None;
+            }
+            let fits = |e: &&mut Entry| same(key::request(&e.phone.token, &req.method, here, &req.path, nonce, &req.body).as_bytes(), mac.as_bytes());
+            (phones.find(fits)?, Some(nonce.to_string()))
+        } else {
+            // The phone app of before the seals, which sends the token. To be
+            // deleted when the new one has synced (Liam has the only phone):
+            // from then on what isn't sealed gets 403, since the old app
+            // forgets its PC on a 401.
+            let (scheme, given) = req.header("authorization")?.split_once(' ')?;
+            let is = |e: &&mut Entry| scheme.eq_ignore_ascii_case("bearer") && same(e.phone.token.as_bytes(), given.trim().as_bytes());
+            (phones.find(is)?, None)
+        };
         entry.heard = Instant::now();
-        Some(entry.phone.token.clone())
+        Some((entry.phone.token.clone(), nonce))
     }
 
     fn pair(&self, req: &Request) -> Response {
@@ -581,7 +615,7 @@ impl Shared {
         // What it was offered, for "9 files · 212 MB".
         let offered = (r.state == "done").then(|| self.current(None)).flatten();
         let mut s = self.state.lock();
-        let Some(e) = s.phones.iter_mut().find(|e| e.phone.token == token) else { return Response::status(401) };
+        let Some(e) = s.phones.iter_mut().find(|e| e.phone.token == token) else { return Response::status(403) };
         match r.state.as_str() {
             "start" => e.sending = Some(Sending { of_files: r.files, of_bytes: r.bytes, ..Default::default() }),
             "done" => {

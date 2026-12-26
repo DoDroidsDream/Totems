@@ -16,6 +16,8 @@ crossbeam-channel = "0.5.17"
 dirs = "7.0.0"
 # Phone Sync: pairing codes and tokens. Already in the build (two versions of it).
 getrandom = "0.3.4"
+# Phone Sync: what a phone and the PC prove to each other. No other packages come with it.
+hmac-sha256 = "1.1"
 memchr = "2.8.3"
 notify = "8.2.2"
 parking_lot = "0.13.0"
