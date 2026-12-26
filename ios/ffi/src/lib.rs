@@ -137,6 +137,9 @@ struct Inner {
     undo: Vec<Vec<Removed>>,
     /// For the status bar: (an error, the words).
     notice: Option<(bool, String)>,
+    /// A playlist view by name instead of in the playlist's own order
+    /// (`totems_playlist_order`).
+    by_name: bool,
     /// The analyser, while its tick is on (`totems_spectrum_on`).
     spectrum: Option<totems_core::spectrum::Spectrum>,
 }
@@ -246,6 +249,7 @@ pub fn start(root: &Path) -> Totems {
         pl_gen: 0,
         undo: Vec::new(),
         notice: None,
+        by_name: false,
         spectrum: None,
     };
     inner.reload_playlists();
@@ -271,16 +275,23 @@ impl Drop for Totems {
     }
 }
 
-/// A `pl:` search shows the playlist's own order.
-fn sort_for(text: &str) -> SortKey {
-    if query::mentions_playlist(text) { SortKey::Playlist } else { SortKey::Name }
+/// A `pl:` search shows the playlist's own order, unless it is asked for
+/// by name.
+fn sort_for(text: &str, by_name: bool) -> SortKey {
+    if query::mentions_playlist(text) && !by_name { SortKey::Playlist } else { SortKey::Name }
 }
 
-/// The lines of `rows`: "<name>\t<folder>".
-fn lines(ix: &Index, rows: &[u32]) -> String {
+/// The lines of `rows`: "<name>\t<folder>", and with `places` (one for each
+/// row, 0 for none) "\t<place>" after it.
+fn lines(ix: &Index, rows: &[u32], places: &[usize]) -> String {
     let mut s = String::new();
-    for &i in rows {
+    for (n, &i) in rows.iter().enumerate() {
         s.push_str(&format!("\n{}\t{}", clean(ix.name(i as usize)), clean(ix.dir_str(i as usize))));
+        match places.get(n) {
+            Some(0) => s.push('\t'),
+            Some(place) => s.push_str(&format!("\t{place}")),
+            None => {}
+        }
     }
     s
 }
@@ -339,10 +350,13 @@ impl Totems {
     /// `limit` rows. The player isn't held up meanwhile.
     pub fn search(&self, text: &str, limit: usize) -> Result<String, String> {
         let ix = self.indexer.index().ok_or("No index yet")?;
-        let pls = self.lock().pls.clone();
+        let (pls, by_name) = {
+            let g = self.lock();
+            (g.pls.clone(), g.by_name)
+        };
         let t = Instant::now();
         let q = Query::parse(text, &Options::default())?;
-        let found = query::search_in(&ix, &q, sort_for(text), true, &pls);
+        let found = query::search_in(&ix, &q, sort_for(text, by_name), true, &pls);
         let took = t.elapsed();
         let mut g = self.lock();
         g.found(text, ix.clone(), found);
@@ -351,7 +365,8 @@ impl Totems {
             s.push('\t');
             s.push_str(&clean(l));
         }
-        s.push_str(&lines(&ix, &g.rows[..g.rows.len().min(limit)]));
+        let to = g.rows.len().min(limit);
+        s.push_str(&lines(&ix, &g.rows[..to], &g.places(0, to)));
         Ok(s)
     }
 
@@ -361,7 +376,8 @@ impl Totems {
         let g = self.lock();
         let ix = g.index.as_ref().filter(|_| g.seq == seq)?;
         let from = from.min(g.rows.len());
-        Some(lines(ix, &g.rows[from..g.rows.len().min(from.saturating_add(count))]).trim_start_matches('\n').to_owned())
+        let to = g.rows.len().min(from.saturating_add(count));
+        Some(lines(ix, &g.rows[from..to], &g.places(from, to)).trim_start_matches('\n').to_owned())
     }
 
     pub fn play(&self, seq: u32, row: u32) -> bool {

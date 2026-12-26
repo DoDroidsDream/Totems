@@ -148,6 +148,46 @@ peaks in it.
   - Measured on a Mac (M-series), `bench_spectrum_frame`: one frame through the C interface
     while a sound plays, called 60 times a second, median 96 µs, p99 1.2 ms (the PC's figure for
     `step` alone in a tight loop: 21 µs). Not measured: on a phone, and the drawing.
+- **A playlist in the order the user gives it** (`Reorder.swift`; `places` and `order_by_name` in
+  `playback.rs`, `move_row` in `playlists.rs`). [Liam, 2026-12-26] A playlist view has a header
+  between the search box and the list, `#` and `Name`, the lit one in Totems' blue, kept between
+  runs. `#` is the playlist's own order (`SortKey::Playlist`, the start); `Name` sorts by name
+  (`totems_playlist_order`). Under `#` every row says its place in its playlist, from 1, in
+  either order (the third field of a row's line; with several playlists in view, its place in the
+  first that holds it; the desktop has no such column). In the playlist's own order, with nothing
+  ticked, a row that is pressed (0.4 s) is lifted and follows the finger: the rows between its
+  place and the finger stand aside by one, and it goes where it is let go
+  (`totems_playlist_move_to`: taken out and put in where that row is, saved as every playlist
+  edit is; refused across two playlists, as Move Up is). Let go where it was (within 8 points) it
+  is ticked, as a long press does everywhere else. Held within a row of the list's top or bottom,
+  the list moves a row every 0.12 s, so a playlist is crossed in one drag. The lifted row is
+  drawn over the list, not in it, so it stays when its place scrolls out of sight; after a drop
+  the list does not go to the selected file.
+  - The press is UIKit's `UILongPressGestureRecognizer` on the rows as a whole
+    (`UIGestureRecognizerRepresentable`, so the app needs iOS 18, was 17): a SwiftUI
+    `DragGesture` on the rows, in a sequence after the long press or beside the other gestures
+    (`simultaneousGesture`), took the list's scrolling in the iOS 26.5 simulator (a swipe over
+    the rows did nothing; `testTheListScrolls` failed with either).
+  - Phone Sync keeps such an order (the core's rule, "a playlist's order is the phone's to
+    change"): `a_sync_through_the_c_interface` drags a row and plans (nothing to do, nothing to
+    put back), then has the PC swap one file for another (the one goes, the other comes at the
+    end, the order stays).
+  - Checked in the simulator: `testPlaylistOrder` (the numbers, a drag up and one down, a press
+    alone ticks, by name, both kept over a restart), `testALongPlaylistIsCrossedInOneDrag` (30
+    rows: a swipe still scrolls; a row held at the bottom edge for 4 s goes from 1 to beyond 20),
+    and `a_playlist_in_the_order_given` (ffi). Not checked: on a phone, under a real finger.
+- **The lock screen's keys** (`Remote.swift`). [Liam, 2026-12-26] `MPRemoteCommandCenter`'s play,
+  pause, play/pause, next, previous, stop and position bar are the transport's (`Engine.press`,
+  `seek(seconds:)`); `MPNowPlayingInfoCenter` is told the file's name, its folder, the length,
+  the position and the rate, and only when one of them changes or the position jumps (the system
+  moves the bar on by the clock). iOS draws the keys and has no Stop among them (a headset or a
+  car may send one). **None of it has been seen working: the simulator shows no player on its
+  lock screen or in Control Centre.** Open as well: the core's output stream runs on at rest
+  (`player.rs` never pauses it), and iOS is reported to take "playing" from the audio running,
+  not from the rate it is told (Apple's developer forums, for apps on `AVAudioEngine`), so the
+  lock screen may show Pause while Totems is paused and send pause for play. Until a phone shows
+  which, a pause that comes while nothing plays, plays. If it is so, the fix is the core's: an
+  opt-in that rests the stream.
 - **Not the desktop's, decided here (2026-12-25) and open to Liam:** Next and Previous follow
   Loop Playlist round the ends and Shuffle Playlist's order (Previous goes back through what
   played); playlists are in `Documents/Playlists`; `UIBackgroundModes: audio`, so Autoplay Next
@@ -267,7 +307,7 @@ Not checked: whether a cable copy (Finder, Apple Devices) keeps the Unicode form
 accents; if it doesn't, a playlist's line no longer finds that file.
 The UI tests (`ios/TotemsProofUITests`: search and transport, Autoplay Next also from the home
 screen, playlists with Loop Playlist and Shuffle Playlist, ticking several files, the list
-scrolling, a long MP3, the waveform's height, the section above the waveform (one or the other, its height, a 440 Hz tone called out as A-4 over the curve), Album Artwork if a FLAC with a 300 × 200 picture and one without are in `tmp/Covers/Documents` (shown whole, gone on the file without, back again), a tree written by `export::run`, changing to another PC if two serve (`TEST_RUNNER_SYNC_PC`, `_SYNC_OTHER`, `_SYNC_OTHER_CODE`), pairing and a whole sync with a PC if one serves and
+scrolling, a playlist's order (the `#` column, a row dragged up and down, by name), a long playlist crossed in one drag if 30 files and a playlist of them are in `tmp/Long/Documents`, a long MP3, the waveform's height, the section above the waveform (one or the other, its height, a 440 Hz tone called out as A-4 over the curve), Album Artwork if a FLAC with a 300 × 200 picture and one without are in `tmp/Covers/Documents` (shown whole, gone on the file without, back again), a tree written by `export::run`, changing to another PC if two serve (`TEST_RUNNER_SYNC_PC`, `_SYNC_OTHER`, `_SYNC_OTHER_CODE`), pairing and a whole sync with a PC if one serves and
 `TEST_RUNNER_SYNC_CODE` gives its code, with `TEST_RUNNER_SYNC_SLOW=1` also progress and Stop) run in a folder and with
 settings of their own: `xcodebuild test -project ios/TotemsProof.xcodeproj -scheme TotemsProof
 -destination 'platform=iOS Simulator,name=iPhone 17' CODE_SIGNING_ALLOWED=NO`.

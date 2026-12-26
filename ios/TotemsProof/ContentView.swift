@@ -3,6 +3,10 @@ import SwiftUI
 struct ContentView: View {
     @StateObject private var engine: Engine
     @StateObject private var sync: Sync
+    /// A row pressed and held, to be dragged to another place in its playlist.
+    @StateObject private var reorder = Reorder()
+    /// When a row was last put somewhere else.
+    @State private var moved = Date.distantPast
     @State private var query = ""
     @FocusState private var focus: Field?
     /// The pop-out that is open.
@@ -122,6 +126,10 @@ struct ContentView: View {
         VStack(spacing: 0) {
             searchBox
             line
+            if engine.inPlaylist {
+                orderHeader
+                line
+            }
             list
             line
             WaveStrip(engine: engine)
@@ -194,21 +202,95 @@ struct ContentView: View {
         .padding(.vertical, 6)
     }
 
+    /// The width of the playlist view's number column: two digits at least.
+    private var placeWidth: CGFloat {
+        CGFloat(max(2, String(engine.found).count)) * 9
+    }
+
+    /// [Liam, 2026-12-26] In a playlist view: what the list is in order of.
+    /// "#" is the playlist's own order, the one the user gives it, over the
+    /// column of each file's place in it; the lit one is Totems' blue.
+    private var orderHeader: some View {
+        HStack(spacing: 0) {
+            orderKey("#", on: !engine.byName, id: "order-place", width: 8 + placeWidth, after: 28) { engine.order(byName: false) }
+            orderKey("Name", on: engine.byName, id: "order-name", width: nil, after: 24) { engine.order(byName: true) }
+            Spacer(minLength: 0)
+        }
+        .frame(height: 30)
+        .background(Pal.frame)
+    }
+
+    private func orderKey(_ title: String, on: Bool, id: String, width: CGFloat?, after: CGFloat, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12))
+                .foregroundColor(on ? Pal.accent : Pal.dim)
+                .frame(width: width, alignment: .trailing)
+                .padding(.trailing, after)
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(id)
+        .accessibilityValue(on ? "on" : "off")
+    }
+
+    /// The list's rows on the screen, less what the section covers.
+    private func span(_ frame: CGRect) -> ClosedRange<CGFloat> {
+        let covered = engine.panel == nil ? 0 : min(panelHeight, panelHeightMost)
+        return frame.minY...max(frame.minY, frame.maxY - covered)
+    }
+
+    /// A long press on the rows. It ticks the row, as a touch does while any
+    /// is ticked. In a playlist view in the playlist's own order it lifts
+    /// the row instead: dragged, the row goes to where it is let go; let go
+    /// where it was, it is ticked as before.
+    private var press: RowsPress {
+        RowsPress(began: { y in
+            reorder.press()
+            guard let row = reorder.row(at: y, of: engine.hits.count) else { return }
+            if engine.movable {
+                reorder.lift(row: row, at: y, of: engine.hits.count)
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            } else {
+                engine.tick(row: row)
+            }
+        }, moved: { y in
+            reorder.drag(to: y)
+        }, ended: { letGo in
+            guard let (row, to) = reorder.end(), letGo else { return }
+            switch to {
+            case .some(let to) where to != row:
+                moved = Date()
+                engine.move(row: row, to: to)
+            case .some: break
+            case .none: engine.tick(row: row)
+            }
+        })
+    }
+
     private var list: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 0) {
                     ForEach(0..<engine.hits.count, id: \.self) { i in
-                        // A touch plays; a long press ticks the row, and
-                        // while any is ticked a touch ticks too. One or the
-                        // other: with the two as separate gestures a long
-                        // press ended as a touch.
+                        // A touch plays (or ticks, while any row is ticked).
+                        // Not the touch that ends a long press.
+                        // While a row is lifted its place is empty, and
+                        // the rows between there and the finger move over
+                        // by one: the gap is where it would go.
                         row(i)
-                            .gesture(LongPressGesture(minimumDuration: 0.4).onEnded { _ in engine.tick(row: i) }
-                                .exclusively(before: TapGesture().onEnded { engine.touch(row: i) }))
+                            .opacity(reorder.lift?.row == i ? 0 : 1)
+                            .offset(y: reorder.shift(of: i))
+                            .animation(reorder.lift == nil ? nil : .easeOut(duration: 0.15), value: reorder.target)
+                            .gesture(TapGesture().onEnded {
+                                if !reorder.pressed {
+                                    engine.touch(row: i)
+                                }
+                            })
                             .accessibilityElement(children: .combine)
                             .accessibilityAddTraits(.isButton)
-                            .accessibilityValue(engine.ticked.contains(i) ? "ticked" : "")
+                            .accessibilityValue(engine.ticked.contains(i) ? "ticked" : (i < engine.hits.count ? engine.hits[i].place : nil).map { "#\($0)" } ?? "")
                         .onAppear {
                             if i == engine.hits.count - 1 {
                                 engine.loadMore()
@@ -216,7 +298,38 @@ struct ContentView: View {
                         }
                     }
                 }
+                .contentShape(Rectangle())
+                .gesture(press)
+                // Where the rows are on the screen: they move as the list scrolls.
+                .background(GeometryReader { rows in
+                    Color.clear.onChange(of: rows.frame(in: .global).minY, initial: true) { _, top in reorder.rowsMoved(to: top) }
+                })
             }
+            // The lifted row, under the finger: over the list, not in it,
+            // so that it stays while its own place scrolls out of sight.
+            .overlay(alignment: .top) {
+                if let lift = reorder.lift, let y = reorder.floating {
+                    GeometryReader { all in
+                        row(lift.row, lifted: true)
+                            .offset(y: y - all.frame(in: .global).minY)
+                    }
+                    .clipped()
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
+            }
+            .background(GeometryReader { all in
+                Color.clear
+                    .onAppear { reorder.span = span(all.frame(in: .global)) }
+                    .onChange(of: span(all.frame(in: .global))) { _, now in reorder.span = now }
+            })
+            .onAppear {
+                reorder.scroll = { row, edge in
+                    withAnimation(.linear(duration: 0.12)) { proxy.scrollTo(row, anchor: edge) }
+                }
+            }
+            // A lifted row moves, not the list under it.
+            .scrollDisabled(reorder.lift != nil)
             .scrollDismissesKeyboard(.immediately)
             // Over the bottom of the list, which doesn't move: its last rows
             // scroll up from behind the section.
@@ -226,9 +339,11 @@ struct ContentView: View {
                 }
             }
             .background(Pal.listBg)
-            // The list follows the file that plays next.
+            // The list follows the file that plays next. Not after a row was
+            // dragged: the selected file's row may be another then, and the
+            // list stays where the finger left it.
             .onChange(of: engine.currentRow) { _, row in
-                if let row {
+                if let row, Date().timeIntervalSince(moved) > 1 {
                     proxy.scrollTo(row)
                 }
             }
@@ -236,10 +351,21 @@ struct ContentView: View {
     }
 
     @ViewBuilder
-    private func row(_ i: Int) -> some View {
+    private func row(_ i: Int, lifted: Bool = false) -> some View {
         if i < engine.hits.count {
             let (hit, current, ticked) = (engine.hits[i], engine.isCurrent(i), engine.ticked.contains(i))
             HStack(spacing: 0) {
+                // In a playlist view: the file's place in its playlist.
+                if engine.inPlaylist {
+                    Text(hit.place.map(String.init) ?? "")
+                        .font(.system(size: 13))
+                        .monospacedDigit()
+                        .foregroundColor(Pal.dim)
+                        .lineLimit(1)
+                        .frame(width: placeWidth, alignment: .trailing)
+                        .padding(.leading, 8)
+                        .accessibilityHidden(true)
+                }
                 // The gutter: every name starts at the same x. The playing
                 // marker, or while files are ticked each row's tick box.
                 ZStack {
@@ -260,9 +386,11 @@ struct ContentView: View {
                 }
                 Spacer(minLength: 0)
             }
-            .frame(height: 44)
+            .frame(height: Reorder.rowHeight)
             // The selection: the ticked rows, or else the file last played.
-            .background((engine.ticking ? ticked : current) ? Pal.sel : Pal.listBg)
+            // A lifted row is lit too, and the rows under it show through.
+            .background((engine.ticking ? ticked : current) || lifted ? Pal.sel : Pal.listBg)
+            .opacity(lifted ? 0.85 : 1)
             .contentShape(Rectangle())
         }
     }

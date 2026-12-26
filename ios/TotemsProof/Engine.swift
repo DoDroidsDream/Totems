@@ -8,12 +8,21 @@ import AVFAudio
 struct Hit: Equatable {
     let name: String
     let folder: String
+    /// In a playlist view: its place in its playlist, from 1.
+    let place: Int?
 
-    /// "<name>\t<folder>", as ios/ffi gives a file.
+    /// "<name>\t<folder>", as ios/ffi gives a file; in a playlist view
+    /// "\t<place>" after it.
     init?(line: Substring) {
-        let f = line.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
-        guard f.count == 2 else { return nil }
+        let f = line.split(separator: "\t", maxSplits: 2, omittingEmptySubsequences: false)
+        guard f.count >= 2 else { return nil }
         (name, folder) = (String(f[0]), String(f[1]))
+        place = f.count > 2 ? Int(f[2]) : nil
+    }
+
+    /// The same file, wherever it is in its playlist.
+    static func == (a: Hit, b: Hit) -> Bool {
+        a.name == b.name && a.folder == b.folder
     }
 }
 
@@ -76,6 +85,11 @@ final class Engine: ObservableObject {
     @Published var artwork: CGImage?
     /// The section over the bottom of the list, if one is ticked.
     @Published private(set) var panel: PanelKind?
+    /// A playlist view by name; otherwise (the start) in the playlist's own
+    /// order, the one the user gives it.
+    @Published private(set) var byName = false
+    /// The lock screen's keys, and what it shows.
+    let remote = Remote()
     /// The analyser's frames, while Spectrum is ticked: its own object, so
     /// that only the analyser is drawn again 60 times a second.
     let feed = SpectrumFeed()
@@ -139,6 +153,11 @@ final class Engine: ObservableObject {
             options.insert(option)
             totems_set_option(core, option.rawValue, 1)
         }
+        byName = settings.bool(forKey: "playlistByName")
+        if byName {
+            totems_playlist_order(core, 1)
+        }
+        remote.start(self)
         panel = settings.string(forKey: "panel").flatMap(PanelKind.init)
         frames.each = { [weak self] in self?.frame() }
         if panel == .spectrum {
@@ -196,6 +215,8 @@ final class Engine: ObservableObject {
         if s.duration > 0, s.duration != length {
             length = s.duration
         }
+        remote.show(title: current?.name, by: current.map { URL(fileURLWithPath: $0.folder).lastPathComponent } ?? "",
+                    playing: s.state == 1 && s.loading == 0, position: s.position, length: length)
         let newLists = s.playlists != old.playlists || s.playlists_ready != old.playlists_ready
         if newLists {
             readPlaylists()
@@ -393,6 +414,31 @@ final class Engine: ObservableObject {
         totems_hold(core, on ? 1 : 0)
     }
 
+    /// Go to `seconds` in the current file (the lock screen's bar).
+    func seek(seconds: Double) -> Bool {
+        guard current != nil else { return false }
+        totems_seek(core, max(seconds, 0))
+        return true
+    }
+
+    /// A key of the lock screen's player. False if there is nothing to play.
+    func press(_ key: RemoteKey) -> Bool {
+        switch key {
+        case .next: step(forward: true)
+        case .previous: step(forward: false)
+        case _ where current == nil: return false
+        // Play while playing does nothing. Pause while not playing plays:
+        // the engine's output runs on at rest, and iOS may take that for
+        // playing, show Pause and send it for Play (reported for apps that
+        // keep their audio running; not yet seen on a phone with this app).
+        case .play: if status.state != 1 { togglePause() }
+        case .pause, .toggle: togglePause()
+        case .stop: stop()
+        }
+        tick()
+        return true
+    }
+
     func setVolume(db: Float) {
         totems_set_volume_db(core, db)
     }
@@ -430,6 +476,33 @@ final class Engine: ObservableObject {
 
     func undoRemove() {
         totems_playlist_undo(core)
+        tick()
+    }
+
+    /// A playlist view: one that can be put in an order.
+    var inPlaylist: Bool {
+        !lists.isEmpty
+    }
+
+    /// A row can be dragged to another place: in a playlist view in the
+    /// playlist's own order, while no file is ticked.
+    var movable: Bool {
+        inPlaylist && !byName && !ticking
+    }
+
+    /// A playlist view by name, or in the playlist's own order.
+    func order(byName: Bool) {
+        guard byName != self.byName else { return }
+        self.byName = byName
+        settings.set(byName, forKey: "playlistByName")
+        totems_playlist_order(core, byName ? 1 : 0)
+        search(query)
+    }
+
+    /// In a playlist view: take row `row` out and put it where row `to` is.
+    func move(row: Int, to: Int) {
+        message = ""
+        totems_playlist_move_to(core, seq, UInt32(row), UInt32(to))
         tick()
     }
 

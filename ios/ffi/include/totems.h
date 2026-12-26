@@ -47,7 +47,9 @@ void totems_poll(Totems *t, TotemsStatus *out);
 // Totems' query language. "error\t<why>", or
 // "ok\t<found>\t<microseconds>\t<seq>\t<missing>" followed by a field for each
 // playlist all the results come from (a pl: search; they are in playlist
-// order then), and one line a file for the first `limit`: "<name>\t<folder>".
+// order then), and one line a file for the first `limit`: "<name>\t<folder>",
+// and in a pl: search "\t<place>" after it: the file's place in its playlist,
+// from 1 (empty if none of the playlists shown holds it).
 // `missing`: files of those playlists that aren't there. May be called off
 // the main thread.
 char *totems_search(Totems *t, const char *query, uint32_t limit);
@@ -119,6 +121,13 @@ int32_t totems_playlist_add(Totems *t, const char *name, int32_t all);
 void totems_playlist_remove(Totems *t);
 void totems_playlist_undo(Totems *t);
 void totems_playlist_move(Totems *t, int32_t up);
+// In a playlist view in the playlist's own order: take row `from` of search
+// `seq` out and put it where row `to` is (both of one playlist). Nothing
+// after another search, or while the view is by name.
+void totems_playlist_move_to(Totems *t, uint32_t seq, uint32_t from, uint32_t to);
+// A playlist view by name (1) or in the playlist's own order (0, as at the
+// start). Search again after it.
+void totems_playlist_order(Totems *t, int32_t by_name);
 
 // What the last command has to say, once: "info\t<words>" or
 // "error\t<words>"; NULL if nothing.
@@ -138,7 +147,7 @@ typedef struct {
     uint32_t fetch;           // files to fetch
     uint32_t remove;          // files sync wrote that the PC no longer lists
     uint32_t remove_named;    // of those, named by a playlist made on the phone
-    uint32_t replaced;        // playlists changed on the phone that the PC's replace
+    uint32_t replaced;        // playlists whose files were changed on the phone: the PC's files come back (an order given on the phone stays)
     uint32_t dropped;         // sync's playlists the PC no longer offers: they go
     uint32_t dropped_changed; // of those, changed on the phone since
     uint32_t missing;         // files the PC can't read now: the phone's stay

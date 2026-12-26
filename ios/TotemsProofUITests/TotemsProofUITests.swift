@@ -504,6 +504,100 @@ final class TotemsProofUITests: XCTestCase {
     /// A tree written by the PC's exporter (File › Export for Phone), if one
     /// is in the app's tmp/PhoneExport/Documents: its playlists are listed
     /// and its files play, one after the other.
+    /// [Liam, 2026-12-26] A playlist in the order the user gives it. A
+    /// playlist view has a header, "#" and "Name": "#" is the playlist's own
+    /// order and each row says its place in it. A row pressed and dragged
+    /// goes to where it is let go; let go where it was, it is ticked as
+    /// before. By name the places stay the playlist's. Both are kept.
+    func testPlaylistOrder() {
+        start()
+        let (byPlace, byName) = (app.buttons["order-place"], app.buttons["order-name"])
+        XCTAssertFalse(byPlace.exists || byName.exists, "the header outside a playlist view")
+        pick("add", "All 4 Results")
+        app.buttons["New…"].tap()
+        let name = app.textFields["playlist-name"]
+        XCTAssert(name.waitForExistence(timeout: 3))
+        name.typeText("Set\n")
+        wait("all four added") { self.status == "Added 4 to Set" }
+        type("pl:Set")
+        wait("the playlist") { self.names == ["Kick 808", "Snare Noise", "Sweep Up", "Tone 440"] }
+        var places: [String] { app.scrollViews.firstMatch.buttons.allElementsBoundByIndex.map { $0.value as? String ?? "" } }
+        XCTAssertEqual([byPlace.value as? String, byName.value as? String], ["on", "off"])
+        XCTAssertEqual(places, ["#1", "#2", "#3", "#4"])
+        XCTAssertLessThanOrEqual(byPlace.frame.maxY, row("Kick 808.wav").frame.minY + 1, "the header is over the list")
+        shot("41-playlist-order")
+
+        // Up: the last row to the top. Down: the first to the third place.
+        // (A picture of it held over the second row, taken from beside the drag.)
+        if let dir = ProcessInfo.processInfo.environment["SHOT_DIR"] {
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2.6) {
+                try? XCUIScreen.main.screenshot().pngRepresentation.write(to: URL(fileURLWithPath: dir).appendingPathComponent("42-playlist-dragging.png"))
+            }
+        }
+        row("Tone 440.wav").press(forDuration: 0.8, thenDragTo: row("Snare Noise.wav"), withVelocity: .default, thenHoldForDuration: 3)
+        wait("the tone second") { self.names == ["Kick 808", "Tone 440", "Snare Noise", "Sweep Up"] }
+        row("Tone 440.wav").press(forDuration: 0.8, thenDragTo: row("Kick 808.wav"))
+        wait("the tone first") { self.names == ["Tone 440", "Kick 808", "Snare Noise", "Sweep Up"] }
+        XCTAssertEqual(places, ["#1", "#2", "#3", "#4"])
+        row("Tone 440.wav").press(forDuration: 0.8, thenDragTo: row("Snare Noise.wav"))
+        wait("the tone third") { self.names == ["Kick 808", "Snare Noise", "Tone 440", "Sweep Up"] }
+        XCTAssertEqual(player.state, 0, "a drag played something")
+        shot("42-playlist-moved")
+
+        // Pressed and let go where it was: ticked, and played, as before.
+        row("Sweep Up.wav").press(forDuration: 0.8)
+        wait("a press alone ticks") { (self.row("Sweep Up.wav").value as? String) == "ticked" }
+        row("Sweep Up.wav").tap()
+        wait("unticked") { (self.row("Sweep Up.wav").value as? String) == "#4" }
+        app.buttons["stop"].tap()
+
+        // By name: sorted, each with the place it has in the playlist.
+        byName.tap()
+        wait("by name") { self.names == ["Kick 808", "Snare Noise", "Sweep Up", "Tone 440"] && (byName.value as? String) == "on" }
+        XCTAssertEqual(byPlace.value as? String, "off")
+        XCTAssertEqual(places, ["#1", "#2", "#4", "#3"])
+        shot("43-playlist-by-name")
+
+        // Both are kept: the setting, and the order on the disk.
+        app.terminate()
+        app.launchEnvironment["TOTEMS_TEST_RESET"] = nil
+        app.launch()
+        XCTAssert(row("Kick 808.wav").waitForExistence(timeout: 15))
+        type("pl:Set")
+        wait("by name still") { byName.exists && (byName.value as? String) == "on" && places == ["#1", "#2", "#4", "#3"] }
+        byPlace.tap()
+        wait("the order given, after a restart") { self.names == ["Kick 808", "Snare Noise", "Tone 440", "Sweep Up"] }
+    }
+
+    /// A long playlist, if 30 files and a playlist "Long" of them have been
+    /// copied into tmp/Long/Documents: the list still scrolls under a
+    /// finger, and a row held at the bottom of the list goes on down as the
+    /// list comes up under it, so a playlist is crossed in one drag.
+    func testALongPlaylistIsCrossedInOneDrag() throws {
+        app.launchEnvironment["TOTEMS_VOLUME_DB"] = "-40"
+        app.launchEnvironment["TOTEMS_TEST_ROOT"] = "Long"
+        app.launch()
+        XCTAssert(app.buttons["playback"].waitForExistence(timeout: 15))
+        try XCTSkipUnless(row("Track 01.wav").waitForExistence(timeout: 5), "no Track 01.wav in tmp/Long/Documents")
+        type("pl:Long")
+        wait("the playlist") { self.app.buttons["order-place"].exists && self.status.hasPrefix("30 of ") }
+        app.buttons["order-place"].tap()
+        let list = app.scrollViews.firstMatch
+        XCTAssertEqual(list.buttons.firstMatch.value as? String, "#1")
+        let name = String(list.buttons.firstMatch.label.prefix(12))
+        var place: Int { (row(name).value as? String).flatMap { Int($0.dropFirst()) } ?? 0 }
+        list.swipeUp()
+        wait("a swipe scrolls the list") { !self.row(name).exists || !self.row(name).isHittable }
+        list.swipeDown()
+        wait("and back") { self.row(name).exists && self.row(name).isHittable }
+        XCTAssertEqual(place, 1, "a swipe moved a row")
+        let end = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.97))
+        row(name).coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).press(forDuration: 0.8, thenDragTo: end, withVelocity: .default, thenHoldForDuration: 4)
+        wait("far down the playlist") { self.row(name).exists && place > 20 }
+        XCTAssertEqual(player.file, "", "a drag played something")
+        shot("45-long-playlist")
+    }
+
     /// Album Artwork, if a FLAC with a 300 x 200 picture in it and one without
     /// have been copied into tmp/Covers/Documents: the picture is shown
     /// whole in the section, goes on a file without one, and comes back.

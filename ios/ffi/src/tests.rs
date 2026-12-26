@@ -322,6 +322,36 @@ fn a_sync_through_the_c_interface() {
     assert_eq!(todo(s), TotemsSyncTodo { there: 3, missing: 1, nothing: 1, ..Default::default() });
     unsafe { totems_sync_free(s) };
 
+    // Mix put in another order on the phone, by a drag: the order is the
+    // phone's to give. There is still nothing to do, and nothing of it is
+    // to be put back.
+    let (seq, _, _) = search(t, "pl:Mix");
+    unsafe { totems_playlist_move_to(t, seq, 2, 0) };
+    assert_eq!(search(t, "pl:Mix").2, ["Sweep Up.wav", "Tone 440.wav", "100% #1 Ünï kick.wav"]);
+    let mix = || std::fs::read_to_string(dir.join("Playlists/Mix.m3u8")).unwrap_or_default();
+    wait("the order saved", Duration::from_secs(5), || mix().find("Sweep").zip(mix().find("Tone")).is_some_and(|(s, t)| s < t));
+    let s = plan(&built);
+    assert_eq!(todo(s), TotemsSyncTodo { there: 3, missing: 1, nothing: 1, ..Default::default() }, "{:?}", names(s, 1));
+    unsafe { totems_sync_free(s) };
+    // The PC takes the kick out and puts the snare in: on the phone the
+    // kick goes, the snare comes at the end, and the order stays.
+    let snare = ("F/Samples/Snare Noise.wav", "Snare Noise.wav");
+    let other = offer(&[("Mix", &[tone, snare, sweep]), ("Kicks", &[kick])]);
+    let s = plan(&other);
+    assert_eq!((todo(s).fetch, todo(s).replaced, todo(s).nothing), (1, 0, 0));
+    unsafe { totems_sync_clear(s) };
+    for id in fetch(s) {
+        assert_eq!(place(s, &other, &id), "");
+    }
+    assert_eq!(finish(s).playlists, 2);
+    phone(8, &["Kicks\t1", "Mix\t3"], "the PC's change to which files");
+    assert_eq!(search(t, "pl:Mix").2, ["Sweep Up.wav", "Tone 440.wav", "Snare Noise.wav"]);
+    // Back to what the rest of this test was written for.
+    let s = plan(&built);
+    unsafe { totems_sync_clear(s) };
+    assert_eq!(finish(s).playlists, 2);
+    phone(7, &["Kicks\t1", "Mix\t4"], "the PC's first list again");
+
     // On the phone meanwhile: a file copied in by cable, and Mix changed.
     std::fs::write(dir.join("F/Samples/mine.wav"), [0u8; 64]).unwrap();
     std::fs::write(dir.join("Playlists/Mix.m3u8"), "#EXTM3U\r\n../F/Samples/mine.wav\r\n").unwrap();
@@ -630,6 +660,62 @@ fn search_then_play_through_the_c_interface() {
         st = poll(t);
         st.state == 1 && st.position > 1.05
     });
+    done(&dir, t);
+}
+
+/// The order the user gives a playlist: each row of a playlist view says
+/// its place, a row is put where another is and the file on the disk
+/// follows; by name the rows are sorted and the places stay the playlist's.
+#[test]
+fn a_playlist_in_the_order_given() {
+    let (dir, t, _) = rig("order");
+    let file = |name: &str| std::fs::read_to_string(dir.join("Playlists").join(name)).unwrap_or_default();
+    let saved = |name: &str, text: &str| wait(&format!("{name} saved as {text:?}, was {:?}", file(name)), Duration::from_secs(5), || file(name) == text);
+    let add = |name: &str, all: bool| unsafe { totems_playlist_add(t, c(name).as_ptr(), all as i32) };
+    let places = |q: &str| -> Vec<String> { lines(unsafe { totems_search(t, c(q).as_ptr(), 100) })[1..].iter().map(|l| l.split('\t').nth(2).unwrap_or("none").to_owned()).collect() };
+    // Mix: Tone, Kick. Four: all four, by name.
+    let (seq, _, _) = search(t, "");
+    assert_eq!(unsafe { totems_play(t, seq, 3) }, 1);
+    assert_eq!(add("Mix", false), 1);
+    assert_eq!(unsafe { totems_play(t, seq, 0) }, 1);
+    assert_eq!(add("Mix", false), 1);
+    unsafe { totems_stop(t) };
+    assert_eq!(add("Four", true), 1);
+    assert_eq!(places("kick"), ["none"], "a place outside a playlist view");
+    assert_eq!(places("pl:mix"), ["1", "2"]);
+
+    let (seq, _, names) = search(t, "pl:four");
+    assert_eq!(names, ["Kick 808.wav", "Snare Noise.wav", "Sweep Up.wav", "Tone 440.wav"]);
+    // The kick is selected: it stays selected wherever it goes.
+    assert_eq!(poll(t).row, 0);
+    unsafe { totems_playlist_move_to(t, seq, 3, 0) };
+    let (seq, _, names) = search(t, "pl:four");
+    assert_eq!(names, ["Tone 440.wav", "Kick 808.wav", "Snare Noise.wav", "Sweep Up.wav"]);
+    assert_eq!(poll(t).row, 1);
+    unsafe { totems_playlist_move_to(t, seq, 0, 2) };
+    let (seq, _, names) = search(t, "pl:four");
+    assert_eq!(names, ["Kick 808.wav", "Snare Noise.wav", "Tone 440.wav", "Sweep Up.wav"]);
+    unsafe { totems_playlist_move_to(t, seq + 9, 0, 3) }; // another search's rows
+    unsafe { totems_playlist_move_to(t, seq, 1, 1) };
+    unsafe { totems_playlist_move_to(t, seq, 1, 99) };
+    assert_eq!(search(t, "pl:four").2, names);
+    saved("Four.m3u8", "#EXTM3U\r\n../Kick 808.wav\r\n../Snare Noise.wav\r\n../Tone 440.wav\r\n../Sweep Up.wav\r\n");
+
+    unsafe { totems_playlist_order(t, 1) };
+    let (seq, _, names) = search(t, "pl:four");
+    assert_eq!(names, ["Kick 808.wav", "Snare Noise.wav", "Sweep Up.wav", "Tone 440.wav"]);
+    assert_eq!(places("pl:four"), ["1", "2", "4", "3"]);
+    unsafe { totems_playlist_move_to(t, seq, 0, 3) }; // by name nothing moves
+    assert_eq!(places("pl:four"), ["1", "2", "4", "3"]);
+    // Two playlists in one view (a file is one row, however many hold it):
+    // its place in the first that does. Kick and Tone are Mix's.
+    assert_eq!(places("pl:mix;four"), ["2", "2", "4", "1"]);
+    unsafe { totems_playlist_order(t, 0) };
+    assert_eq!(places("pl:four"), ["1", "2", "3", "4"]);
+    // More rows, asked for later, say their places too.
+    let (seq, _, _) = search(t, "pl:four");
+    let more: Vec<String> = lines(unsafe { totems_rows(t, seq, 2, 5) }).iter().map(|l| l.split('\t').step_by(2).collect::<Vec<_>>().join(" ")).collect();
+    assert_eq!(more, ["Tone 440.wav 3", "Sweep Up.wav 4"]);
     done(&dir, t);
 }
 

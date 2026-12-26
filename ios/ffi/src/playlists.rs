@@ -228,4 +228,27 @@ impl Inner {
             None => self.say("Those two are in different playlists"),
         }
     }
+
+    /// In a playlist view in the playlist's own order: take row `from` out
+    /// and put it where row `to` is; the rows between move up or down one.
+    pub(super) fn move_row(&mut self, indexer: &Indexer, from: usize, to: usize) {
+        if self.lists.is_empty() || self.by_name || from == to || !self.playlists_ready() {
+            return;
+        }
+        let (Some(a), Some(b)) = (self.entry_path(from), self.entry_path(to)) else { return };
+        let both = |l: &Playlist| l.index_of(&a).is_some() && l.index_of(&b).is_some();
+        match self.lists.iter().find(|n| self.pls.get(n).is_some_and(both)).cloned() {
+            Some(name) => {
+                self.edit_playlist(&name, |l| {
+                    if let (Some(i), Some(j)) = (l.index_of(&a), l.index_of(&b)) {
+                        // Where `b` was: before it from below, after it from above.
+                        let moved = l.paths.remove(i);
+                        l.paths.insert(j, moved);
+                    }
+                });
+                self.playlists_changed(indexer);
+            }
+            None => self.say("Those two are in different playlists"),
+        }
+    }
 }

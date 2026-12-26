@@ -238,9 +238,9 @@ struct SyncPanel: View {
     private func notes(_ todo: Sync.Todo) -> [String] {
         var notes: [String] = []
         if todo.replaced.count == 1 {
-            notes.append("\(todo.replaced[0]) was changed on this phone: the PC's replaces it")
+            notes.append("\(todo.replaced[0])  ·  PC's files")
         } else if todo.replaced.count > 1 {
-            notes.append("\(todo.replaced.count) playlists were changed on this phone: the PC's replace them")
+            notes.append("\(todo.replaced.count) playlists  ·  PC's files")
         }
         if todo.droppedChanged.count == 1 {
             notes.append("\(todo.droppedChanged[0]) was changed on this phone and is no longer ticked on the PC: it goes")

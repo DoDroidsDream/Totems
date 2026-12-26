@@ -22,6 +22,28 @@ impl Inner {
         self.rows.iter().position(|&x| x as usize == id)
     }
 
+    /// In a playlist view: the place of each of rows `from..to` in its
+    /// playlist, from 1 (the first of the playlists shown that holds it; 0
+    /// if none does). Elsewhere nothing.
+    pub(super) fn places(&self, from: usize, to: usize) -> Vec<usize> {
+        let Some(ix) = self.index.as_ref().filter(|_| !self.lists.is_empty()) else { return Vec::new() };
+        // The first of a file named twice counts, as `Playlist::index_of` has it.
+        let maps: Vec<std::collections::HashMap<String, usize>> = (self.lists.iter().filter_map(|n| self.pls.get(n)))
+            .map(|l| l.paths.iter().enumerate().rev().map(|(i, p)| (playlist::key(p), i + 1)).collect())
+            .collect();
+        let to = to.min(self.rows.len());
+        let rows = self.rows[from.min(to)..to].iter();
+        rows.map(|&id| maps.iter().find_map(|m| m.get(&playlist::key(&ix.full_path(id as usize))).copied()).unwrap_or(0)).collect()
+    }
+
+    /// A playlist view by name (`on`), or in the playlist's own order.
+    pub(super) fn order_by_name(&mut self, indexer: &Indexer, on: bool) {
+        if self.by_name != on {
+            self.by_name = on;
+            self.search_again(indexer);
+        }
+    }
+
     /// Select `path`.
     pub(super) fn show(&mut self, path: PathBuf) {
         if self.shown.as_ref() != Some(&path) {
@@ -89,7 +111,7 @@ impl Inner {
     pub(super) fn search_again(&mut self, indexer: &Indexer) {
         let text = self.query.clone();
         if let (Some(ix), Ok(q)) = (indexer.index(), Query::parse(&text, &Options::default())) {
-            let found = query::search_in(&ix, &q, sort_for(&text), true, &self.pls);
+            let found = query::search_in(&ix, &q, sort_for(&text, self.by_name), true, &self.pls);
             self.found(&text, ix, found);
         }
     }
