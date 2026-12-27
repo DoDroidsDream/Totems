@@ -23,7 +23,7 @@ struct SyncPanel: View {
         PopOut {
             // As wide as the six boxes of the code, whatever it shows.
             Color.clear.frame(width: 226, height: 0)
-            heading("PC Id")
+            heading("Pc id")
             if let pc = sync.paired, let next = sync.next {
                 changing(from: pc, to: next)
             } else if let pc = sync.paired, sync.progress != nil {
@@ -245,7 +245,7 @@ struct SyncPanel: View {
             if offer.lists.isEmpty {
                 PopLabel(text: "Nothing is ticked on the PC")
             } else {
-                heading("PC Playlists")
+                heading("Pc Playlists")
             }
             let rows = ForEach(offer.lists) { list in
                 HStack(spacing: 8) {
