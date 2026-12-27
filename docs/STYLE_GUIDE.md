@@ -157,7 +157,6 @@ Two themes with the same token names. Dark is the default look Liam reviews in.
 | `wave_played` | `#3F4750`, `#7A8795` | `#CFD6DE`, `#93A0AF` | **[Liam]** Already played: grey |
 | `wave_sel` | `#7D63D6`, `#D3C4FF` | `#A992EA`, `#9374E6` | **[Liam]** Inside a selection: a lighter purple, played or not |
 | `wave_outside` | `#2D3034`, `#464B51` | `#E4E7EA`, `#CBD0D6` | Outside a selection (greyed) |
-| `wave_out` | `#3A3E43` | `#D6DADF` | Under the spectrum analyser's curve |
 | `playhead` | `#FFFFFF` | `#1E1E1E` | Playhead line (white would vanish on the light strip); the spectrum analyser's curve and note names |
 | `playhead_mark` | `#E0483C` | `#C42B1C` | [Liam 2026-12-27] The play mark on top of the playhead: red (white at first, "need a different colour") |
 | `crown` / `crown_edge` | white / none | white / `#6D6D6D` | Selection edge triangles |
@@ -515,17 +514,19 @@ measured from those two, or chosen to come close to them. The drawing's constant
   when it's switched on.
 - **Scale.** Every length is in pixels of the still, times 0.8 to 1.25 by its height, so it's the
   same drawing in a small window and a big one. Below, "px" are the still's.
-- **Curve:** `playhead`, 3.6 px, the boldest thing in it; `wave_out` under it. 150 points evenly
+- **[Liam 2026-12-27] Drawn like the waveform**, in its two purples and with no lines: `wave_next`'s
+  dark tone from the foot up to the peak line, its light tone inside that, up to the curve. The
+  edges of the two tones are the peak line and the curve. (Until then: a white 3.6 px curve over a
+  grey fill, a blue peak line and two faint traces of where the curve had been.) 150 points evenly
   spaced in pitch, 30 Hz to 16 kHz, straight lines between them. [Liam 2026-12-24] It runs from
   border to border: 30 Hz on the left one, 16 kHz on the right one, no margin at the sides. (150
   points, up from 120, is an experiment of that day; the tag `spectrum-before-experiment-2026-12-24`
-  has the analyser as it was.) **Peak line:** `accent`, 2.6 px.
-  **Traces:** where the curve was up to 70 and 140 ms ago, `playhead` at 26 % and 15 %, 1.6 px.
+  has the analyser as it was.)
 - **Motion.** The curve rises at once and falls to a third in 0.16 s. The peak line falls like a
   dropped stone, 2 s from top to bottom. No other easing, but for a box that slides to a peak
   nearby.
 - **Boxes:** up to three, on the strongest peaks, picked every 0.4 s. [Liam 2026-12-24] 15 % smaller than the reference's: 89 × 44 px, square corners,
-  `bg` with a 2.6 px `accent` outline, each 4 px lower than the one before; a line runs down to a
+  `bg` with a 2.6 px outline in the waveform's light purple (`wave_next`; [Liam 2026-12-27] "purple as well", blue before), as are the line and the square, each 4 px lower than the one before; a line runs down to a
   square on the peak. The note is bold (`playhead`, 15 to 23 px, Yu Gothic Bold), the frequency
   small under it (`text` at 80 %, 8.5 to 11 px, monospace), with air all round.
 - **Notes as in the reference:** ハ ニ ホ ヘ ト イ ロ are C D E F G A B, then `#` or `-` (natural), then
