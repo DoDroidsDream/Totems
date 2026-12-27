@@ -919,12 +919,16 @@ pub struct Found {
     /// The playlists every result comes from (the query's top-level `pl:`
     /// term), as named in `Playlists`.
     pub lists: Vec<String>,
+    /// With `lists`: the place of each of `ids` in its playlist, from 1 (the
+    /// first of `lists` that holds it). Files that are missing count.
+    pub places: Vec<u32>,
 }
 
 /// One `pl:` term resolved against the index: its files in playlist order
-/// (each once), as a bit set too, and the playlists it named.
+/// (each once) with their places in it, as a bit set too, and the playlists
+/// it named.
 struct Resolved {
-    order: Vec<u32>,
+    order: Vec<(u32, u32)>,
     set: Vec<u64>,
     lists: Vec<String>,
 }
@@ -952,12 +956,12 @@ fn resolve(ix: &Index, pls: &Playlists, names: &[String], missing: &mut usize, c
         // Looking each file up is a binary search plus lower-casing: in
         // parallel, a 10k-file playlist resolves in ~1 ms.
         let found: Vec<Option<usize>> = l.paths.par_iter().with_min_len(256).map(|p| ix.find(p)).collect();
-        for f in found {
+        for (at, f) in found.into_iter().enumerate() {
             match f {
                 Some(i) => {
                     if r.set[i / 64] >> (i % 64) & 1 == 0 {
                         r.set[i / 64] |= 1 << (i % 64);
-                        r.order.push(i as u32);
+                        r.order.push((i as u32, at as u32 + 1));
                     }
                 }
                 None if count => *missing += 1,
@@ -971,6 +975,21 @@ fn resolve(ix: &Index, pls: &Playlists, names: &[String], missing: &mut usize, c
 /// `search` with playlists: `pl:` terms resolve against `pls`. Files
 /// outside the indexed folders (a playlist's) show only in `pl:` searches.
 pub fn search_in(ix: &Index, q: &Query, sort: SortKey, ascending: bool, pls: &Playlists) -> Found {
+    let mut places = Vec::new();
+    let mut found = find_in(ix, q, sort, ascending, pls, &mut places);
+    if sort != SortKey::Playlist && !places.is_empty() {
+        places.sort_unstable();
+        let place = |id: &u32| places.binary_search_by_key(id, |p| p.0).map_or(0, |i| places[i].1);
+        found.places = found.ids.iter().map(place).collect();
+    } else {
+        found.places = places.into_iter().map(|p| p.1).collect();
+    }
+    found
+}
+
+/// `search_in`. `places`: of a playlist's files found, each with its place,
+/// in playlist order.
+fn find_in(ix: &Index, q: &Query, sort: SortKey, ascending: bool, pls: &Playlists, places: &mut Vec<(u32, u32)>) -> Found {
     let n = ix.len();
     let mut found = Found::default();
     let mut counted = Vec::new();
@@ -997,7 +1016,9 @@ pub fn search_in(ix: &Index, q: &Query, sort: SortKey, ascending: bool, pls: &Pl
             // playlist order.
             found.lists = std::mem::take(&mut resolved[t].lists);
             let mut b = Bufs::new();
-            Some(resolved[t].order.iter().copied().filter(|&i| eval(root, ix, i as usize, &mut b, tables)).collect())
+            *places = std::mem::take(&mut resolved[t].order);
+            places.retain(|&(i, _)| eval(root, ix, i as usize, &mut b, tables));
+            Some(places.iter().map(|p| p.0).collect())
         }
         (None, _) => match &q.paths {
             // Kept apart from "every file" below: it can't be all of them
@@ -1524,6 +1545,13 @@ mod tests {
         let (names, f) = pl_hits("pl:hits", SortKey::Playlist, o);
         assert_eq!(names, ["Zap.wav", "Kick.wav", "Outside.wav"]);
         assert_eq!((f.missing, f.lists), (1, vec!["Hits".to_string()]));
+        // Each file's place in its playlist, the missing one counted, in any
+        // order and with a search in it.
+        assert_eq!(f.places, [1, 2, 4]);
+        assert_eq!(pl_hits("pl:hits", SortKey::Name, o).1.places, [2, 4, 1]);
+        assert_eq!(pl_hits("pl:Hits k", SortKey::Playlist, o).1.places, [2]);
+        assert_eq!(pl_hits("pl:Vox;Hits", SortKey::Playlist, o).1.places, [1, 2, 2, 4]);
+        assert!(pl_hits("snare | pl:vox", SortKey::Name, o).1.places.is_empty());
         assert_eq!(pl_hits("pl:hits", SortKey::Name, o).0, ["Kick.wav", "Outside.wav", "Zap.wav"]);
         assert_eq!(pl_hits("pl:Hits k", SortKey::Playlist, o).0, ["Kick.wav"]);
         // Several playlists: one after the other, each file once.

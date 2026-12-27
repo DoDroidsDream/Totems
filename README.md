@@ -29,7 +29,9 @@ headings. It does two things, search and playback, and is built to be as fast as
   playlist (`pl:Impacts;Vox`), `pl:Im` + Tab the ones starting with "Im". In a `pl:` search,
   **Delete** takes the selected rows out of the playlist (never off the disk; **Ctrl+Z** puts
   them back) and
-  **Alt+↑ ↓** moves it. Each playlist is a `.m3u8` (one path per line, so REAPER, VLC and
+  **Alt+↑ ↓** moves it, as does dragging it (several selected rows move together). Each row
+  shows its place in the playlist; **#** above them goes back to the playlist's order after a
+  heading was clicked. Each playlist is a `.m3u8` (one path per line, so REAPER, VLC and
   foobar2000 open it) in `%APPDATA%\Totems\Playlists`; **File › Playlists…** moves the folder
   (to a synced drive, say) and lists them. **File › Export for Phone…** copies the ticked
   playlists and their files into one folder for the phone app (a second export copies only
@@ -131,7 +133,8 @@ headings. It does two things, search and playback, and is built to be as fast as
     back to its start, at its end); a click outside clears it.
   - **Right-drag** to draw a new selection from anywhere, inside the old one too (a left-drag
     there drags the WAV out instead).
-  - **Ctrl+drag** to scrub. The selection is kept.
+  - **Ctrl+drag** to scrub: it plays from where you press, and quieter while you drag. The
+    selection is kept.
   - **Drag its top edge** to make the strip taller or shorter (32–400 px); the height is kept
     between runs.
   - **Drag from inside the selection** (Windows) to drop that range as its own WAV. The file is
@@ -147,6 +150,8 @@ headings. It does two things, search and playback, and is built to be as fast as
   height (double-click the edge for the usual one). The rows end where it starts, so
   nothing in the list is out of reach behind it. In a window too low for it, it isn't drawn.
   Playback is bit-exact with it on, and switched off it costs nothing.
+- **Album artwork** (**View › Album Artwork**, or **Ctrl+Shift+E**): the selected file's cover, in
+  the analyser's place; one or the other.
 - **Volume** fader in the status bar, from +24 dB (for quiet files) down to −∞, with the most
   travel round 0 dB. It glides (30 ms) so moving it flows and never clicks, and output stays
   bit-exact at 0 dB. Above 0 dB the label turns orange in a thin box. Double-click resets to
@@ -181,6 +186,7 @@ headings. It does two things, search and playback, and is built to be as fast as
 | Ctrl+1 … Ctrl+0 | search a bookmarked folder (File › Bookmarks…) |
 | Ctrl+P / Ctrl+Shift+P | add the selected files / every result to a playlist (↑ ↓ Enter, or click) |
 | Ctrl+E | spectrum analyser on / off |
+| Ctrl+Shift+E | album artwork on / off |
 | Tab after `pl:` | fill in playlist names |
 | Delete, Ctrl+Z (in a `pl:` search, list focused) | take the selected rows out of their playlist / put them back |
 | Alt+↑ / Alt+↓ (in a `pl:` search) | move the row up / down in its playlist |
@@ -192,6 +198,7 @@ headings. It does two things, search and playback, and is built to be as fast as
 | right-click a Name cell | copy that file's full path, or every selected path if the row is one of several selected |
 | right-click a Path cell | copy the folder path (the status bar confirms) |
 | click ▶ in the status bar | go back to the playing file (selects it and scrolls to it) |
+| drag a row in a `pl:` search, in the playlist's order | move it, or every selected row, in the playlist |
 | drag a row out | copy the file, or every selected file, to wherever it's dropped (Windows) |
 | click waveform | move the playhead |
 | left-drag waveform | select a range and audition it |

@@ -16,13 +16,21 @@ use eframe::egui::{
     Stroke, TextFormat, Vec2, text::LayoutJob,
 };
 use egui_extras::{Column, TableBuilder};
+use art_ui::Artwork;
+use reorder::{Lift, Slide, Slip};
+use scrub::Scrub;
+use wave_ui::Tones;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::*;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+mod art_ui;
 mod export_ui;
+mod reorder;
+mod scrub;
 mod sync_ui;
+mod wave_ui;
 
 pub const APP_NAME: &str = "Totems";
 const ROW_H: f32 = 19.0;
@@ -69,8 +77,11 @@ pub struct Config {
     pub classic_dark: bool,
     /// The spectrum analyser above the waveform (View › Spectrum).
     pub spectrum: bool,
-    /// [Liam] How high the analyser was dragged to, in points (its top edge
-    /// is a handle). None: 4:1 like the reference (`spectrum::rows_above`).
+    /// The selected file's picture there instead (View › Album Artwork):
+    /// never both.
+    pub artwork: bool,
+    /// [Liam] How high either was dragged to, in points (its top edge is a
+    /// handle). None: 4:1 like the reference (`spectrum::rows_above`).
     pub spectrum_h: Option<f32>,
     /// File › Export for Phone: the folder the copies go to.
     pub export_dir: Option<PathBuf>,
@@ -121,6 +132,7 @@ impl Config {
             output_device: None,
             classic_dark: false,
             spectrum: false,
+            artwork: false,
             spectrum_h: None,
             export_dir: None,
             export_off: Vec::new(),
@@ -162,6 +174,7 @@ pub(crate) fn load_config(text: &str) -> Config {
             output_device: field(&fields, "output_device").unwrap_or_default(),
             classic_dark: field(&fields, "classic_dark").unwrap_or_default(),
             spectrum: field(&fields, "spectrum").unwrap_or_default(),
+            artwork: field(&fields, "artwork").unwrap_or_default(),
             spectrum_h: field(&fields, "spectrum_h").unwrap_or_default(),
             export_dir: field(&fields, "export_dir").unwrap_or_default(),
             export_off: field(&fields, "export_off").unwrap_or_default(),
@@ -170,6 +183,7 @@ pub(crate) fn load_config(text: &str) -> Config {
             sync_phones: field(&fields, "sync_phones").unwrap_or_default(),
         }
     });
+    c.artwork &= !c.spectrum;
     // B42: a NaN volume stuck in the playback glide; a huge one clipped.
     c.volume_db = if c.volume_db.is_finite() { c.volume_db.clamp(MIN_DB, MAX_DB) } else { 0.0 };
     c
@@ -382,11 +396,13 @@ impl Notice {
 #[derive(Default)]
 struct ScrollIntent {
     want: Option<u64>,
+    /// The next change is rows put down by hand: the list stays there.
+    stay: bool,
 }
 
 impl ScrollIntent {
     fn sent(&mut self, generation: u64, user_change: bool) {
-        if user_change {
+        if user_change && !std::mem::take(&mut self.stay) {
             self.want = Some(generation);
         }
     }
@@ -487,15 +503,25 @@ fn list_geom(view_h: f32, total_rows: usize) -> (usize, usize) {
     (view_rows, max_top)
 }
 
-/// The text of a row's cell, `pad` in from its left or right side, cut short
-/// ("…") where the cell ends, on `fill` if the row is selected. Painted
-/// straight into place: as a `Label` in its own layout each cell cost twice
-/// as much, on every frame.
-fn cell_text(ui: &mut egui::Ui, mut job: LayoutJob, pad: f32, right: bool, fill: Option<Color32>) {
-    let cell = ui.max_rect();
-    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(cell));
-    if let Some(fill) = fill {
-        painter.rect_filled(cell.expand2(Vec2::new(4.0, 0.0)), 0.0, fill);
+/// Text too long for its cell fades out over this many points before the
+/// cell's end. [Liam 2026-12-26, for the phone] In place of "…".
+const FADE: f32 = 24.0;
+
+/// The text of a row's cell, `pad` in from its left or right side, fading out
+/// where the cell ends if it's too long. `ground` is what the row is drawn
+/// on: its own colour if it's `selected`. Painted straight into place: as a
+/// `Label` in its own layout each cell cost twice as much, on every frame.
+/// `slide`: its row is on its way there, making room for a dragged one.
+fn cell_text(ui: &mut egui::Ui, mut job: LayoutJob, pad: f32, right: bool, ground: Color32, selected: bool, slide: Option<Slide>) {
+    let mut cell = ui.max_rect();
+    let mut clip = cell;
+    if let Some(s) = slide {
+        (clip.min.y, clip.max.y) = (cell.top() + s.above, cell.top() + s.below);
+        cell = cell.translate(Vec2::new(0.0, s.dy));
+    }
+    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(clip));
+    if selected {
+        painter.rect_filled(cell.expand2(Vec2::new(4.0, 0.0)), 0.0, ground);
     }
     if job.text.is_empty() {
         return;
@@ -508,16 +534,31 @@ fn cell_text(ui: &mut egui::Ui, mut job: LayoutJob, pad: f32, right: bool, fill:
     } else {
         (egui::Rect::from_min_max(egui::pos2(cell.left() + pad, cell.top()), cell.max), egui::Align2::LEFT_CENTER)
     };
-    job.wrap = egui::text::TextWrapping { max_width: room.width(), max_rows: 1, break_anywhere: true, ..Default::default() };
+    // A letter more than there is room for: the fade runs to the very end.
+    job.wrap = egui::text::TextWrapping { max_width: room.width() + job.sections[0].format.font_id.size, max_rows: 1, break_anywhere: true, overflow_character: None };
     job.halign = align.x();
     let galley = ui.fonts_mut(|f| f.layout_job(job));
-    let rect = align.align_size_within_rect(galley.size(), room);
-    if galley.elided {
-        // All of it on hover, as a label would.
-        let full = LayoutJob { sections: galley.job.sections.clone(), text: galley.job.text.clone(), ..Default::default() };
-        ui.interact(rect, ui.unique_id().with("text"), Sense::hover()).on_hover_text(full);
+    if !galley.elided && galley.size().x <= room.width() {
+        let rect = align.align_size_within_rect(galley.size(), room);
+        painter.galley(if right { rect.right_top() } else { rect.left_top() }, galley, Color32::PLACEHOLDER);
+        return;
     }
+    // Too long: from its start, also in a column that ends on the right (the
+    // last digits of a number would read as another number).
+    let rect = egui::Align2::LEFT_CENTER.align_size_within_rect(galley.size(), room);
+    // All of it on hover, as a label would.
+    let full = LayoutJob { sections: galley.job.sections.clone(), text: galley.job.text.clone(), ..Default::default() };
+    ui.interact(rect.intersect(room), ui.unique_id().with("text"), Sense::hover()).on_hover_text(full);
+    let painter = painter.with_clip_rect(painter.clip_rect().intersect(room));
     painter.galley(if right { rect.right_top() } else { rect.left_top() }, galley, Color32::PLACEHOLDER);
+    let mut fade = egui::Mesh::default();
+    for (x, color) in [(room.right() - FADE, Color32::TRANSPARENT), (room.right(), ground)] {
+        fade.colored_vertex(egui::pos2(x, cell.top()), color);
+        fade.colored_vertex(egui::pos2(x, cell.bottom()), color);
+    }
+    fade.add_triangle(0, 1, 2);
+    fade.add_triangle(1, 2, 3);
+    painter.add(egui::Shape::mesh(fade));
 }
 
 /// egui_extras is fitting the column to this frame's cells: take the room all
@@ -732,6 +773,8 @@ struct SearchRes {
     /// Playlist files not in the index; the playlists every row is from.
     missing: usize,
     lists: Vec<String>,
+    /// Each row's place in its playlist.
+    places: Vec<u32>,
 }
 
 fn spawn_searcher(
@@ -757,6 +800,7 @@ fn spawn_searcher(
                             highlights: q.highlights,
                             missing: found.missing,
                             lists: found.lists,
+                            places: found.places,
                         }
                     }
                     Err(e) => SearchRes {
@@ -767,6 +811,7 @@ fn spawn_searcher(
                         highlights: vec![],
                         missing: 0,
                         lists: vec![],
+                        places: vec![],
                     },
                 };
                 if rtx.send(res).is_err() {
@@ -804,22 +849,25 @@ struct Palette {
     /// [Liam] The strip between the search box and the headings, across the
     /// box's width. Dark: the box's and the list's #2B2B2B; else the frame's.
     search_gap: Color32,
-    /// The one blue: the waveform not yet played, the list's ▶ marker,
-    /// search matches (without a bold face) and the waveform selection.
+    /// The one blue: the list's ▶ marker, search matches (without a bold
+    /// face) and the ground of a waveform selection.
     accent: Color32,
-    /// The waveform already played (grey).
-    wave_played: Color32,
+    /// The waveform, its peaks and the loudness inside them (`wave_ui`):
+    /// not yet played, and already played (grey).
+    wave_next: Tones,
+    wave_played: Tones,
     /// With a waveform selection: everything outside it (greyed out).
+    wave_outside: Tones,
+    /// [Liam] The waveform inside a selection: lighter than `wave_next`, and
+    /// it stays that colour as it plays.
+    wave_sel: Tones,
+    /// Under the spectrum analyser's curve.
     wave_out: Color32,
-    /// [Liam] The waveform inside a selection: a lighter blue than `accent`,
-    /// and it stays that colour as it plays.
-    wave_sel: Color32,
     /// Selection edge crowns: fill and outline (the outline keeps the white
     /// crown visible on the light theme's white background).
     crown: Color32,
     crown_edge: Color32,
     playhead: Color32,
-    playhead_crown: Color32,
     /// The gap left of the waveform: darker than the background so it reads
     /// as padding.
     /// Pencil-thin outline around each column heading.
@@ -837,18 +885,18 @@ struct Palette {
 }
 
 impl Palette {
-    /// Colour of the waveform column centred at `x`. `play_x` is the
+    /// The tones of the waveform column centred at `x`. `play_x` is the
     /// playhead (None when not playing); `sel` the selection's x range.
     /// Not yet played is blue, played is grey. With a selection, the inside
     /// is a lighter blue that never greys as it plays, and everything
     /// outside is greyed out.
-    fn wave_color(&self, x: f32, play_x: Option<f32>, sel: Option<(f32, f32)>) -> Color32 {
+    fn wave_tones(&self, x: f32, play_x: Option<f32>, sel: Option<(f32, f32)>) -> Tones {
         let played = play_x.is_some_and(|p| x <= p);
         match sel {
-            Some((a, b)) if x < a || x > b => self.wave_out,
+            Some((a, b)) if x < a || x > b => self.wave_outside,
             Some(_) => self.wave_sel,
             _ if played => self.wave_played,
-            _ => self.accent,
+            _ => self.wave_next,
         }
     }
 }
@@ -869,14 +917,15 @@ const LIGHT: Palette = Palette {
     frame_bg: Color32::from_rgb(0xF0, 0xF0, 0xF0),
     search_gap: Color32::from_rgb(0xF0, 0xF0, 0xF0),
     accent: Color32::from_rgb(0x00, 0x78, 0xD7),
-    wave_played: Color32::from_rgb(0xA8, 0xB4, 0xC2),
+    wave_next: Tones::new([0xC3, 0xB3, 0xF2], [0x6A, 0x45, 0xD0]),
+    wave_played: Tones::new([0xCF, 0xD6, 0xDE], [0x93, 0xA0, 0xAF]),
+    wave_outside: Tones::new([0xE4, 0xE7, 0xEA], [0xCB, 0xD0, 0xD6]),
+    wave_sel: Tones::new([0xA9, 0x92, 0xEA], [0x93, 0x74, 0xE6]),
     wave_out: Color32::from_rgb(0xD6, 0xDA, 0xDF),
-    wave_sel: Color32::from_rgb(0x3D, 0x9B, 0xE9),
     crown: Color32::WHITE,
     crown_edge: Color32::from_rgb(0x6D, 0x6D, 0x6D),
     // White would vanish on the light theme's white strip.
     playhead: Color32::from_rgb(0x1E, 0x1E, 0x1E),
-    playhead_crown: Color32::from_rgb(0xF2, 0x7A, 0x00),
     header_border: Color32::from_rgb(0xA0, 0xA0, 0xA0),
     scroll_track: Color32::from_rgb(0xF0, 0xF0, 0xF0),
     scroll_handle: Color32::from_rgb(0xC2, 0xC2, 0xC2),
@@ -901,13 +950,14 @@ const DARK: Palette = Palette {
     frame_bg: Color32::from_rgb(0x1B, 0x1B, 0x1B),
     search_gap: Color32::from_rgb(0x2B, 0x2B, 0x2B),
     accent: Color32::from_rgb(0x3A, 0x9B, 0xEF),
-    wave_played: Color32::from_rgb(0x55, 0x60, 0x6C),
+    wave_next: Tones::new([0x5A, 0x3F, 0xB0], [0xB4, 0x97, 0xFF]),
+    wave_played: Tones::new([0x3F, 0x47, 0x50], [0x7A, 0x87, 0x95]),
+    wave_outside: Tones::new([0x2D, 0x30, 0x34], [0x46, 0x4B, 0x51]),
+    wave_sel: Tones::new([0x7D, 0x63, 0xD6], [0xD3, 0xC4, 0xFF]),
     wave_out: Color32::from_rgb(0x3A, 0x3E, 0x43),
-    wave_sel: Color32::from_rgb(0x7C, 0xC0, 0xFF),
     crown: Color32::WHITE,
     crown_edge: Color32::TRANSPARENT,
     playhead: Color32::WHITE,
-    playhead_crown: Color32::from_rgb(0xFF, 0x8C, 0x1A),
     header_border: Color32::BLACK,
     scroll_track: Color32::from_rgb(0x1B, 0x1B, 0x1B),
     scroll_handle: Color32::from_rgb(0x9E, 0x9E, 0x9E),
@@ -972,8 +1022,10 @@ pub struct App {
     /// in-progress selection drag.
     wsel: Option<(PathBuf, f64, f64)>,
     wave_drag: Option<f64>,
-    /// A Ctrl+left drag on the waveform is scrubbing.
-    wave_scrub: bool,
+    /// A Ctrl+left drag on the waveform, and how many dB it takes off the
+    /// volume at the moment (`fn level`).
+    scrub: Scrub,
+    dimmed: f32,
     /// The part of the file the waveform shows, the file it is for (another
     /// file starts unzoomed), and where the strip was last frame.
     wave_view: WaveView,
@@ -1001,6 +1053,8 @@ pub struct App {
     list_wheel_rows: i32,
     /// Heading cells of this frame, for their outlines.
     header_rects: Vec<egui::Rect>,
+    /// The row the pointer is on, as the table lights it in the next frame.
+    lit_row: Option<usize>,
     /// Where the list's scroll handle was grabbed (y within the handle).
     bar_grab: Option<f32>,
     /// Search caret: what it was last frame (cursor ends, text length) and
@@ -1041,10 +1095,17 @@ pub struct App {
     /// its rows come from (what Delete and Alt+↑↓ edit).
     res_missing: usize,
     res_lists: Vec<String>,
+    /// Each row's place in its playlist, from 1.
+    res_places: Vec<u32>,
+    /// Rows being dragged to another place in their playlist, and those last
+    /// put down (`reorder.rs`).
+    lift: Option<Lift>,
+    slip: Option<Slip>,
+    landed: Option<(std::ops::Range<usize>, Instant)>,
     /// The query named a playlist last frame (switching to playlist order).
     was_pl: bool,
     /// Removed playlist rows, newest last, for Ctrl+Z.
-    pl_undo: Vec<Vec<Removed>>,
+    pl_undo: Vec<PlUndo>,
     pl_menu: Option<PlMenu>,
     show_playlists: bool,
     /// File › Export for Phone… (`app/export_ui.rs`).
@@ -1064,8 +1125,10 @@ pub struct App {
     /// Something other than the search box (a dialog's text box) had the
     /// keyboard at the end of the last frame.
     other_text: bool,
-    /// The spectrum analyser while it's switched on.
+    /// What is over the bottom of the list, while it's switched on: the
+    /// spectrum analyser or the selected file's picture.
     spectrum: Option<Box<Spectrum>>,
+    artwork: Option<Artwork>,
     /// The safety copy of `cfg`.
     backup: Backup,
 }
@@ -1077,6 +1140,12 @@ enum PlRead {
     Waiting,
     Failed,
     Done,
+}
+
+/// What one Ctrl+Z undoes: rows taken out of playlists, or moved in one.
+struct PlUndo {
+    moved: bool,
+    rows: Vec<Removed>,
 }
 
 /// A row taken out of a playlist: where it was, to put it back.
@@ -1110,7 +1179,7 @@ impl App {
         // the first save would put the defaults over it.
         let busy = config_backup::copy_unreadable(stored.as_deref(), backup.as_deref());
         let backup = backup.filter(|_| !busy);
-        let (cfg, restored) = config_backup::load(stored.as_deref(), backup.as_deref());
+        let (mut cfg, restored) = config_backup::load(stored.as_deref(), backup.as_deref());
         let has_bold = crate::fonts::install(&cc.egui_ctx);
         // Clear selection exports left by the last run (or a crash).
         std::thread::spawn(|| crate::region::cleanup(crate::region::GRACE));
@@ -1122,6 +1191,9 @@ impl App {
         player.set_loop(cfg.looping);
         player.set_loop_crossfade(cfg.loop_xfade);
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 4);
+        if crate::preview_dir().is_some() {
+            cfg.playlist_dir = None; // his: a preview has playlists of its own
+        }
         let pl_dir = cfg.playlist_dir.clone().unwrap_or_else(crate::playlist::default_dir);
         let pl_io = crate::playlist::Io::start(repaint.clone());
         pl_io.load(pl_dir.clone(), 0);
@@ -1161,7 +1233,8 @@ impl App {
             drag_out: None,
             wsel: None,
             wave_drag: None,
-            wave_scrub: false,
+            scrub: Scrub::default(),
+            dimmed: 0.0,
             wave_view: WaveView::FULL,
             wave_view_for: None,
             wave_rect: None,
@@ -1182,6 +1255,7 @@ impl App {
             list_wheel_acc: 0.0,
             list_wheel_rows: 0,
             header_rects: Vec::new(),
+            lit_row: None,
             bar_grab: None,
             caret_key: None,
             caret_at: 0.0,
@@ -1203,6 +1277,10 @@ impl App {
             pl_look: None,
             res_missing: 0,
             res_lists: Vec::new(),
+            res_places: Vec::new(),
+            lift: None,
+            slip: None,
+            landed: None,
             was_pl: false,
             pl_undo: Vec::new(),
             pl_menu: None,
@@ -1217,6 +1295,7 @@ impl App {
             window_focused: true,
             other_text: false,
             spectrum: None,
+            artwork: None,
             backup: Backup::start(backup),
             cfg,
         }
@@ -1292,6 +1371,7 @@ impl App {
             self.highlights = r.highlights;
             self.res_missing = r.missing;
             self.res_lists = r.lists;
+            self.res_places = r.places;
             let scroll = self.scroll_intent.arrived(r.generation);
             self.reselect(scroll);
         }
@@ -1403,6 +1483,15 @@ impl App {
         play
     }
 
+    /// The file the waveform and the artwork show: the selected one, or
+    /// without one the one that plays. With its size and mtime from the
+    /// index: rewritten in place, it is read again (B34).
+    fn shown_file(&self) -> Option<(PathBuf, crate::workers::Stamp)> {
+        let path = self.sel_path.clone().or_else(|| self.player.current.as_ref().map(|c| c.path.clone()))?;
+        let stamp = self.res_index.as_ref().and_then(|ix| ix.find(&path).map(|i| (ix.size[i], ix.mtime[i]))).unwrap_or((0, 0));
+        Some((path, stamp))
+    }
+
     /// The waveform selection, if it belongs to `path`.
     fn selection_for(&self, path: &std::path::Path) -> Option<(f64, f64)> {
         self.wsel.as_ref().filter(|(p, _, _)| p == path).map(|(_, a, b)| (*a, *b))
@@ -1431,7 +1520,7 @@ impl App {
     /// hasn't had its turn, and from the last file back to the first.
     fn autoplay_next(&mut self) {
         // A waveform being dragged on stays put until it's let go.
-        if self.player.state() != State::Ended || self.wave_drag.is_some() || self.wave_scrub {
+        if self.player.state() != State::Ended || self.wave_drag.is_some() || self.scrub.held() || self.lift.is_some() {
             return;
         }
         let Some(cur) = self.player.current.clone() else { return };
@@ -1573,7 +1662,9 @@ impl App {
                 Done::Exists(file, why) => {
                     let name = file.file_name().unwrap_or_default().to_string_lossy();
                     self.notice = Some(Notice::error(format!("Not saved: {name} {why}")));
-                    // Show that one instead of ours.
+                    // Show that one instead of ours, where nothing was moved.
+                    let ours: Vec<String> = self.pls.lists.iter().filter(|l| l.file == file).map(|l| l.name.clone()).collect();
+                    self.pl_undo.retain(|s| !s.moved || s.rows.first().is_some_and(|u| !ours.contains(&u.list)));
                     Arc::make_mut(&mut self.pls).lists.retain(|l| l.file != file);
                     self.pl_lost.push(file);
                     self.pl_gen += 1;
@@ -1716,10 +1807,7 @@ impl App {
             n => format!("Removed {} from {names} · Ctrl+Z puts them back", fmt_int(n as u64)),
         };
         self.notice = Some(Notice::info(&text));
-        self.pl_undo.push(undo);
-        if self.pl_undo.len() > 100 {
-            self.pl_undo.remove(0);
-        }
+        self.undo_later(PlUndo { moved: false, rows: undo });
         if let Some((load_gen, playing)) = self.player.current.as_ref().map(|c| (c.load_gen, c.path.clone()))
             && paths.contains(&playing)
         {
@@ -1739,12 +1827,22 @@ impl App {
         self.wsel = None;
     }
 
-    /// Ctrl+Z: put the last removed rows back where they were.
+    fn undo_later(&mut self, step: PlUndo) {
+        self.pl_undo.push(step);
+        if self.pl_undo.len() > 100 {
+            self.pl_undo.remove(0);
+        }
+    }
+
+    /// Ctrl+Z: put the last removed or moved rows back where they were.
     fn undo_remove(&mut self) {
         if !self.playlists_ready() {
             return;
         }
-        let Some(group) = self.pl_undo.pop() else { return };
+        // A playlist that is gone since has no order to go back to.
+        let pls = &self.pls;
+        self.pl_undo.retain(|s| !s.moved || s.rows.first().is_some_and(|u| pls.get(&u.list).is_some()));
+        let Some(PlUndo { moved, rows: group }) = self.pl_undo.pop() else { return };
         let path = group.first().map(|u| u.path.clone());
         // Each playlist's rows are together, in the order they went.
         let mut group = group.into_iter().peekable();
@@ -1753,10 +1851,11 @@ impl App {
             while let Some(v) = group.next_if(|v| v.list == u.list) {
                 gone.push((v.at, v.path));
             }
-            self.edit_playlist(&u.list, |l| l.put_back(gone));
+            self.edit_playlist(&u.list, |l| if moved { l.move_back(gone) } else { l.put_back(gone) });
         }
         self.multi.clear();
         self.sel_path = path;
+        self.landed = None;
         self.notice = Some(Notice::info("Put back"));
     }
 
@@ -1961,6 +2060,9 @@ impl App {
         } else if consume_m(Modifiers::COMMAND, Key::P) {
             self.open_playlist_menu(ctx, false);
         }
+        if self.lift.is_some() && consume_m(Modifiers::NONE, Key::Escape) {
+            self.lift = None;
+        }
         if !self.res_lists.is_empty() && self.sel_row.is_some() {
             if consume_m(Modifiers::ALT, Key::ArrowUp) {
                 self.move_in_playlist(true);
@@ -2153,8 +2255,10 @@ impl App {
                 }
             }
         }
-        if consume_m(Modifiers::COMMAND, Key::E) {
-            self.cfg.spectrum = !self.cfg.spectrum;
+        if consume_m(Modifiers::COMMAND | Modifiers::SHIFT, Key::E) {
+            self.toggle_artwork();
+        } else if consume_m(Modifiers::COMMAND, Key::E) {
+            self.toggle_spectrum();
         }
         if consume_m(Modifiers::COMMAND, Key::F) || consume(Key::F3) || consume_m(Modifiers::COMMAND, Key::L) {
             self.list_focus = false;
@@ -2245,11 +2349,17 @@ impl App {
                 {
                     ui.close();
                 }
+                let (mut spectrum, mut artwork) = (self.cfg.spectrum, self.cfg.artwork);
                 if ui
-                    .checkbox(&mut self.cfg.spectrum, "Spectrum")
+                    .checkbox(&mut spectrum, "Spectrum")
                     .on_hover_text("A spectrum analyser above the waveform, of what's playing. Ctrl+E.")
                     .clicked()
                 {
+                    self.toggle_spectrum();
+                    ui.close();
+                }
+                if ui.checkbox(&mut artwork, "Album Artwork").on_hover_text("Ctrl+Shift+E").clicked() {
+                    self.toggle_artwork();
                     ui.close();
                 }
             });
@@ -2418,6 +2528,9 @@ impl App {
             });
             return;
         };
+        let carried = self.lift.is_some();
+        self.carry_rows(ui);
+        let carried = carried || self.lift.is_some();
         let results = self.results.clone();
         let font = FontId::proportional(13.0);
         let mut clicked: Option<(usize, bool)> = None;
@@ -2432,11 +2545,12 @@ impl App {
         // frame. One blank spacer row after the last lets the last real row
         // sit fully in view with the top still on a row boundary.
         let total_rows = results.len() + 1;
-        // The spectrum analyser covers the bottom of the list (`spectrum_ui`):
-        // the rows end where it starts, so each can be scrolled into view.
+        // The spectrum analyser or the artwork covers the bottom of the list
+        // (`section_ui`): the rows end where it starts, so each can be
+        // scrolled into view.
         let area = ui.available_rect_before_wrap();
         let room = Vec2::new(area.width(), area.height() - HEAD_H);
-        let above = self.spectrum.as_ref().and_then(|_| spectrum::rows_above(room, ROW_H, self.cfg.spectrum_h)).map(|rows| rows as f32 * ROW_H);
+        let above = self.has_section().then(|| spectrum::rows_above(room, ROW_H, self.cfg.spectrum_h)).flatten().map(|rows| rows as f32 * ROW_H);
         let view_h = above.or(self.list_rect.map(|r| r.height())).unwrap_or(0.0);
         let mut top =
             list_top_row(self.list_offset, view_h, total_rows, std::mem::take(&mut self.list_wheel_rows), self.scroll_to.take());
@@ -2511,6 +2625,7 @@ impl App {
         if self.list_rect.is_some() {
             tb = tb.vertical_scroll_offset(top as f32 * ROW_H);
         }
+        self.hold_rows(ui, top);
         let sel_row = self.sel_row;
         // Out of `self` while the rows are drawn (the headings borrow it).
         let multi = std::mem::take(&mut self.multi);
@@ -2525,6 +2640,9 @@ impl App {
         let mut marker: Option<egui::Pos2> = None;
         let mut sel_rect: Option<egui::Rect> = None;
         let mut sel_ys: Vec<egui::Rangef> = Vec::new();
+        // The row under the pointer in the last frame: egui_extras lights it.
+        let lit = self.lit_row.take().filter(|_| !carried);
+        let mut lit_row: Option<usize> = None;
         self.header_rects.clear();
         let out = tb.header(HEAD_H, |mut h| {
             h.col(|ui| self.header_cell(ui, "Name", Some(SortKey::Name), false, NAME_PAD));
@@ -2535,18 +2653,23 @@ impl App {
         })
         .body(|body| {
             body.rows(ROW_H, total_rows, |mut row| {
-                let r = row.index();
-                if r >= results.len() {
+                let at = row.index();
+                if at >= results.len() {
                     return blank_row(row);
                 }
+                let r = self.lift.as_ref().map_or(at, |l| l.row_at(at));
+                let slide = self.lift.as_ref().and_then(|l| l.slide(at));
                 let id = results[r] as usize;
                 let selected = sel_row == Some(r) || multi.contains(r);
                 row.set_selected(selected);
+                if carried {
+                    row.set_hovered(false); // egui lights the row the drag began on
+                }
                 let name = ix.name(id);
                 let path = ix.full_path(id);
                 let is_playing = playing_name.is_some_and(|n| n == name) && playing_path.as_ref() == Some(&path);
                 let color = p.text;
-                let fill = selected.then_some(sel_fill);
+                let ground = if selected { sel_fill } else if lit == Some(at) { p.hover } else { p.list_bg };
                 let sub = |text: String| LayoutJob::single_section(
                     text,
                     TextFormat { font_id: FontId::proportional(SUB_FONT), color, valign: Align::Center, ..Default::default() },
@@ -2563,23 +2686,26 @@ impl App {
                     // line at WAVE_PAD (see `wave_frame`).
                     if is_playing {
                         // Painted after the table, on the grey gutter.
-                        marker = Some(egui::pos2(ui.max_rect().left() + 2.0, ui.max_rect().center().y));
+                        marker = Some(egui::pos2(ui.max_rect().left() + 2.0, ui.max_rect().center().y + slide.map_or(0.0, |s| s.dy)));
                     }
-                    cell_text(ui, self.name_job(name, color, &font), NAME_PAD, false, fill);
+                    cell_text(ui, self.name_job(name, color, &font), NAME_PAD, false, ground, selected, slide);
                 });
                 // The cell, not the room its contents took: that's none.
-                let (_, path_cell) = row.col(|ui| cell_text(ui, sub(ix.dir_str(id).into()), CELL_PAD, false, fill));
+                let (_, path_cell) = row.col(|ui| cell_text(ui, sub(ix.dir_str(id).into()), CELL_PAD, false, ground, selected, slide));
                 let path_cell = path_cell.rect;
                 row.col(|ui| {
                     let len = match infos.get(&path, (ix.size[id], ix.mtime[id])) {
                         Some(Some(Info { duration: Some(d), .. })) => fmt_len(d),
                         _ => String::new(),
                     };
-                    cell_text(ui, sub(len), CELL_PAD, true, fill);
+                    cell_text(ui, sub(len), CELL_PAD, true, ground, selected, slide);
                 });
-                row.col(|ui| cell_text(ui, sub(fmt_size(ix.size[id])), CELL_PAD, true, fill));
-                row.col(|ui| cell_text(ui, sub(fmt_date(ix.mtime[id])), CELL_PAD, false, fill));
+                row.col(|ui| cell_text(ui, sub(fmt_size(ix.size[id])), CELL_PAD, true, ground, selected, slide));
+                row.col(|ui| cell_text(ui, sub(fmt_date(ix.mtime[id])), CELL_PAD, false, ground, selected, slide));
                 let resp = row.response();
+                if resp.hovered() {
+                    lit_row = Some(at);
+                }
                 // Ctrl+click on the Path cell opens the folder; anywhere
                 // else in the row it adds the row to the selection or takes
                 // it out.
@@ -2613,9 +2739,10 @@ impl App {
             });
         });
         self.multi = multi;
+        self.lit_row = lit_row;
         self.list_offset = out.state.clamped_offset().y;
-        // The scroll bar goes by the last frame's height unless the spectrum
-        // analyser sets it: once more if that has changed.
+        // The scroll bar goes by the last frame's height unless the section
+        // over the list sets it: once more if that has changed.
         if self.list_rect.is_none_or(|r| (r.height() - out.inner_rect.height()).abs() > 0.5) {
             ui.ctx().request_repaint();
         }
@@ -2651,10 +2778,14 @@ impl App {
         if let (Some(head), Some(list)) = (self.header_rects.first(), self.list_rect) {
             let right = ((area.left() + WAVE_PAD) * ppp).round() / ppp;
             painter.rect_filled(egui::Rect::from_min_max(egui::pos2(area.left(), head.top()), egui::pos2(right, area.bottom())), 0.0, p.frame_bg);
-            if let Some(at) = marker.filter(|m| list.y_range().contains(m.y)) {
+            let marker = marker.filter(|m| list.y_range().contains(m.y));
+            if let Some(at) = marker {
                 painter.text(at, egui::Align2::LEFT_CENTER, "▶", FontId::proportional(9.0), p.accent);
             }
+            self.places(ui, egui::Rangef::new(area.left(), right), top, marker.map(|m| m.y));
+            self.flash_landed(ui, egui::Rangef::new(right, border_x), top);
         }
+        let painter = ui.painter();
         // [Liam] The headings' top line is the first row that isn't grey:
         // at some scales (100 %) the list's dark fill starts a fraction of a
         // pixel above it and smudged it to two pixels. Grey up to the line.
@@ -2701,21 +2832,8 @@ impl App {
             }
         }
 
-        if let Some(r) = dragged
-            && DRAG_OUT_SUPPORTED
-        {
-            self.list_focus = true;
-            // [Liam] A drag from one of several selected rows takes them all.
-            if self.multi.len() > 1 && self.multi.contains(r) {
-                if self.multi.len() > MAX_DRAG {
-                    self.notice = Some(Notice::error(format!("Too many files to drag (most is {})", fmt_int(MAX_DRAG as u64))));
-                } else {
-                    self.drag_out = Some(DragOut::Files(self.multi.rows().filter_map(|r| self.entry_path(r)).collect()));
-                }
-            } else {
-                self.select(r, false, false);
-                self.drag_out = self.sel_path.clone().map(|p| DragOut::Files(vec![p]));
-            }
+        if let Some(r) = dragged {
+            self.drag_row(ui.ctx(), r);
         }
 
         if let Some(dir) = copy_dir {
@@ -2755,17 +2873,35 @@ impl App {
         }
     }
 
-    /// The spectrum analyser: over the bottom of the list, from the end of its
-    /// rows to the waveform's top line, its sides on columns L and A
-    /// (`wave_frame`).
-    fn spectrum_ui(&mut self, ui: &egui::Ui, wave: egui::Rect) {
+    fn toggle_spectrum(&mut self) {
+        self.cfg.spectrum = !self.cfg.spectrum;
+        self.cfg.artwork = false;
+    }
+
+    fn toggle_artwork(&mut self) {
+        self.cfg.artwork = !self.cfg.artwork;
+        self.cfg.spectrum = false;
+    }
+
+    /// Something is over the bottom of the list (`section_ui`).
+    fn has_section(&self) -> bool {
+        self.spectrum.is_some() || self.artwork.is_some()
+    }
+
+    /// The spectrum analyser or the selected file's picture: over the bottom
+    /// of the list, from the end of its rows to the waveform's top line, its
+    /// sides on columns L and A (`wave_frame`).
+    fn section_ui(&mut self, ui: &egui::Ui, wave: egui::Rect) {
         let p = self.pal();
-        let (Some(s), Some(list)) = (self.spectrum.as_mut(), self.list_rect) else { return };
+        let Some(list) = self.list_rect.filter(|_| self.has_section()) else { return };
         let ppp = ui.ctx().pixels_per_point();
         let snap = |x: f32, y: f32| egui::pos2((x * ppp).round() / ppp, (y * ppp).round() / ppp);
         let rect = egui::Rect::from_min_max(snap(wave.left() + WAVE_PAD, list.bottom()), snap(wave.right() - WAVE_PAD, wave.top()));
         if rect.height() < ROW_H {
-            s.rest(); // the window is too low for it (`spectrum::rows_above`)
+            // The window is too low for it (`spectrum::rows_above`).
+            if let Some(s) = &mut self.spectrum {
+                s.rest();
+            }
             return;
         }
         // [Liam] Its top edge is a handle: drag for another height (kept),
@@ -2783,6 +2919,11 @@ impl App {
             // Half a row on, so the edge turns up at the row nearest the pointer.
             self.cfg.spectrum_h = Some((wave.top() - at.y + ROW_H / 2.0).max(0.0));
         }
+        let file = self.artwork.as_ref().and_then(|_| self.shown_file());
+        if let Some(a) = &mut self.artwork {
+            a.show(ui, rect, &p, file, self.player.loading());
+        }
+        let Some(s) = &mut self.spectrum else { return };
         let colors = spectrum::Colors { bg: p.bg, edge: p.header_border, fill: p.wave_out, curve: p.playhead, accent: p.accent, text: p.text, dim: p.dim };
         let player = &self.player;
         let from = spectrum::Source {
@@ -2834,8 +2975,10 @@ impl App {
         if resp.is_pointer_button_down_on() {
             self.list_focus = true;
         }
+        let now = Instant::now();
         if !resp.dragged() && !resp.drag_stopped() {
-            (self.wave_drag, self.wave_scrub) = (None, false);
+            self.wave_drag = None;
+            self.scrub.end(now);
         }
         self.wave_rect = Some(rect);
         let wheel = std::mem::take(&mut self.wave_wheel);
@@ -2850,18 +2993,14 @@ impl App {
             painter.rect_filled(egui::Rect::from_x_y_ranges(x, rect.y_range()), 0.0, p.frame_bg);
         }
         let rect = egui::Rect::from_min_max(rect.min + Vec2::new(WAVE_PAD, 0.0), egui::pos2(wave_right, rect.bottom()));
-        let Some(path) = self.sel_path.clone().or_else(|| self.player.current.as_ref().map(|c| c.path.clone())) else {
-            return;
-        };
+        let Some((path, stamp)) = self.shown_file() else { return };
         if self.wave_view_for.as_ref() != Some(&path) {
             self.wave_view_for = Some(path.clone());
             self.wave_view = WaveView::FULL;
             // A drag on the last file means nothing on this one.
-            (self.wave_drag, self.wave_scrub) = (None, false);
+            self.wave_drag = None;
+            self.scrub.end(now);
         }
-        // The file's size and mtime from the index: a file rewritten in
-        // place gets a fresh waveform and Length (B34).
-        let stamp = self.res_index.as_ref().and_then(|ix| ix.find(&path).map(|i| (ix.size[i], ix.mtime[i]))).unwrap_or((0, 0));
         let wave = self.waves.get(&path, stamp);
         let is_current = self.player.current.as_ref().is_some_and(|c| c.path == path);
         let from_player = if is_current { self.player.info() } else { None };
@@ -2891,8 +3030,11 @@ impl App {
             (Some(d), true) if d > 0.0 => (pos / d).clamp(0.0, 1.0),
             _ => 0.0,
         };
+        let ppp = ui.ctx().pixels_per_point();
         let w = rect.width().max(1.0);
-        let cols = w as usize;
+        // A column for each of the screen's pixels, from this one on.
+        let first = (rect.left() * ppp).round();
+        let cols = ((rect.right() * ppp).round() - first).max(1.0) as usize;
         let mid = rect.center().y;
         let half = rect.height() * 0.5 - 4.0;
         // The file's length in frames, for the zoom's limit and close-ups.
@@ -2901,7 +3043,7 @@ impl App {
             .or_else(|| duration.map(|d| (d * rate as f64) as u64))
             .filter(|_| duration.is_some_and(|d| d > 0.0))
             .unwrap_or(0);
-        if is_current && state == State::Playing {
+        if is_current && state == State::Playing && !self.scrub.held() {
             self.wave_view = self.wave_view.following(self.wave_last_frac, frac);
         }
         self.wave_last_frac = frac;
@@ -2909,13 +3051,16 @@ impl App {
         if frames > 0 && wheel != [0.0; 3] {
             let at = resp.hover_pos().or_else(|| ui.ctx().pointer_latest_pos()).map_or(0.5, |h| ((h.x - rect.left()) / w).clamp(0.0, 1.0));
             // As far in as 8 points a sample.
-            let max = frames as f64 * 8.0 / cols.max(1) as f64;
+            let max = frames as f64 * 8.0 / w as f64;
             self.wave_view = self.wave_view.zoomed(wheel[0] as f64, at as f64, max).slid(-wheel[2] as f64).taller(wheel[1]);
         }
         let view = self.wave_view;
         let x_of = |f: f64| rect.left() + (view.x_of(f) as f32) * w;
         let in_view = |x: f32| x >= rect.left() - 0.5 && x <= rect.right() + 0.5;
-        let play_x = x_of(frac);
+        // While it is scrubbed the playhead stands under the pointer: the
+        // seeks come one in a while (`Scrub`).
+        let held = resp.interact_pointer_pos().filter(|_| self.scrub.held()).map(|at| at.x.clamp(rect.left(), rect.left() + w));
+        let play_x = held.unwrap_or(x_of(frac));
         let sel = self.selection_for(&path);
         // Selection as an x range on screen (zoomed in, it may reach past
         // either edge).
@@ -2933,23 +3078,21 @@ impl App {
                 painter.line_segment([egui::pos2(x, r.top()), egui::pos2(x, r.bottom())], Stroke::new(1.0, p.accent.gamma_multiply(0.7)));
             }
         }
-        let mut mesh = egui::Mesh::default();
-        let ppp = ui.ctx().pixels_per_point();
-        let snap = |v: f32| (v * ppp).round() / ppp;
-        let play_at = (frac > 0.0).then_some(play_x);
+        let play_at = (held.is_some() || frac > 0.0).then_some(play_x);
         // Zoomed in past the overview's blocks (fewer than one a column) a
         // long file has finer ones. Past those too, or while they haven't
         // been read as far as this: a close-up of the part in view, decoded
         // in the background. Until it arrives, or if the file can't be read
         // any more, the finest blocks there are stand in, in steps.
         let too_few = |blocks: f64| view.zoom > 1.0 && blocks / view.zoom < cols as f64;
-        let (fine, mut blocks) = (wave.fine.read(), expected as f64);
+        let (power, fine, fine_power) = (wave.power.read(), wave.fine.read(), wave.fine_power.read());
         let mut level: &[(f32, f32)] = &peaks;
+        let (mut loud, mut blocks, mut frames_each) = (&*power, expected as f64, block);
         let mut close_up = None;
         if frames > 0 && too_few(blocks) {
             if !fine.is_empty() {
-                level = &fine;
-                blocks = frames as f64 * FINE as f64 / block as f64;
+                (level, loud, frames_each) = (&fine, &fine_power, block / FINE);
+                blocks = frames as f64 / frames_each as f64;
             }
             let read_this_far = read.is_some() || view.blocks_at(cols - 1, cols, blocks).end <= level.len();
             if too_few(blocks) || !read_this_far {
@@ -2962,6 +3105,10 @@ impl App {
                 }
             }
         }
+        // The loudness needs no close-up: it changes more slowly than that.
+        let window = wave_ui::LOUD_WINDOW * rate as f64 / frames_each.max(1) as f64;
+        let loud = wave_ui::loudness(&view, cols, loud, blocks, window);
+        let mut columns = wave_ui::Columns::new(cols, ppp, mid, half);
         for x in 0..cols {
             let (mut lo, mut hi) = (0f32, 0f32);
             if let Some(bins) = &close_up {
@@ -2985,15 +3132,12 @@ impl App {
                     hi = hi.max(b);
                 }
             }
-            let (lo, hi) = (lo * view.gain, hi * view.gain);
-            let px = rect.left() + x as f32;
-            let y0 = snap(mid - hi.clamp(-1.0, 1.0) * half);
-            let y1 = snap(mid - lo.clamp(-1.0, 1.0) * half).max(y0 + 1.0 / ppp);
-            let c = p.wave_color(px + 0.5, play_at, sel_x);
-            mesh.add_colored_rect(egui::Rect::from_x_y_ranges(px..=px + 1.0, y0..=y1), c);
+            let px = first + x as f32;
+            let tones = p.wave_tones((px + 0.5) / ppp, play_at, sel_x);
+            columns.add(px, (lo * view.gain, hi * view.gain), loud[x] * view.gain, tones);
         }
-        painter.add(egui::Shape::mesh(mesh));
-        drop((peaks, fine));
+        painter.add(columns.shape());
+        drop((peaks, power, fine, fine_power));
         if wave.failed.load(Relaxed) {
             painter.text(rect.center(), egui::Align2::CENTER_CENTER, "No preview", FontId::proportional(12.0), p.dim);
         }
@@ -3018,23 +3162,11 @@ impl App {
                 painter.add(egui::Shape::convex_polygon(pts, p.crown, Stroke::new(1.0, p.crown_edge)));
             }
         }
-        // ...and a purple playhead with a small black-outlined orange square
-        // on top. Hidden once playback has ended, so it doesn't sit at the
-        // end of the timeline after a sound finishes.
-        if let Some(x) = play_at.filter(|x| in_view(*x) && state != State::Ended && !(is_current && self.player.loading())) {
-            painter.line_segment([egui::pos2(x, top), egui::pos2(x, rect.bottom())], Stroke::new(1.0, p.playhead));
-            let h = PLAYHEAD_CROWN_HALF;
-            // Keep the whole crown inside the strip at either end.
-            let cx = x.min(rect.right() - h - 1.0).max(rect.left() + h + 1.0);
-            // Flush under the strip's black top border: the crown's fill
-            // starts on the pixel row below it, so its one-pixel black
-            // outline's top side is the border itself. Snapped, so the
-            // outline is one crisp pixel.
-            let snap_px = |v: f32| (v * ppp).round() / ppp;
-            let y0 = snap_px(rect.top()) + 1.0 / ppp;
-            let x0 = snap_px(cx - h);
-            let crown = egui::Rect::from_min_size(egui::pos2(x0, y0), Vec2::splat(snap_px(h * 2.0)));
-            painter.rect(crown, 0.0, p.playhead_crown, Stroke::new(1.0 / ppp, Color32::BLACK), egui::StrokeKind::Outside);
+        // ...and the playhead. Hidden once playback has ended, so it doesn't
+        // sit at the end of the timeline after a sound finishes.
+        let shown = held.is_some() || (state != State::Ended && !(is_current && self.player.loading()));
+        if let Some(x) = play_at.filter(|x| in_view(*x) && shown) {
+            wave_ui::playhead(&painter, rect, x, &p);
         }
 
         // ---- interaction ------------------------------------------------
@@ -3070,7 +3202,7 @@ impl App {
                 Stroke::new(1.0, p.dim.gamma_multiply(0.6)),
             );
             let ctrl = ctx.input(|i| i.modifiers.command);
-            let icon = if self.wave_scrub || (ctrl && self.wave_drag.is_none()) {
+            let icon = if self.scrub.held() || (ctrl && self.wave_drag.is_none()) {
                 egui::CursorIcon::ResizeHorizontal
             } else if DRAG_OUT_SUPPORTED && self.wave_drag.is_none() && in_sel(t_at(h.x)) {
                 egui::CursorIcon::Grab
@@ -3081,9 +3213,24 @@ impl App {
         }
 
         use egui::PointerButton::{Primary, Secondary};
+        // [Liam 2026-12-27] As on the phone: Ctrl+press plays from there at
+        // once, at full level, and dragging on from it is quieter.
+        if resp.is_pointer_button_down_on() || resp.clicked() {
+            let (down, ctrl, pos) = ctx.input(|i| (i.pointer.primary_pressed(), i.modifiers.command, i.pointer.interact_pos()));
+            if down {
+                let t = pos.filter(|_| ctrl).map(|p| t_at(p.x));
+                self.scrub.press(t, now);
+                if let Some(t) = t {
+                    seek_or_play(self, t, false);
+                }
+            }
+        }
         let (left, right) = (resp.drag_started_by(Primary), resp.drag_started_by(Secondary));
-        if left && ctx.input(|i| i.modifiers.command) {
-            self.wave_scrub = true;
+        let scrubbing = self.scrub.held() || (left && ctx.input(|i| i.modifiers.command));
+        if scrubbing {
+            if let Some(pos) = resp.interact_pointer_pos().filter(|_| resp.dragged_by(Primary) || resp.drag_stopped_by(Primary)) {
+                self.scrub.to(t_at(pos.x));
+            }
         } else if left || right {
             let origin = ctx.input(|i| i.pointer.press_origin()).map(|o| t_at(o.x)).unwrap_or(0.0);
             if left && DRAG_OUT_SUPPORTED && let Some((a, b)) = sel.filter(|_| in_sel(origin)) {
@@ -3093,15 +3240,23 @@ impl App {
                 self.wsel = Some((path.clone(), origin, origin));
             }
         }
-        let selecting = (resp.dragged_by(Primary) && !self.wave_scrub) || resp.dragged_by(Secondary);
+        let selecting = (resp.dragged_by(Primary) && !scrubbing) || resp.dragged_by(Secondary);
         if let (Some(anchor), true) = (self.wave_drag, selecting)
             && let Some(pos) = resp.interact_pointer_pos()
         {
             let t = t_at(pos.x);
             self.wsel = Some((path.clone(), anchor.min(t), anchor.max(t)));
         }
-        if resp.drag_stopped_by(Primary) {
-            self.wave_scrub = false;
+        // Scrubbing keeps the selection.
+        let to = if resp.drag_stopped_by(Primary) {
+            self.scrub.end(now)
+        } else if resp.dragged_by(Primary) {
+            self.scrub.seek(now)
+        } else {
+            None // Esc: it ended the drag, and stopped the sound
+        };
+        if let Some(t) = to {
+            seek_or_play(self, t, false);
         }
         if (resp.drag_stopped_by(Primary) || resp.drag_stopped_by(Secondary)) && self.wave_drag.take().is_some() {
             match self.selection_for(&path) {
@@ -3117,13 +3272,30 @@ impl App {
         if resp.clicked()
             && let Some(pos) = resp.interact_pointer_pos()
         {
-            seek_or_play(self, t_at(pos.x), true);
+            let t = t_at(pos.x);
+            if !self.scrub.clicked() {
+                seek_or_play(self, t, true);
+            } else if !in_sel(t) {
+                self.wsel = None;
+            }
         }
-        let moved = ctx.input(|i| i.pointer.delta().x != 0.0);
-        if (resp.secondary_clicked() || (self.wave_scrub && resp.dragged_by(Primary) && moved))
+        if resp.secondary_clicked()
             && let Some(pos) = resp.interact_pointer_pos()
         {
-            seek_or_play(self, t_at(pos.x), false); // scrubbing keeps the selection
+            seek_or_play(self, t_at(pos.x), false);
+        }
+    }
+
+    /// The level that is set, less what a scrub takes off it.
+    fn level(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let dim = self.scrub.dim(now);
+        if dim != self.dimmed {
+            self.dimmed = dim;
+            self.player.set_volume_db(self.cfg.volume_db - dim);
+        }
+        if let Some(wait) = self.scrub.next(now) {
+            ctx.request_repaint_after(wait);
         }
     }
 
@@ -3234,7 +3406,7 @@ impl App {
         let mut s = String::new();
         if let Some(i) = self.player.info() {
             let d = i.duration.unwrap_or(0.0);
-            let pos = self.player.position().min(d.max(0.0));
+            let pos = self.scrub.at().unwrap_or_else(|| self.player.position()).min(d.max(0.0));
             s += &format!("{} / {}", fmt_time(pos), fmt_time(d));
             let desc = i.describe();
             if !desc.is_empty() {
@@ -3366,7 +3538,7 @@ impl App {
             }
         });
         if changed {
-            self.player.set_volume_db(self.cfg.volume_db);
+            self.player.set_volume_db(self.cfg.volume_db - self.dimmed);
         }
     }
 
@@ -3656,7 +3828,7 @@ impl App {
             ("Ctrl+1 … 0", "bookmarked folder"),
             ("Ctrl+P  (Shift)", "add selected files (all) to playlist"),
             ("Del  /  Ctrl+Z", "out of playlist / undo"),
-            ("Alt+↑ / ↓", "move in playlist"),
+            ("Alt+↑ / ↓  /  Drag", "move in playlist"),
             ("Ctrl+click path", "open in Explorer"),
             ("Right-click name", "copy path"),
             ("Right-click path", "copy folder"),
@@ -3666,7 +3838,7 @@ impl App {
             ("Click / drag wave", "seek / select"),
             ("Right-drag wave", "new selection"),
             ("Ctrl+drag wave", "scrub"),
-            ("Ctrl+E", "spectrum"),
+            ("Ctrl+E  (Shift)", "spectrum (album artwork)"),
         ];
         if DRAG_OUT_SUPPORTED {
             keys.push(("Drag row / selection", "copy file / WAV"));
@@ -3848,8 +4020,6 @@ const CELL_PAD: f32 = 6.0;
 const WHEEL_ROWS_PER_NOTCH: f32 = 3.0;
 /// Half the width of the waveform's selection and playhead crowns.
 const CROWN_HALF: f32 = 3.0;
-/// Half the size of the playhead's square crown (4 px, plus a 1 px outline).
-const PLAYHEAD_CROWN_HALF: f32 = 2.0;
 
 /// The most files one drag carries: Explorer and DAWs choke on more.
 const MAX_DRAG: usize = 1000;
@@ -4183,7 +4353,14 @@ impl eframe::App for App {
     /// before every `ui`, and alone while the window is minimised.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.player.poll();
+        if ctx.input(|i| !i.raw.focused || i.viewport().minimized == Some(true)) {
+            // Another program came to the front with the button held; it has
+            // the release too. Minimised, no frame is drawn to notice it.
+            (self.lift, self.slip) = (None, None);
+            self.scrub.end(Instant::now());
+        }
         self.autoplay_next();
+        self.level(ctx);
         if self.player.state() == State::Playing {
             ctx.request_repaint_after(next_look(self.player.time_left()));
         }
@@ -4229,14 +4406,19 @@ impl eframe::App for App {
         egui::Panel::top("menu")
             .frame(egui::Frame::new().fill(p.bg).inner_margin(egui::Margin::symmetric(2, 1)))
             .show(ui, |ui| self.menu(ui));
-        // View › Spectrum. Switched off there is no analyser at all. After the
-        // keys and the menu, before the list: it's there in the same frame.
+        // View › Spectrum or Album Artwork. Switched off there is nothing of
+        // either. After the keys and the menu, before the list: it's there in
+        // the same frame.
+        let had = self.has_section();
         if self.cfg.spectrum != self.spectrum.is_some() {
             self.player.shared.tap.set_on(self.cfg.spectrum);
             self.spectrum = self.cfg.spectrum.then(|| Box::new(Spectrum::new(&ctx, self.player.out_rate)));
-            if self.sel_rect.is_some() && self.sel_row.is_some() {
-                self.scroll_to = self.sel_row; // it mustn't pop up over the selected row
-            }
+        }
+        if self.cfg.artwork != self.artwork.is_some() {
+            self.artwork = self.cfg.artwork.then(|| Artwork::new(&ctx));
+        }
+        if had != self.has_section() && self.sel_rect.is_some() && self.sel_row.is_some() {
+            self.scroll_to = self.sel_row; // it mustn't pop up over the selected row
         }
         // [Liam] No egui separator under the search panel: over the headings
         // it doubled their black top line. Grey panel meets grey gutter and
@@ -4381,8 +4563,9 @@ impl eframe::App for App {
             .frame(egui::Frame::new().fill(p.bg))
             .show(ui, |ui| self.waveform(ui));
         ui.set_style(saved);
+        self.level(&ctx);
         egui::CentralPanel::default().frame(egui::Frame::new().fill(p.list_bg)).show(ui, |ui| self.table(ui));
-        self.spectrum_ui(ui, wave.response.rect);
+        self.section_ui(ui, wave.response.rect);
         self.wave_frame(ui, wave.response.rect);
 
         if self.show_folders {
@@ -4947,17 +5130,17 @@ mod tests {
         for p in [LIGHT, DARK, DARK_CLASSIC] {
             let sel = Some((100.0, 200.0));
             let play = Some(150.0);
-            assert_eq!(p.wave_color(50.0, play, sel), p.wave_out, "played but outside: grey");
-            assert_eq!(p.wave_color(250.0, play, sel), p.wave_out, "unplayed, outside: grey");
+            assert_eq!(p.wave_tones(50.0, play, sel), p.wave_outside, "played but outside: grey");
+            assert_eq!(p.wave_tones(250.0, play, sel), p.wave_outside, "unplayed, outside: grey");
             // [Liam] Inside the selection: lighter blue, played or not.
-            assert_eq!(p.wave_color(120.0, play, sel), p.wave_sel, "inside, played: never grey");
-            assert_eq!(p.wave_color(180.0, play, sel), p.wave_sel, "inside, not yet played");
-            assert_eq!(p.wave_color(180.0, None, sel), p.wave_sel, "inside, stopped");
-            assert_ne!(p.wave_sel, p.accent);
+            assert_eq!(p.wave_tones(120.0, play, sel), p.wave_sel, "inside, played: never grey");
+            assert_eq!(p.wave_tones(180.0, play, sel), p.wave_sel, "inside, not yet played");
+            assert_eq!(p.wave_tones(180.0, None, sel), p.wave_sel, "inside, stopped");
+            assert_ne!(p.wave_sel, p.wave_next);
             // No selection: played grey, not yet played blue.
-            assert_eq!(p.wave_color(50.0, play, None), p.wave_played);
-            assert_eq!(p.wave_color(250.0, play, None), p.accent);
-            assert_eq!(p.wave_color(50.0, None, None), p.accent, "stopped: all blue");
+            assert_eq!(p.wave_tones(50.0, play, None), p.wave_played);
+            assert_eq!(p.wave_tones(250.0, play, None), p.wave_next);
+            assert_eq!(p.wave_tones(50.0, None, None), p.wave_next, "stopped: all of it to come");
         }
     }
 
@@ -5126,6 +5309,7 @@ mod app_tests {
         pub dir: PathBuf,
         /// When eframe would next wake a minimised window.
         due: Arc<parking_lot::Mutex<Option<Instant>>>,
+        pub focused: bool,
     }
 
     impl Rig {
@@ -5155,7 +5339,7 @@ mod app_tests {
             let settings = Settings(ron::to_string(&cfg).unwrap());
             let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
             cc.storage = Some(&settings);
-            let mut rig = Rig { app: App::new(&cc), ctx, frame: eframe::Frame::_new_kittest(), dir, due };
+            let mut rig = Rig { app: App::new(&cc), ctx, frame: eframe::Frame::_new_kittest(), dir, due, focused: true };
             rig.app.player.finish_opening();
             if rig.app.player.device_error.is_some() {
                 eprintln!("no output device; skipping");
@@ -5167,14 +5351,15 @@ mod app_tests {
         }
 
         /// Draw one frame of a visible window.
-        fn frame(&mut self, events: Vec<Event>) {
+        pub fn frame(&mut self, events: Vec<Event>) {
             self.draw(events);
         }
 
-        fn draw(&mut self, events: Vec<Event>) -> egui::FullOutput {
+        pub fn draw(&mut self, events: Vec<Event>) -> egui::FullOutput {
             let mut raw = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 600.0))),
                 events,
+                focused: self.focused,
                 ..Default::default()
             };
             let (app, frame) = (&mut self.app, &mut self.frame);
@@ -5379,6 +5564,119 @@ mod app_tests {
         assert_eq!(whole, 1, "no tooltip for {dir}");
     }
 
+    /// Text too long for its column fades out at the column's end into what
+    /// its row is drawn on; text that fits is drawn as it is.
+    #[test]
+    fn long_text_fades_into_its_row() {
+        let Some(mut r) = Rig::new("a-folder-whose-name-is-far-too-long-for-the-path-column-of-a-window-as-narrow-as-this", &[0.1; 3], |c| c.autoplay = false) else { return };
+        r.app.select(0, false, false);
+        r.app.list_focus = true;
+        let list = r.app.list_rect.unwrap();
+        r.frame(vec![Event::PointerMoved(egui::pos2(r.app.header_rects[3].center().x, list.top() + ROW_H * 1.5))]);
+        r.frame(Vec::new());
+        let shapes = r.draw(Vec::new()).shapes;
+        let mut fades: Vec<(f32, f32, Color32)> = shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Mesh(m) if m.vertices.len() == 4 && m.vertices[0].color == Color32::TRANSPARENT && m.vertices[2].color.is_opaque() => {
+                    let (from, to) = (m.vertices[0].pos, m.vertices[3].pos);
+                    assert_eq!(to.x - from.x, FADE);
+                    Some((to.x, ((from.y + to.y) * 0.5 - list.top()) / ROW_H, m.vertices[2].color))
+                }
+                _ => None,
+            })
+            .collect();
+        fades.sort_by(|a, b| a.1.total_cmp(&b.1));
+        // The three folders; the names, "0.wav", have room. (The dates, past
+        // the edge of so narrow a window, fade too.)
+        let (p, end) = (r.app.pal(), r.app.header_rects[1].right());
+        fades.retain(|f| f.0 <= end);
+        assert_eq!(fades.iter().map(|f| f.2).collect::<Vec<_>>(), [p.sel, p.hover, p.list_bg], "{fades:?}");
+        assert!(fades.iter().zip([0.5, 1.5, 2.5]).all(|(f, y)| (f.1 - y).abs() < 0.1 && (0.0..8.0).contains(&(end - f.0))), "{fades:?}, column to {end}");
+        let ends = |s: &egui::Shape| match s {
+            egui::Shape::Text(t) => t.galley.rows.iter().any(|r| r.glyphs.last().is_some_and(|g| g.chr == '…')),
+            _ => false,
+        };
+        assert!(!shapes.iter().any(|s| s.clip_rect.top() >= list.top() && ends(&s.shape)));
+    }
+
+    /// What was cut off always shows, also before a character wider than the
+    /// font is high, as № is.
+    #[test]
+    fn nothing_is_cut_without_a_fade() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let text = "Симфония №5.mp3";
+        for w in 60..260 {
+            let cell = egui::Rect::from_min_size(egui::pos2(8.0, 8.0), Vec2::new(w as f32 * 0.5, ROW_H));
+            let mut fits = false;
+            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                fits = ui.painter().layout_no_wrap(text.into(), FontId::proportional(13.0), Color32::WHITE).size().x <= cell.width();
+                let job = LayoutJob::single_section(text.into(), TextFormat { font_id: FontId::proportional(13.0), ..Default::default() });
+                ui.scope_builder(egui::UiBuilder::new().max_rect(cell), |ui| cell_text(ui, job, 0.0, false, Color32::BLACK, false, None));
+            });
+            let faded = out.shapes.iter().any(|s| matches!(s.shape, egui::Shape::Mesh(_)));
+            assert_eq!(faded, !fits, "in {} points", cell.width());
+        }
+    }
+
+    /// Ctrl+drag over the waveform: a seek now and then and not for every
+    /// move, quieter, the playhead under the pointer. Let go, it is where the
+    /// pointer was, the level comes back, and the selection is still there.
+    #[test]
+    fn ctrl_drag_scrubs() {
+        let Some(mut r) = Rig::new("scrub", &[30.0], |c| c.volume_db = -40.0) else { return };
+        r.play(0);
+        r.frames_until(|a| !a.player.loading() && a.player.info().is_some());
+        r.app.wsel = Some((r.dir.join("0.wav"), 1.0, 2.0));
+        let gain = |r: &Rig| r.app.player.shared.volume.get();
+        let full = gain(&r);
+        let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::COMMAND };
+        let mut x = 0.2;
+        let at = r.on_wave(x);
+        let before = r.app.player.current.as_ref().unwrap().generation;
+        r.frame(vec![Event::ModifiersChanged(Modifiers::COMMAND), Event::PointerMoved(at), button(at, true)]);
+        assert!(r.app.player.current.as_ref().unwrap().generation != before && gain(&r) == full, "the press seeks, at full level");
+        let mut seeks = std::collections::BTreeSet::from([r.app.player.current.as_ref().unwrap().generation]);
+        let (t, mut frames) = (Instant::now(), 0);
+        while t.elapsed() < Duration::from_millis(400) {
+            x += 0.004;
+            r.frame(vec![Event::PointerMoved(r.on_wave(x))]);
+            seeks.insert(r.app.player.current.as_ref().unwrap().generation);
+            frames += 1;
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        assert!(frames > 20 && (3..=6).contains(&seeks.len()), "{} seeks in {frames} moves", seeks.len());
+        assert!((gain(&r) / full - 10f32.powf(-12.0 / 20.0)).abs() < 1e-3, "12 dB down: {} of {full}", gain(&r));
+        let (color, want) = (r.app.pal().playhead, r.on_wave(x).x);
+        let heads: Vec<f32> = r.draw(Vec::new()).shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Rect(b) if b.fill == color && b.rect.width() < 2.0 => Some(b.rect.left()),
+            _ => None,
+        }).collect();
+        assert!(heads.len() == 1 && (heads[0] - want).abs() <= 1.0, "{heads:?} under {want}");
+        // It moves on and is let go in the same frame.
+        x += 0.1;
+        let at = r.on_wave(x);
+        r.frame(vec![Event::PointerMoved(at), button(at, false)]);
+        let sought = r.app.player.current.as_ref().unwrap().requested_pos;
+        assert!((sought - x as f64 * 30.0).abs() < 0.05, "{sought} s for {x} of 30");
+        let t = Instant::now();
+        r.frame(Vec::new());
+        assert!(gain(&r) < full * 0.5);
+        r.frames_until(|a| a.player.shared.volume.get() == full);
+        assert!(t.elapsed() > Duration::from_millis(200), "back in {:?}", t.elapsed());
+        assert!(r.app.wsel.is_some() && !r.app.scrub.held());
+        // Another program comes to the front with the button held: the level
+        // is back, though nothing says that the button was let go.
+        let at = r.on_wave(0.5);
+        r.frame(vec![Event::ModifiersChanged(Modifiers::COMMAND), Event::PointerMoved(at), button(at, true)]);
+        r.frame(vec![Event::PointerMoved(r.on_wave(0.52))]);
+        assert!(r.app.scrub.held() && gain(&r) < full * 0.5);
+        r.focused = false;
+        r.frames_until(|a| a.player.shared.volume.get() == full);
+        assert!(!r.app.scrub.held());
+    }
+
     /// What start-up does on the UI thread before and at the first frame.
     #[test]
     #[ignore]
@@ -5424,7 +5722,9 @@ mod app_tests {
             r.frames_until(|a| a.wave_rect.is_some());
             std::thread::sleep(Duration::from_secs(1));
             r.frames_until(|a| !a.indexer.scanning.load(Relaxed));
-            let dirs: Vec<String> = (0..3300).map(|i| format!("F:\\Samples\\Vendor {}\\Library number {i}\\Impacts & Whooshes", i % 50)).collect();
+            // TOTEMS_CUT=1: paths too long for their column.
+            let tail = if std::env::var_os("TOTEMS_CUT").is_some() { " and a good deal more than the column has room for" } else { "" };
+            let dirs: Vec<String> = (0..3300).map(|i| format!("F:\\Samples\\Vendor {}\\Library number {i}\\Impacts & Whooshes{tail}", i % 50)).collect();
             let entries = (0..79_000usize).map(|i| RawEntry {
                 dir: (i * 7919 % 3300) as u32,
                 name: format!("Impact_Metal_Door Slam_{i:06}_Stereo.wav"),
@@ -5940,6 +6240,7 @@ mod app_tests {
     #[test]
     fn only_the_left_button_drags_a_file_out() {
         let Some(mut r) = Rig::new("rdrag", &[0.1; 5], |c| c.autoplay = false) else { return };
+        r.app.cfg.sort = SortKey::Name; // in the playlist's order it moves the row
         let a = r.app.list_rect.unwrap().left_top() + Vec2::new(60.0, ROW_H * 2.5);
         let ctx = egui::Context::default();
         crate::fonts::install(&ctx);
@@ -6018,11 +6319,53 @@ mod app_tests {
         assert!(!app.cfg.dark && app.notice.is_none(), "good settings win over the copy");
     }
 
+    /// View › Album Artwork shows the selected file's picture: the same one
+    /// in the next file isn't loaded again, and a file without one has none.
+    /// It and the analyser are never both there.
+    #[test]
+    fn the_artwork_follows_the_selection() {
+        use art_ui::tests::{halves, with_cover};
+        let Some(mut r) = Rig::new("art", &[0.1; 4], |c| (c.autoplay, c.artwork) = (false, true)) else { return };
+        let cover = |left| with_cover(&halves(300, 200, left, [9, 9, 9], image::ImageFormat::Png));
+        for (i, left) in [(0, [200, 0, 0]), (1, [200, 0, 0]), (2, [0, 0, 200])] {
+            std::fs::write(r.dir.join(format!("{i}.wav")), cover(left)).unwrap();
+        }
+        let up = |r: &mut Rig, row: usize| {
+            r.app.select(row, false, false);
+            let file = r.dir.join(format!("{row}.wav"));
+            r.frames_until(|a| a.artwork.as_ref().unwrap().up().is_some_and(|(p, _)| p == file));
+            r.app.artwork.as_ref().unwrap().up().unwrap().1
+        };
+        let (a, b, c) = (up(&mut r, 0), up(&mut r, 1), up(&mut r, 2));
+        assert!(a.is_some() && a == b && c.is_some() && c != a, "{a:?} {b:?} {c:?}");
+        assert_eq!(up(&mut r, 3), None);
+        let a = up(&mut r, 0);
+        // Drawn above the waveform, in its own proportions.
+        let shapes = r.draw(Vec::new()).shapes;
+        let picture = shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Mesh(m) if Some(m.texture_id) == a => Some(m.calc_bounds()),
+            _ => None,
+        });
+        let (picture, list, wave) = (picture.expect("drawn"), r.app.list_rect.unwrap(), r.app.wave_rect.unwrap());
+        assert!(picture.top() > list.bottom() && picture.bottom() <= wave.top() + 0.01, "{picture:?} between {list:?} and {wave:?}");
+        assert!((picture.width() / picture.height() - 1.5).abs() < 0.02 && (picture.center().x - wave.center().x).abs() < 1.0);
+        let on = |r: &mut Rig, modifiers| {
+            r.frame(vec![Event::ModifiersChanged(modifiers), press(Key::E, modifiers)]);
+            (r.app.spectrum.is_some(), r.app.artwork.is_some())
+        };
+        let shift = Modifiers::COMMAND | Modifiers::SHIFT;
+        let seen: Vec<_> = [Modifiers::COMMAND, shift, shift, Modifiers::COMMAND, Modifiers::COMMAND].map(|m| on(&mut r, m)).into();
+        assert_eq!(seen, [(true, false), (false, true), (false, false), (true, false), (false, false)]);
+        let both = Config { spectrum: true, artwork: true, ..Config::without_roots() };
+        let both = load_config(&ron::to_string(&both).unwrap());
+        assert!(both.spectrum && !both.artwork);
+    }
+
     /// The playhead's crown panicked in a window with no room for it.
     #[test]
     fn any_window_size_can_be_drawn() {
-        for h in [None, Some(0.0), Some(1e30), Some(f32::NAN), Some(-50.0)] {
-            let Some(mut r) = Rig::new("size", &[0.5; 40], |c| (c.spectrum, c.spectrum_h) = (true, h)) else { return };
+        for (art, h) in [(false, None), (false, Some(0.0)), (false, Some(1e30)), (true, Some(f32::NAN)), (true, Some(-50.0)), (true, None)] {
+            let Some(mut r) = Rig::new("size", &[0.5; 40], |c| (c.spectrum, c.artwork, c.spectrum_h) = (!art, art, h)) else { return };
             r.play(3);
             r.app.wsel = Some((r.dir.join("3.wav"), 0.1, 0.2));
             for (w, h) in [(420.0, 240.0), (84.0, 48.0), (30.0, 20.0), (24.0, 24.0), (1.0, 1.0), (0.0, 0.0), (4000.0, 90.0), (900.0, 600.0)] {
@@ -6145,7 +6488,7 @@ mod app_tests {
                     table.body(|mut b| {
                         for t in cells {
                             let job = LayoutJob::simple_singleline(t.into(), FontId::proportional(13.0), Color32::WHITE);
-                            b.row(ROW_H, |mut row| _ = row.col(|ui| cell_text(ui, job, NAME_PAD, false, None)));
+                            b.row(ROW_H, |mut row| _ = row.col(|ui| cell_text(ui, job, NAME_PAD, false, Color32::BLACK, false, None)));
                         }
                     });
                 });

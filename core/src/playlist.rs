@@ -433,6 +433,10 @@ impl Playlist {
         // As it is now, without what this puts back: a file that was in the
         // list twice comes back twice.
         let have: std::collections::HashSet<String> = self.paths.iter().map(|p| key(p)).collect();
+        self.put_in(gone, |p| !have.contains(&key(p)));
+    }
+
+    fn put_in(&mut self, gone: Vec<(usize, PathBuf)>, wanted: impl Fn(&Path) -> bool) {
         let mut old = std::mem::take(&mut self.paths).into_iter();
         let mut out = Vec::with_capacity(old.len() + gone.len());
         for (k, (at, p)) in gone.into_iter().enumerate() {
@@ -440,12 +444,41 @@ impl Playlist {
                 let Some(o) = old.next() else { break };
                 out.push(o);
             }
-            if !have.contains(&key(&p)) {
+            if wanted(&p) {
                 out.push(p);
             }
         }
         out.extend(old);
         self.paths = out;
+    }
+
+    /// Move `paths` (any spelling) as one block to just before `beside`, or
+    /// just `after` it, in the order they have in the list. Returns where
+    /// they were, for [`Playlist::move_back`]; nothing if `beside` isn't in
+    /// the list or is one of them, and then nothing moves.
+    pub fn move_beside(&mut self, paths: &[PathBuf], beside: &Path, after: bool) -> Vec<(usize, PathBuf)> {
+        let was = self.remove_all(paths);
+        let Some(at) = self.index_of(beside) else {
+            self.put_back(was);
+            return Vec::new();
+        };
+        let at = at + after as usize;
+        self.paths.splice(at..at, was.iter().map(|(_, p)| p.clone()));
+        was
+    }
+
+    /// Undo [`Playlist::move_beside`]. One that has left the list since then
+    /// stays out of it.
+    pub fn move_back(&mut self, mut was: Vec<(usize, PathBuf)>) {
+        // As many of each as were moved: a copy added since stays too.
+        let mut left = std::collections::HashMap::<String, usize>::new();
+        for (_, p) in &was {
+            *left.entry(key(p)).or_default() += 1;
+        }
+        let mut one_less = |p: &Path| left.get_mut(&key(p)).filter(|n| **n > 0).map(|n| *n -= 1).is_some();
+        self.paths.retain(|p| !one_less(p));
+        was.retain(|(_, p)| !one_less(p));
+        self.put_in(was, |_| true);
     }
 }
 
@@ -1382,5 +1415,39 @@ mod tests {
         assert!(!whole, "{text}");
         assert!(text.starts_with('a') && text.ends_with(".wav"));
         assert_eq!(ansi::decode_from(1252, b"T\xfcr"), ("Tür".into(), true));
+    }
+
+    #[test]
+    fn a_block_moves_and_comes_back() {
+        let p = |s: &str| s.chars().map(|c| PathBuf::from(format!("/m/{c}.wav"))).collect::<Vec<_>>();
+        let list = |s: &str| Playlist { name: "t".into(), file: PathBuf::new(), paths: p(s) };
+        for (from, what, beside, after, want) in [
+            ("abcdef", "b", "d", true, "acdbef"),
+            ("abcdef", "e", "a", false, "eabcdf"),
+            ("abcdef", "eb", "f", true, "acdfbe"),
+            ("abcdef", "acf", "d", false, "bacfde"),
+            ("abcdef", "ab", "b", true, "abcdef"),
+            ("abcdef", "a", "z", true, "abcdef"),
+            ("abcabd", "a", "d", true, "bcbdaa"),
+        ] {
+            let mut l = list(from);
+            let was = l.move_beside(&p(what), &p(beside)[0], after);
+            assert_eq!(l.paths, p(want), "{what} beside {beside} of {from}");
+            assert_eq!(was.is_empty(), from == want);
+            l.move_back(was);
+            assert_eq!(l.paths, p(from), "{what} back into {from}");
+        }
+        // One taken out since stays out.
+        let mut l = list("abcdef");
+        let was = l.move_beside(&p("bc"), &p("f")[0], true);
+        l.remove_all(&p("c"));
+        l.move_back(was);
+        assert_eq!(l.paths, p("abdef"));
+        // A copy another program added since is still there.
+        let mut l = list("abc");
+        let was = l.move_beside(&p("a"), &p("c")[0], true);
+        l.paths.extend(p("a"));
+        l.move_back(was);
+        assert_eq!(l.paths, p("abca"));
     }
 }

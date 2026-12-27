@@ -65,8 +65,10 @@ numbers go stale.
 | File › Phone Sync…, and the server's life in the app | not in `app.rs`: `src/app/sync_ui.rs` (`fn sync_window`, `fn pump_sync`; the playlist tick rows and the wording of counts are `export_ui.rs`'s); announcing the PC on the network is `src/advert.rs` |
 | File › Export for Phone… | not in `app.rs`: `src/app/export_ui.rs` (a child module, so it uses `folder_entry_row`, `tick_square`, `Notice`) |
 | Results list: headings, rows, clicks, scrolling | `fn header_cell`, `fn table`, `fn name_job`, `fn list_top_row`, `fn bar_handle`, `struct ScrollIntent` |
-| Waveform strip, time selection, scrub, wheel zoom | `fn waveform`, `fn wave_frame`, `fn selection_for`, `fn consume_seek`, `struct WaveView` (wheel events are taken in `raw_input_hook`, as the list's are) |
-| Spectrum analyser: its place, on and off | `fn spectrum_ui`, `above` in `fn table`, `cfg.spectrum` in `App::ui`; the drawing is `src/spectrum.rs`; the analysis and the motion are `core/src/spectrum.rs`, the tap `core/src/tap.rs` |
+| Waveform strip, time selection, scrub, wheel zoom | `fn waveform`, `fn wave_frame`, `fn selection_for`, `fn consume_seek`, `struct WaveView` (wheel events are taken in `raw_input_hook`, as the list's are); the drawing (peaks, the loudness in them, the play mark) is `src/app/wave_ui.rs`, the scrub's seeks and level `src/app/scrub.rs`, applied in `fn level` (as on the phone: the press seeks at once at full level, then one seek per 120 ms, 12 dB down, and the level comes back over 0.25 s) |
+| Rows dragged into another order or out of the window, the places in the gutter | `src/app/reorder.rs` (`fn carry_rows`, `fn put_down`, `fn places`) |
+| Album artwork above the waveform | `src/app/art_ui.rs` |
+| Spectrum analyser: its place, on and off | `fn section_ui` (the artwork's place too), `above` in `fn table`, `cfg.spectrum` in `App::ui`; the drawing is `src/spectrum.rs`; the analysis and the motion are `core/src/spectrum.rs`, the tap `core/src/tap.rs` |
 | Status bar, transport icon, messages | `fn status`, `fn player_status`, `fn paint_transport`, `struct Notice`, `fn go_to_playing` |
 | Volume fader | `fn volume_ui`, `fn fader_db`, `fn fader_pos` |
 | Search box caret, bars between pasted paths | `fn paint_caret`, `fn search_job` |
@@ -159,7 +161,7 @@ peaks in it.
   drawn in purple, grey once played: the peaks dark (`#5A3FB0`) with the loudness of each
   column light (`#B497FF`) inside them, a column a pixel (1,170 on his phone; the RMS at 1.4
   times its height, never out of the peaks). The loudness comes from the core's
-  `Waves::with_power` (the mean square of each block, read under the peaks' guard) and
+  `Want::power` (the mean square of each block, read under the peaks' guard) and
   `totems_wave` gives it beside the (min, max) pairs; a touch seeks at once, at full level. A
   drag scrubs [Liam, 2026-12-26: it "sounds like a garbled mess ... It should fade much more
   smoothly or we should dim the volume or something"; a seek for every point crossed had cut
@@ -714,11 +716,12 @@ settings of their own: `xcodebuild test -project ios/TotemsProof.xcodeproj -sche
 | audio callback (cpal) | `Renderer::render` + `apply_volume` (+ `Tap::write` while the spectrum analyser is on) | **Real-time**: no allocation (scratch is preallocated for 0.5 s; growing is only a fallback), no locks, no syscalls, no logging, no unbounded loops. Never wakes the UI: while playing, `App::logic` schedules the next look at the player no later than the sound's end (`Player::time_left`), minimised or not |
 | `scan0..n` | the folder walk of a scan (`index::scan_pool`) | Its own rayon pool. **Never run blocking or self-spawning work on rayon's global pool**: a worker takes its own jobs and steals from others before it takes one sent in from outside, so on the shared pool a typed search waited 4–7 s for the start-up rescan (now ≈ 3 ms, worst 17 ms), and so did `Multi::remap` on the UI thread and the first partial index |
 | `info0..3` | header probes for visible rows | LIFO, queue capped at 256. A file isn't queued again while a worker has it (`InfoState::queued`), or one slow drive would take all four. A file that can't be read (locked, unplugged) is tried again after 1 s, 2, 4… up to 32 s apart, the `waveform` thread's too (`workers::Retry`): the worker repaints the UI when a try is due, and only what is still shown is asked for again. A file that isn't audio is final |
-| `waveform` | full decode to min/max peaks: about 4,096 blocks a file, and for a file of about 95 s and up (blocks of 1,024 frames or more) also 16 times as many (`Wave::fine`) in the same pass. Where it is asked for (`Want::power`: the phone app, for a drawing with the loudness inside the peaks; the desktop does not ask, and its pass is as it was), also how loud each block is (`Wave::power`): the mean of the squares of its samples, every channel alike, one f32 a block, block for block with `peaks` and written under `peaks`' lock, so a reader holds that lock while it reads both. Its square root is the block's RMS. It is never NaN or infinite: a sample whose square is no finite number counts as silence. Blocks merged for a header that undercounts take the mean of the two | Latest wins; cancels mid-file when a newer request arrives. The finer peaks take ≈ 0.5 MB a file, 1 MB at most (a header that undercounts), 64 files kept: ≈ 34 MB, 67 at most; the loudness 16 KB a file, 32 at most. Who never zooms does not keep the finer peaks (`Waves::wanting`, `Want { fine: false, .. }`: the phone app) |
+| `waveform` | full decode to min/max peaks: about 4,096 blocks a file, and for a file of about 95 s and up (blocks of 1,024 frames or more) also 16 times as many (`Wave::fine`) in the same pass. Where it is asked for (`Want::power`: both apps, for a drawing with the loudness inside the peaks), also how loud each block is (`Wave::power`): the mean of the squares of its samples, every channel alike, one f32 a block, block for block with `peaks` and written under `peaks`' lock, so a reader holds that lock while it reads both. Its square root is the block's RMS. It is never NaN or infinite: a sample whose square is no finite number counts as silence. Blocks merged for a header that undercounts take the mean of the two | Latest wins; cancels mid-file when a newer request arrives. The finer peaks take ≈ 0.5 MB a file, 1 MB at most (a header that undercounts), 64 files kept: ≈ 34 MB, 67 at most; the loudness 16 KB a file, 32 at most, and as much as half the finer peaks again for theirs (`Wave::fine_power`): ≈ 17 MB, 34 at most. Who never zooms does not keep the finer peaks (`Waves::wanting`, `Want { fine: false, .. }`: the phone app) |
 | `wavezoom` | close-up peaks for a zoomed waveform (`workers::Details`): seek, then decode only the part in view into one (min, max) per strip column | Latest wins; cancels when a newer request arrives. Only asked for once the stored peaks have fewer than one block a column (about 2.2 times zoom for a short file, 35 for one with `Wave::fine`), or haven't been read as far as the view; until it arrives they are drawn in its place. A file that can't be read (locked, unplugged) gives no close-up, not a flat one: the overview stays, and it is tried again after 1 s, 2, 4… up to 32 s apart |
 | `config-backup` | writes the safety copy of the settings | Asleep but for a save (every 30 s at most, and at exit, which waits for it 3 s at most); latest wins |
 | `export` | File › Export for Phone: one thread for each count and each export (`export::spawn_plan`, `spawn_run`) | Started by a tick, the window opening or the Export button, never per frame. Latest wins by tag: what an older one reports is dropped. A copy checks `Progress::stop` every megabyte (Stop, or the app closing) |
 | `sync`, `sync-conn` | Phone Sync, while it is switched on: `sync` takes connections, each connection has a `sync-conn` of its own (32 at most; one idle for 30 s is closed) | Asleep in the system until a phone connects. The stats and the placing of files for a manifest are done here, never on the UI thread. The UI thread only takes short locks (`Server::status`, the setters). See "Phone Sync" |
+| `artwork` | the selected file's cover, while View › Album Artwork is on: read, decoded, shrunk (`art_ui.rs`) | Started when it is switched on, ended when it is switched off, asleep between files. Newest request wins; a decoder that panics counts as no picture |
 | `playlists` | every playlist read and write | One thread, jobs in order, so a reload always sees the saves queued before it. The UI edits its in-memory copy at once and queues the save (temp file + rename); a reload asked for before the latest edit is dropped (`pl_edits` tag). See "Playlist files" |
 
 ## Data layout (index)
@@ -1101,6 +1104,19 @@ plays what is there; it is past the end only when the seek fails.
   the core (`playlist::next_row`, `shuffled_row`), where the phone (`ios/ffi`) takes it from too. Delete with several
   rows selected takes them all out in one pass per playlist (`Playlist::remove_all`, undone by
   `put_back`: one save, one undo step); a drag from a selected row carries them all (`MAX_DRAG`).
+- **A drag in a playlist's own order moves the rows** (`src/app/reorder.rs`; [Liam 2026-12-27],
+  from the phone). The list is drawn as it would be if they were let go now (`Lift::row_at`), and
+  the rows between slide there in 0.1 s, under the lifted ones (`Lift::slide`). Nothing is
+  edited before the drop (`Playlist::move_beside`; `move_back` for Ctrl+Z). Over another
+  program's window (`WindowFromPoint`) the drag becomes the drag-out of the files that a drag in
+  any other list is at once. What is lifted is the selection, so new results under the pointer
+  carry it along (`Multi::remap`); another selection, Esc or a lost focus ends the drag. It begins
+  6 points from the press (`Slip`): egui starts one as soon as the pointer is off its row, and
+  clicks near an edge swapped two rows. Alt or the Windows key hands the files over at once: only
+  the window in front can start a drag that goes on through Alt+Tab. After a
+  drop the rows stand in the new order in the same frame, and answers to searches from before it
+  are ignored (`got_gen = sent_gen`), or the old order would flash by. Autoplay Next waits for
+  the drop. Each row's place comes with the results (`Found::places`).
 
 ## Phone Sync
 
@@ -1399,7 +1415,7 @@ has been new audio since the last one.
 
 - **Off costs nothing**, and off is the default. There is no `Spectrum` object. A callback does
   one relaxed load; a UI frame makes one comparison (`App::ui`), finds twice that there's no
-  analyser (`table`, `spectrum_ui`) and looks for one more shortcut. No ring, no repaint, and the
+  analyser (`table`, `section_ui`) and looks for one more shortcut. No ring, no repaint, and the
   Japanese font isn't read (`fonts::KANA`). Once it has been on, the ring's 512 KB and the font
   stay until Totems exits.
 - **The tap only listens.** `Tap::write` is the last step of `render`: it reads the finished
@@ -1462,8 +1478,14 @@ by the waveform and by the header probe of every visible row.
   each of their bytes to five values.
 - Not checked: a network drive; an MP3 with a cover and no Xing header (symphonia guesses its
   length from the bytes it is given, which now leave the tag out).
-- The desktop shows no artwork. [Liam 2026-12-26] asked for it on the phone, in a section of its
-  own above the waveform, one or the other with the analyser; nothing is decided for the desktop.
+- **On the desktop** (View › Album Artwork, `src/app/art_ui.rs`) [Liam 2026-12-27: "I want all
+  those features from the iOS version"] the picture stands where the analyser would, one or the
+  other, whole and in its own proportions. The `artwork` thread reads, decodes and shrinks it
+  (Lanczos) to exactly the pixels it is drawn on; the UI thread only draws the texture. It is
+  asked for once the sound has loaded, so it never delays a keypress; the last file's picture
+  stays up to 0.25 s while the next is read; a cover that is the last one again (by its bytes) is
+  not decoded twice. A picture that would take more than 256 MB, or is damaged, is none; a file
+  that could not be read is tried again after 1, 2, 4 … 32 s.
 
 ## Performance budgets (measured; don't regress without a reason)
 
@@ -1494,14 +1516,15 @@ Measured on 4 cores in Linux CI; Windows desktops are typically faster. Rows mar
 | Open of a file with a cover inside (a 6.5 MB JPEG) | as without one: FLAC 0.14–0.20 ms, MP3 0.08–0.12, M4A 0.32 (with the cover read, as before 2026-12-26: 3.6–4.3, 4.6–6.1 and 3.0–4.2 ms, and 6.6 MB held while the file is open). `decode::artwork` gives that cover in 1.7–3.1 ms, and says there is none in 0.12–0.19 ms. Ryzen 9 5950X, files in the temp folder, 2026-12-26 | `cargo test --release bench_cover -- --ignored --nocapture` (needs ffmpeg) |
 | Keypress to sound | 1 device buffer (~10 ms); never a gap after a switch, rendered in real time | `switching_is_click_free_and_immediate`, `a_switch_never_starves_the_new_sound`, `rapid_switching_never_clicks` |
 | Seek to first audio, warm | WAV 0.01 ms, FLAC 0.07–0.12 ms, MP3 median 0.34 ms (0.05 with symphonia's own lead-in, too short to be right), 95 % below 0.9 ms; WebM / MKA 0.3–5 ms; one-hour files: MP3 0.3–4.5 ms, with no Xing header up to 7.6 ms, ADPCM up to 38 ms | `TOTEMS_AUDIO_LIST=files.txt cargo test --release bench_seek -- --ignored --nocapture` (also checks the samples) |
-| Zoomed waveform, long files, up to ≈ 35 times | no close-up needed (was 28–326 ms of decoding for each new view); the UI's share of a frame is the same at 2.5 times and up to 20 µs more at 5 | `cargo test --release bench_zoomed_frame -- --ignored --nocapture` |
+| Zoomed waveform, long files, up to ≈ 35 times | no close-up needed (was 28–326 ms of decoding for each new view); the UI's share of a frame is the same at 2.5 times and up to 20 µs more at 5. With the loudness drawn too (2026-12-27): a whole frame of a one-row list 75–87 µs before, 90–122 after | `cargo test --release bench_zoomed_frame -- --ignored --nocapture` |
 | Waveform close-up, 1,900 columns | background; 25 s WAV 0.1–2.5 ms; 13 min 24-bit FLAC 28–31 ms at 20 times and 0.9–1.0 ms at 1,000; one-hour MP3 37–39 and 3.2–3.3 ms (both: only from ≈ 35 times on, or before the overview is read) | `TOTEMS_WAVE=file cargo test --release bench_wave_close_up -- --ignored --nocapture` |
-| Waveform, 10 min 48 kHz stereo | ≈ decode time (WAV 120 ms, FLAC 250 ms; was 235 / 361 ms); 13 min 24-bit FLAC 559–564 ms with the finer peaks, 566–570 without; one-hour MP3 688–697 and 685–731. With the loudness of each block (`Want::power`, the phone app only): one more pass over each packet, 7–11 ms for these 57.6 million samples (0.12–0.19 ns a sample, the same as the min/max pass: 7.5–12 ms), measured alone on 2026-12-26. Whole file that night on a quiet machine, least of five: WAV 101.8 ms, 110.1 with the loudness, 105.1 with the loudness and without the finer peaks (512 KB less for this file); FLAC 240.3, 251.5 and 245.6 | `TOTEMS_WAVE=file cargo test --release bench_waveform -- --ignored --nocapture` |
+| Waveform, 10 min 48 kHz stereo | ≈ decode time (WAV 120 ms, FLAC 250 ms; was 235 / 361 ms); 13 min 24-bit FLAC 559–564 ms with the finer peaks, 566–570 without; one-hour MP3 688–697 and 685–731. With the loudness of each block (`Want::power`, both apps): one more pass over each packet, 7–11 ms for these 57.6 million samples (0.12–0.19 ns a sample, the same as the min/max pass: 7.5–12 ms), measured alone on 2026-12-26. Whole file that night on a quiet machine, least of five: WAV 101.8 ms, 110.1 with the loudness, 105.1 with the loudness and without the finer peaks (512 KB less for this file); FLAC 240.3, 251.5 and 245.6 | `TOTEMS_WAVE=file cargo test --release bench_waveform -- --ignored --nocapture` |
+| Album artwork, one cover, off the UI thread | 600 px 4.4 ms, 1,400 px 18–19, 3,000 px 79–82 (JPEG and PNG alike); the same cover in the next file 0.1–1.3 ms, 6 for a 16 MB PNG. 2026-12-27 | `cargo test --release bench_artwork -- --ignored --nocapture` |
 | Resampler, 44.1→48 kHz stereo | ≤ 1 ms per second of audio (was 10 ms) | `cargo test --release bench_resampler -- --ignored --nocapture` |
 | Resampler setup per Load | ≤ 1 µs (cached kernel; cold 44.1→48 kHz build 0.36 ms, was 1.1 ms on every Load) | `cargo test --release bench_resampler_new -- --ignored --nocapture` |
 | Audio callback, 480-frame stereo buffer | ≈ 0.06 µs at 0 dB, ≈ 1 µs with volume or soft clip (was 4.8–6.4 µs); the spectrum analyser's tap adds ≈ 0.2 µs in stereo and up to 1.4 µs with 8 channels while it's on, nothing measurable off | `cargo test --release bench_render -- --ignored --nocapture` |
 | Spectrum analyser, while it's on | analysis ≈ 19 µs a frame at 48 kHz, 35 at 96, 66 at 192; with the drawing ≈ 48 µs a frame with 150 points on the curve (43 with 120, before 2026-12-24; 17 without new audio), on the UI thread. The analysis and the motion moved to the core on 2026-12-26 with these numbers unchanged (19, 35 and 67 µs; 47 with the drawing) and every shape of 2,700 frames the same; one `Spectrum::step` without any drawing, which is what a phone pays, ≈ 21 µs. Switching it on ≈ 3 ms, once (mostly reading the Japanese font). The app then draws 75–80 frames a second while playing: ≈ 5–7 % of a core for a long file, against ≈ 1 % with it off. ≈ 15 MB (font and ring) stays held after it is switched off. Ryzen 9 5950X, Windows, 2026-12-23 | `cargo test --release bench_spectrum -- --ignored --nocapture` |
-| A whole UI frame, 79k results | 48 rows (1920×1080): ≈ 0.35 ms of UI (was 0.51), 0.5 ms while scrolling (was 0.68), plus 0.12 ms of tessellation; 91 rows (2160×1900): ≈ 0.6 ms (was 0.89). 32-core Windows desktop, 2026-12-24; a busy PC takes up to twice as long | `cargo test --release bench_frame -- --ignored --nocapture` |
+| A whole UI frame, 79k results | 48 rows (1920×1080): ≈ 0.35 ms of UI (was 0.51), 0.5 ms while scrolling (was 0.68), plus 0.12 ms of tessellation; 91 rows (2160×1900): ≈ 0.6 ms (was 0.89). 32-core Windows desktop, 2026-12-24; a busy PC takes up to twice as long. With the loudness drawn, names that fade and places in the gutter (2026-12-27, same PC, before / after): 48 rows 0.35 / 0.38 ms, scrolling 0.52 / 0.56; 91 rows 0.61 / 0.61 and 0.76 / 0.78; with every path cut short (`TOTEMS_CUT=1`) 0.37 / 0.40 and 0.61 / 0.66 | `cargo test --release bench_frame -- --ignored --nocapture` |
 | Start-up on the UI thread, before the first frame | `App::new` ≈ 2–3 ms (was 24–33 ms: it waited for the output device to open), then ≈ 1–2 ms for each of the first two frames; the window itself isn't in it | `cargo test --release bench_startup -- --ignored --nocapture` |
 | Region export (warm) | ≤ 3 ms for SFX-length ranges | `TOTEMS_AUDIO_DIR=… TOTEMS_OUT=… cargo test --release export_dir -- --ignored --nocapture` |
 | Search while a scan runs, 2.3M files | median 1.5–9 ms, worst 15 ms (was 4.3–6.7 s on the shared pool) | `TOTEMS_SCAN='C:\;F:\' cargo test --release bench_search_during_scan -- --ignored --nocapture` |

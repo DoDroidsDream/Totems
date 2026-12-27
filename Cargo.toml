@@ -16,6 +16,11 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 crossbeam-channel = "0.5.17"
 eframe = { version = "0.37.0", default-features = false, features = ["clipboard", "default_fonts", "glow", "persistence", "wayland", "x11"] }
 egui_extras = "0.37.0"
+# Album Artwork: the kinds of picture `totems_core::artwork` hands out (in the
+# build already via eframe, for its PNG), and shrinking one: 8.5 ms for 3,000
+# pixels square, where `image` takes 134.
+fast_image_resize = { version = "5.5.0", features = ["only_u8x4"] }
+image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 parking_lot = "0.13.0"
 # Already in the build via eframe's persistence; used to read settings field by field.
 ron = "0.12.3"
@@ -28,7 +33,7 @@ symphonia = { version = "0.6.1", features = ["all"] }
 drag = "2.1.1"
 # Lets Explorer come to the front when Ctrl+click opens a folder; announces
 # Phone Sync on the home network (`src/advert.rs`).
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_Dns", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_Dns", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 # The core's test helpers, and its temp-folder paths in place of the user's.
 [dev-dependencies]

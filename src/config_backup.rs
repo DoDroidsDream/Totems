@@ -167,6 +167,7 @@ mod tests {
             output_device: Some(OutDevice { id: "wasapi:x".into(), name: "Desk".into() }),
             classic_dark: true,
             spectrum: true,
+            artwork: false, // never with the spectrum: `good_settings_ignore_the_copy`
             spectrum_h: Some(123.0),
             export_dir: Some("D:/Phone".into()),
             export_off: vec!["test, (old)".into()],
@@ -226,6 +227,9 @@ mod tests {
         let now = text(&Config { roots: vec!["H:/New".into()], ..full() });
         let (c, restored) = load(Some(&now), Some(&copy));
         assert!(!restored && text(&c) == now);
+        let art = text(&Config { spectrum: false, artwork: true, ..full() });
+        assert!(text(&load(Some(&art), None).0) == art);
+        assert!(load(Some(&art.replace("sort:Modified", "sort:Unheard")), None).0.artwork);
         // One field from another version: that field alone falls back (B41).
         let (c, restored) = load(Some(&now.replace("sort:Modified", "sort:Unheard")), Some(&copy));
         assert!(!restored && c.sort == SortKey::Name);

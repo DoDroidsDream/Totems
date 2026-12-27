@@ -169,14 +169,14 @@ impl InfoCache {
 
 // -------------------------------------------------------------- waveform
 
-/// What a wave holds besides its peaks. The desktop wants the finer peaks
-/// (its strip zooms) and no loudness; the phone app, whose strip never
-/// zooms and draws the loudness, the other way round.
+/// What a wave holds besides its peaks. Both apps draw the loudness; only
+/// the desktop's strip zooms and wants the finer blocks.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Want {
-    /// `Wave::fine`: about 0.5 MB for a long file, 1 MB at most.
+    /// `Wave::fine`: about 0.5 MB for a long file, 1 MB at most; half as
+    /// much again with `power`.
     pub fine: bool,
-    /// `Wave::power`.
+    /// `Wave::power`, and `Wave::fine_power` where there is `Wave::fine`.
     pub power: bool,
 }
 
@@ -197,6 +197,8 @@ pub struct Wave {
     /// for the rest (a close-up of a short file is read in no time), and
     /// where it wasn't asked for (`Want::fine`).
     pub fine: RwLock<Vec<(f32, f32)>>,
+    /// `power` for the blocks of `fine`, in the same way.
+    pub fine_power: RwLock<Vec<f32>>,
     /// The frames there were, once `done`: a header can claim more or fewer.
     pub frames: AtomicU64,
     pub done: AtomicBool,
@@ -224,6 +226,7 @@ impl Wave {
             block: RwLock::new(256),
             expected_blocks: RwLock::new(None),
             fine: RwLock::new(Vec::new()),
+            fine_power: RwLock::new(Vec::new()),
             frames: AtomicU64::new(0),
             done: AtomicBool::new(false),
             failed: AtomicBool::new(false),
@@ -245,15 +248,8 @@ pub struct Waves {
 }
 
 impl Waves {
-    /// The desktop's: the finer peaks for its zoom, no loudness.
+    /// All there is, as the desktop draws it.
     pub fn new(repaint: Repaint) -> Arc<Self> {
-        Self::wanting(repaint, Want { fine: true, power: false })
-    }
-
-    /// As `new`, and every wave also gets `Wave::power`: for a drawing that
-    /// shows how loud a file is inside its peaks. It costs a second pass
-    /// over each packet (see the budgets), so only who draws it asks.
-    pub fn with_power(repaint: Repaint) -> Arc<Self> {
         Self::wanting(repaint, Want { fine: true, power: true })
     }
 
@@ -431,15 +427,20 @@ fn compute(
     *wave.block.write() = block;
     *wave.expected_blocks.write() = expected;
     if per > 1 {
-        *wave.fine.write() = Vec::with_capacity(expected.unwrap_or(0).min(MAX_PEAKS) * per);
+        let blocks = expected.unwrap_or(0).min(MAX_PEAKS) * per;
+        *wave.fine.write() = Vec::with_capacity(blocks);
+        *wave.fine_power.write() = Vec::with_capacity(if wave.want.power { blocks } else { 0 });
     }
     let mut buf = Vec::new();
     let mut local: Vec<(f32, f32)> = Vec::new();
     // `Wave::power`, pushed wherever `local` is: the squares of the block
-    // being read, added up, and how many samples they are.
+    // being read, added up, and how many samples they are. `Wave::fine_power`
+    // the same way, beside `fine`: `sq` then holds the units that are done.
     let with_power = wave.want.power;
     let mut local_power: Vec<f32> = Vec::new();
+    let mut fine_power: Vec<f32> = Vec::new();
     let (mut sq, mut count) = (0f64, 0u64);
+    let (mut unit_sq, mut unit_count) = (0f64, 0u64);
     // Read a unit at a time: a block of `fine` if it's kept (`per` of them
     // add up to one of `peaks`), or else a block.
     let mut unit = block / per;
@@ -462,8 +463,15 @@ fn compute(
             hi = hi.max(b);
             n += take;
             if with_power {
-                sq += sum_sq(seg);
-                count += seg.len() as u64;
+                unit_sq += sum_sq(seg);
+                unit_count += seg.len() as u64;
+                if n == unit {
+                    if per > 1 {
+                        fine_power.push(mean_sq(unit_sq, unit_count));
+                    }
+                    (sq, count) = (sq + unit_sq, count + unit_count);
+                    (unit_sq, unit_count) = (0.0, 0);
+                }
             }
             if n == unit && per > 1 {
                 fine.push((lo, hi));
@@ -510,13 +518,17 @@ fn compute(
                     *p = merged(&p);
                     published = p.len();
                     // Two blocks of as many samples: the mean of their means.
-                    *power = power.as_chunks::<2>().0.iter().map(|[a, b]| (a + b) * 0.5).collect();
+                    let mean = |p: &[f32]| -> Vec<f32> { p.as_chunks::<2>().0.iter().map(|[a, b]| (a + b) * 0.5).collect() };
+                    *power = mean(&power);
                     drop(power);
                     if per > 1 {
                         // Always whole blocks' worth here, so an even number.
                         let mut f = wave.fine.write();
                         f.append(&mut fine);
                         *f = merged(&f);
+                        let mut power = wave.fine_power.write();
+                        power.append(&mut fine_power);
+                        *power = mean(&power);
                     }
                     block *= 2;
                     unit *= 2;
@@ -537,21 +549,30 @@ fn compute(
                 wave.power.write().append(&mut local_power);
                 drop(p);
                 if per > 1 {
-                    wave.fine.write().append(&mut fine);
+                    let mut f = wave.fine.write();
+                    f.append(&mut fine);
+                    wave.fine_power.write().append(&mut fine_power);
                 }
                 last_flush = std::time::Instant::now();
                 repaint();
             }
         }
     }
+    (sq, count) = (sq + unit_sq, count + unit_count);
     if per > 1 {
         if n > 0 {
             fine.push((lo, hi));
+            if with_power {
+                fine_power.push(mean_sq(unit_sq, unit_count));
+            }
         }
         let mut f = wave.fine.write();
         f.append(&mut fine);
         f.shrink_to_fit();
-        drop(f);
+        let mut power = wave.fine_power.write();
+        power.append(&mut fine_power);
+        power.shrink_to_fit();
+        drop((power, f));
         // The last block is what's left over in units.
         (lo, hi, n) = (lo.min(sum.0), hi.max(sum.1), n + units);
     }
@@ -911,7 +932,7 @@ mod tests {
 
     /// The loudness asked for is the mean of the squares of each block's
     /// samples, every channel alike, block for block with the peaks: in a
-    /// long file (finer peaks kept too), a short one, a stereo one, and
+    /// long file (and for its finer peaks), a short one, a stereo one, and
     /// after a header that undercounts has halved the blocks. Not asked for,
     /// there is none, and the peaks are the same either way.
     #[test]
@@ -939,15 +960,23 @@ mod tests {
         let check = |p: &Path, ch: usize, what: &str| {
             let (wave, plain, x) = (read(p, true), read(p, false), decoded(p));
             let block = *wave.block.read();
-            let (power, want) = (wave.power.read(), naive(&x, block * ch));
-            assert_eq!(power.len(), wave.peaks.read().len(), "{what}: one for each block");
-            assert_eq!(power.len(), want.len(), "{what}");
-            for (i, (a, b)) in power.iter().zip(&want).enumerate() {
-                assert!((a - b).abs() <= 1e-5 * b.max(1e-3), "{what}, block {i}: {a} for {b}");
+            let same = |power: &[f32], peaks: usize, n: usize, what: &str| {
+                let want = naive(&x, n);
+                assert_eq!((power.len(), peaks), (want.len(), want.len()), "{what}: one for each block");
+                for (i, (a, b)) in power.iter().zip(&want).enumerate() {
+                    assert!((a - b).abs() <= 1e-5 * b.max(1e-3), "{what}, block {i}: {a} for {b}");
+                }
+            };
+            let power = wave.power.read();
+            same(&power, wave.peaks.read().len(), block * ch, what);
+            if block >= FINE_FROM {
+                same(&wave.fine_power.read(), wave.fine.read().len(), block / FINE * ch, &format!("{what}, finer"));
+            } else {
+                assert!(wave.fine_power.read().is_empty(), "{what}");
             }
             assert_eq!(*plain.peaks.read(), *wave.peaks.read(), "{what}: the peaks do not depend on it");
             assert_eq!(*plain.fine.read(), *wave.fine.read(), "{what}");
-            assert!(plain.power.read().is_empty(), "{what}: none unless asked for");
+            assert!(plain.power.read().is_empty() && plain.fine_power.read().is_empty(), "{what}: none unless asked for");
             // The quietest block: a saw is never silent.
             (block, power.iter().fold(f32::MAX, |m, &v| m.min(v)))
         };
