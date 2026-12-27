@@ -1361,7 +1361,7 @@ fn a_kept_waveform_is_there_with_the_first_call() {
         read.push(ask_until_done(t).1);
     }
     assert!(!same_picture(&read[0], &read[1]), "two sounds that look alike prove nothing");
-    wait("both kept", Duration::from_secs(60), || is_kept(&kept, &dir, &dir.join("one.wav")) && is_kept(&kept, &dir, &dir.join("Sub/two.wav")));
+    wait("both kept", Duration::from_secs(60), || is_kept(&kept, &dir, &dir.join("one.wav")) && is_kept(&kept, &dir, &dir.join("Sub").join("two.wav")));
     assert_eq!((begun(t), in_folder(&kept).len()), (vec![], 2));
     unsafe { totems_free(t) };
 
@@ -1608,7 +1608,9 @@ fn files_are_read_ahead_and_the_next_rows_first() {
     unsafe { totems_front(t, 1) };
     wait("all of them kept", Duration::from_secs(60), || in_folder(&kept).iter().filter(|n| n.ends_with(".wave")).count() == 9);
     assert_eq!(begun(t), ["list 3.wav", "list 4.wav", "list 5.wav", "list 0.wav", "list 1.wav", "a other 0.wav", "a other 1.wav", "a other 2.wav"]);
-    let new = dir.join("Copied/list 7.wav");
+    // (Joined part by part: a kept wave goes by the path's bytes, and the
+    // index has it with Windows' \ there.)
+    let new = dir.join("Copied").join("list 7.wav");
     std::fs::create_dir(dir.join("Copied")).unwrap();
     sound_file(&new, 9);
     wait("the file copied in kept", Duration::from_secs(60), || {
