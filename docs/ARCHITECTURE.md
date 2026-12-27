@@ -564,18 +564,47 @@ peaks in it.
     local network when sync is asked for, not at launch. `NWBrowser` finds `_totems._tcp`; a
     connection to the service is opened only to read its IPv4 address and port, since
     `URLSession` wants a URL (an IPv6 link-local address needs a zone that URLs carry badly).
+    The only PC found is picked by itself, if no
+    other is found within 0.5 s (of two, the first was picked and the other never offered).
     Plain HTTP on the home network needs `NSAllowsLocalNetworking` (from iOS 17 an IP address is
     refused without it). The PC's token is in the Keychain by the PC's id (readable after the
-    first unlock), the PC's id, name and last address in the settings; a 401, also in the middle
-    of a sync, means the PC has taken this phone off its list: the phone forgets it and asks for
-    a code again. A phone has one hub: any other Totems found on the network is listed dim under
+    first unlock), the PC's id, name and last address in the settings. A phone has one hub: any other Totems found on the network is listed dim under
     the paired one, and a touch asks for that one's code (without this a phone whose PC is gone
     for good could never pair again). The old one is let go only when the new one has taken its
     code [Liam, 2026-12-27: "Switching to another PC unpairs the old one. Swap that order."].
     Until then it stands dim under the code boxes and stays paired, whatever happens: a touch on
     it, the panel closed, a wrong code, a PC that can't be reached. The new PC's key is kept
     first, then its name, and the old key goes last, so an app that is ended in between is
-    paired with one of the two. What the old PC sent stays until the new one's first sync.
+    paired with one of the two. (Ended at each of seven points of it, 2026-12-27: the old PC at
+    three, the new one at four, none at no point. But settings reach the disk 3 to 31 s late: a
+    phone that loses its power that soon can come up unpaired.) A yes that comes after the way
+    back was taken is dropped: that PC then lists a phone that has no key of it. What the old PC
+    sent stays until the new one's first sync.
+  - **Both sides prove that they hold the token** ("The protocol, version 1" below; `Seal` the
+    two texts and their HMAC, `Link` every sealed request and the judging of its answer,
+    `Look` the search for the PC). The token is sent to nobody once it is given out, and what
+    has no proof is no answer: nothing is planned from it, no address is kept from it, and it
+    never unpairs. Only a pairing that succeeds removes a key.
+    - **The PC is asked everywhere it may be** until it has proven itself: where it was last,
+      and wherever Bonjour has its id, two of one id included, as anybody can announce one. The
+      last address has the first say: another place counts once that one has failed, answered
+      without a proof, or been silent for 2 s. (A second PC with the first one's settings
+      copied to it proves itself too.) The address that counts is kept, the announced name not.
+      It is asked again, every second after no answer and every 3 s after an unproven one,
+      while the panel is open.
+    - **What the panel says meanwhile**, not before those 2 s: "… doesn't know this phone" with
+      the code boxes, for a 403 from a machine that says hello with the PC's id (the PC took
+      the phone off its list, or was set up afresh with its id); "… runs an older Totems" for a
+      401 (it asks for the key itself, and so would a machine in its place: it isn't told);
+      else "Looking for …". Should the PC prove itself with the boxes open, they go.
+    - **Another Totems at the last address** (another id) doesn't speak for the PC, and is
+      listed under it to be touched, as those Bonjour finds.
+    - A redirect isn't followed, a password not offered, and an answer over 32 MB not taken
+      (`Straight`, `Short`). A file's bytes have no proof: its size is held against the list's,
+      and its 404 must be proven. A 401 or 403 for a file ends the sync, since every other
+      file would get it too; the next look says why.
+    - Not covered, on purpose: pairing itself. A machine in the PC's place that says 403 gets
+      the code boxes, and a code typed into them goes to it. The rest is in the protocol.
   - **Swift moves bytes and decides nothing.** The manifest goes to `totems_sync_plan` as it
     came (off the main thread: the core looks at every file); the panel shows its `Todo`.
     `Fetcher` runs four `URLSession` download tasks at a time on one serial queue of its own and
@@ -611,16 +640,10 @@ peaks in it.
     before they are added up (a size from 2^63 stopped the app in `Int64(_:)`), and a download
     that has more bytes than the manifest lists for it is cut off there (the core would refuse
     it at its end, which a PC that never ends it need not reach).
-  - **The PC at another address** (the router gave it one, or its port changed) is asked there:
-    if the kept address does not answer, the one Bonjour has for its id is taken and asked
-    once (`relocate`). Before, Bonjour's answer came while the first request was still waiting
-    and was let be, and the panel said "Looking for …" until it was opened again. A browser
-    that fails (after a while in the background) is started again after 2 s. Not checked: no
-    test moves the PC.
-  - **A PC that comes back** at the address it had is found while the panel is open: a request
-    that failed is made again every 3 s, the panel's words left as they are. It said "Looking for
-    …" and looked for nothing until it was opened again (`testAPCThatComesBack`: the old code
-    still says so after 30 s).
+  - **The PC at another address** (the router gave it one, or its port changed) is found there
+    by its id and kept, and **a PC that comes back** is found while the panel is open, at the
+    address it had or at another port (`Look`; `testThePCGoesAndComesBack`). A browser that
+    fails (after a while in the background) is started again after 2 s.
   - **When a sync ends the playlists are read at once** (`playlistsWritten`), not at the
     look-out's next look: an edit in between was made to the old list and saved over the new
     one. That narrows the gap; the cure is the core's (`Files::save`).
@@ -628,8 +651,7 @@ peaks in it.
     a paired phone whose Local Network switch is off names the switch. Neither seen happen.
   - **What the panel shows is set on the main thread** (`run`'s work is `@MainActor`; it was
     not, so everything after its first wait ran elsewhere, under the views), and an answer to
-    an older request than the newest changes nothing, a 401 included (it forgot a PC that had
-    just been paired).
+    an older request than the newest changes nothing.
   - **In front only** (v1). The screen is kept on while a sync runs, and the app going to the
     background stops it as Stop does. A file cut off halfway is fetched whole next time (no
     `Range` yet); the whole files stay and the playlists name them.
@@ -658,10 +680,8 @@ peaks in it.
     managed to play back a track", to the PC's session). Not read off the phone: how many of
     the stand-in's five files it removed. From the Mac only Bonjour was checked (the PC's
     name, port, `v=1`, id): the Mac's shell is kept off the local network by macOS.
-  - **Known, not changed** (from a reading of the code, 2026-12-26):
-    the phone cannot tell the PC from a machine that answers in its place: its half of "Both
-    sides prove that they hold the token", below, is not built yet; and the panel doesn't scroll,
-    so some twenty PCs on one network run off the screen (seen with made-up ones).
+  - **Known, not changed:** the panel doesn't scroll, so some twenty PCs on one network run off
+    the screen (seen with made-up ones).
   - Not checked: the local-network question refused, whether the screen stays on through a long
     sync, a later sync with the real PC that has something to remove or replace, more files than fifteen, a full disk, a name
     that differs by case alone (the simulator's file system ignores case, the phone's doesn't).
@@ -687,7 +707,7 @@ accents; if it doesn't, a playlist's line no longer finds that file.
 The UI tests (`ios/TotemsProofUITests`: search and transport, the keys on the keyboard's edge and the screen upright with the phone on its side, Autoplay Next also from the home
 screen, playlists with Loop Playlist and Shuffle Playlist, ticking several files, the list
 scrolling, a playlist's order (the `#` column, a row dragged up and down, by name), a long playlist crossed in one drag if 30 files and a playlist of them are in `tmp/Long/Documents`, names too long for a row if such files are in `tmp/Names/Documents`, a long MP3, the waveform's height, a library of 5,000 files if one is in `tmp/Big/Documents`, the app left and come back to while a file plays, the section above the waveform (one or the other, its height, a 440 Hz tone called out as A-4 over the curve), Album Artwork if a FLAC with a 300 × 200 picture and one without are in `tmp/Covers/Documents` (shown whole, gone on the file without, back again), a tree written by `export::run`, changing to another PC if two serve (`TEST_RUNNER_SYNC_PC`, `_SYNC_OTHER`, `_SYNC_OTHER_CODE`; `_SYNC_ABSENT`, `_SYNC_LIST` and `_SYNC_OTHER_LIST` if wanted), pairing and a whole sync with a PC if one serves and
-`TEST_RUNNER_SYNC_CODE` gives its code, with `TEST_RUNNER_SYNC_SLOW=1` also progress and Stop, with `TEST_RUNNER_SYNC_NOT_READY=1` a PC that answers 503, with `TEST_RUNNER_SYNC_BACK=1` one that goes and comes back; the stand-in must be named MacTest, or as `TEST_RUNNER_SYNC_PC` says: a test types its code into no other PC, since one typed it into the real one) run in a folder and with
+`TEST_RUNNER_SYNC_CODE` gives its code, with `TEST_RUNNER_SYNC_SLOW=1` also progress and Stop, with `TEST_RUNNER_SYNC_NOT_READY=1` a PC that answers 503, with `TEST_RUNNER_SYNC_BACK=1` one that goes and comes back; the stand-in must be named MacTest, or as `TEST_RUNNER_SYNC_PC` says: a test types its code into no other PC, since one typed it into the real one; and `SealedSyncTests`, Phone Sync among machines that aren't the PC, twelve ways of answering in its place among them: `ios/stand_ins.py` plays all of them on this Mac's loopback and says how to run them) run in a folder and with
 settings of their own: `xcodebuild test -project ios/TotemsProof.xcodeproj -scheme TotemsProof
 -destination 'platform=iOS Simulator,name=iPhone 17' CODE_SIGNING_ALLOWED=NO`.
 

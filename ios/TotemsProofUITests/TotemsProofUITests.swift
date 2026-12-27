@@ -41,6 +41,9 @@ final class TotemsProofUITests: XCTestCase {
         app.launchEnvironment["TOTEMS_VOLUME_DB"] = level
         app.launchEnvironment["TOTEMS_TEST_ROOT"] = "TotemsUITest"
         app.launchEnvironment["TOTEMS_TEST_RESET"] = "1"
+        // (Announced as "_totems._tcp,_mine" the stand-ins of a sync test are
+        // found alone, whatever else is announced on this machine.)
+        app.launchEnvironment["TOTEMS_TEST_SERVICE"] = ProcessInfo.processInfo.environment["SYNC_SERVICE"]
         app.launch()
         XCTAssert(row("Kick 808.wav").waitForExistence(timeout: 15), "the demo sounds were not indexed")
     }

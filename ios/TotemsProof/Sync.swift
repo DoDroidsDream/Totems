@@ -12,11 +12,19 @@ import UIKit
 /// the bytes. Everything is on the main thread but the requests.
 final class Sync: ObservableObject {
     /// A PC that answered: its id is the PC's own, kept per install there.
+    /// (The paired one is in the settings as this stands: another field
+    /// would leave it unread, and the phone unpaired.)
     struct PC: Equatable, Codable {
         var id: String
         var name: String
+        /// Its address, or the name that was typed for it: that one is
+        /// looked up each time it is asked (`resolve`).
         var host: String
         var port: Int
+
+        var endpoint: NWEndpoint {
+            .hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: UInt16(clamping: port)) ?? .any)
+        }
     }
 
     /// A PC that says it is there (Bonjour, _totems._tcp), not yet asked.
@@ -70,13 +78,16 @@ final class Sync: ObservableObject {
     @Published private(set) var found: [Found] = []
     /// The local network is switched off for Totems in Settings.
     @Published private(set) var denied = false
-    /// The PC a code is being typed for.
+    /// The PC a code is being typed for: one not yet paired, or the paired
+    /// one, which doesn't know this phone any more.
     @Published private(set) var chosen: PC?
     /// The PC this phone is paired with.
     @Published private(set) var paired: PC?
     /// Another PC, touched while one is paired. It is asked, and its code
     /// typed, with the paired one still paired (`change(to:)`).
     @Published private(set) var next: Found?
+    /// Another Totems than the paired one, at that one's last address.
+    @Published private var stranger: Found?
     @Published private(set) var offer: Offer?
     @Published private(set) var todo: Todo?
     /// Set while a sync runs.
@@ -90,7 +101,8 @@ final class Sync: ObservableObject {
     @Published private(set) var problem = ""
     @Published private(set) var lastSynced: Date?
 
-    static let service = "_totems._tcp"
+    /// What the PCs announce themselves as.
+    private let service: String
     /// The port of an address typed without one.
     /// (totems_core::sync::PORT.)
     static let port = 47816
@@ -100,23 +112,19 @@ final class Sync: ObservableObject {
     private let kept: URL
     private let settings: UserDefaults
     private var plan: Plan?
-    /// The PC's key, as read for the plan.
-    private var key: String?
+    /// Where the plan's PC proved itself.
+    private var link: Link?
     private var fetcher: Fetcher?
     /// Where the token is kept: a test's settings have a place of their own.
     private let vault: String
+    private let isTest: Bool
     private var browser: NWBrowser?
+    /// All that Bonjour finds: more than one of an id too, as anybody can
+    /// announce it.
+    private var announced: [Found] = []
+    /// The look for the paired PC, until it has proven itself.
+    private var looking: Look?
     private var asking = 0
-    private let session: URLSession = {
-        let c = URLSessionConfiguration.ephemeral
-        c.requestCachePolicy = .reloadIgnoringLocalCacheData
-        c.urlCache = nil
-        // The first request can come before the local-network question is answered.
-        c.waitsForConnectivity = true
-        c.timeoutIntervalForRequest = 10
-        c.timeoutIntervalForResource = 15
-        return URLSession(configuration: c)
-    }()
 
     init(root: URL, settings: UserDefaults, suite: String?) {
         self.root = root
@@ -126,6 +134,8 @@ final class Sync: ObservableObject {
             ? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("sync-kept.txt")
             : root.deletingLastPathComponent().appendingPathComponent("sync-kept.txt")
         vault = "app.totems.sync" + (suite.map { "." + $0 } ?? "")
+        isTest = suite != nil
+        service = suite.flatMap { _ in ProcessInfo.processInfo.environment["TOTEMS_TEST_SERVICE"] } ?? "_totems._tcp"
         if let data = settings.data(forKey: "syncPC"), let pc = try? JSONDecoder().decode(PC.self, from: data), Keychain.get(vault, pc.id) != nil {
             paired = pc
         }
@@ -137,19 +147,20 @@ final class Sync: ObservableObject {
     /// The panel is open: look for PCs; paired, ask the PC what it has.
     func open() {
         problem = ""
-        browse()
-        if paired != nil, progress == nil {
+        if progress == nil {
             ask()
         }
+        browse()
     }
 
     func close() {
         browser?.cancel()
+        looking?.end()
         if next != nil {
             // Midway to another PC: the paired one stays.
             drop()
         }
-        (browser, found, chosen, next, problem, denied) = (nil, [], nil, nil, "", false)
+        (browser, looking, found, announced, chosen, next, stranger, problem, denied) = (nil, nil, [], [], nil, nil, nil, "", false)
         if progress == nil {
             (plan, todo) = (nil, nil)
         }
@@ -157,7 +168,7 @@ final class Sync: ObservableObject {
 
     /// One of the PCs found: where is it, and is it Totems.
     func choose(_ pc: Found) {
-        look(pc.name) { await Self.resolve(pc.endpoint) }
+        look(pc.name, at: pc.endpoint)
     }
 
     /// An address typed in: "192.168.1.20" or "192.168.1.20:47800".
@@ -167,30 +178,33 @@ final class Sync: ObservableObject {
             problem = "Not an address"
             return
         }
-        look(parts[0]) { (parts[0], port) }
+        look(parts[0], at: PC(id: "", name: "", host: parts[0], port: port).endpoint, typed: parts[0])
     }
 
     /// Ask the PC at `place` who it is: then its code can be typed. If it
     /// can't be asked, the paired PC, if there is one, stands there again.
-    private func look(_ name: String, at place: @escaping () async -> (String, Int)?) {
+    private func look(_ name: String, at place: NWEndpoint, typed: String? = nil) {
         run("Can't reach \(name)") { mine in
-            guard let (host, port) = await place() else { throw Failure.unreachable }
-            let pc = try await self.hello(host, port)
+            guard let (host, port) = await Self.resolve(place) else { throw Failure.unreachable }
+            let pc = try await Self.hello(host, port, typed: typed, patient: true)
             // The last one touched, whichever answers last.
             guard mine == self.asking else { return }
             self.chosen = pc
         } failed: {
             self.next = nil
             if self.todo == nil {
-                self.ask(quietly: true, under: self.problem)
+                self.ask(under: self.problem)
             }
         }
     }
 
-    /// The other copies of Totems on this network, while one is paired.
+    /// The other copies of Totems on this network, while one is paired: with
+    /// the one that Bonjour hasn't found and that stands where the paired
+    /// one was last. (That may be the same PC, set up afresh.)
     var others: [Found] {
         guard let pc = paired else { return [] }
-        return found.filter { $0.id != pc.id }
+        let there = [stranger].compactMap { $0 }.filter { one in !found.contains { $0.id == one.id } }
+        return (found + there).filter { $0.id != pc.id }
     }
 
     /// Another PC than the paired one. A phone has one hub, and it is let
@@ -199,6 +213,7 @@ final class Sync: ObservableObject {
     /// "Switching to another PC unpairs the old one. Swap that order."
     func change(to pc: Found) {
         guard progress == nil else { return }
+        drop()
         (next, chosen) = (pc, nil)
         choose(pc)
     }
@@ -224,7 +239,9 @@ final class Sync: ObservableObject {
         guard let pc = chosen, !busy else { return }
         run("Can't reach \(pc.name)") { mine in
             let body = try JSONEncoder().encode(["code": code, "name": Self.deviceName, "device": self.device])
-            let (data, status) = try await self.send(pc, "POST", "/v1/pair", body: body)
+            guard let (host, port) = await Self.resolve(pc.endpoint), let ask = Link.unsealed(host, port, "POST", "/v1/pair", body: body) else { throw Failure.unreachable }
+            let (data, response) = try await Link.fetch(ask, patient: true)
+            let status = response.statusCode
             guard status == 200 else { throw status == 403 ? Failure.said("The PC didn't take that code") : Failure.status(status) }
             struct Paired: Decodable { let token: String }
             let token = try JSONDecoder().decode(Paired.self, from: data).token
@@ -238,7 +255,7 @@ final class Sync: ObservableObject {
             guard Keychain.set(token, self.vault, pc.id) else { throw Failure.said("The phone couldn't keep the PC's key") }
             self.settings.set(who, forKey: "syncPC")
             self.settings.synchronize()
-            (self.offer, self.plan, self.key, self.todo) = (nil, nil, nil, nil)
+            (self.offer, self.plan, self.link, self.todo) = (nil, nil, nil, nil)
             (self.paired, self.chosen, self.next) = (pc, nil, nil)
             if let old, old.id != pc.id {
                 Keychain.remove(self.vault, old.id)
@@ -250,64 +267,105 @@ final class Sync: ObservableObject {
     // --------------------------------------------------------------- the PC
 
     private enum Failure: Error {
-        case unreachable, forgotten
+        case unreachable
         case status(Int)
         case said(String)
     }
 
-    /// What the paired PC would send. Where it was last, and if it has
-    /// moved, where Bonjour now finds it. Not while another PC's code is
-    /// asked for (`next`), and an answer that comes then, or an error, or
-    /// the PC's new address, changes nothing.
-    /// `quietly`: by itself, with what the panel says left as it is.
-    /// `said`: what it says is of another PC ("Can't reach …"). It stays when
-    /// this one answers, and when it can't be found either, until it is
-    /// asked again: it was gone before it could be read.
-    private func ask(quietly: Bool = false, under said: String = "") {
+    /// What the paired PC would send: it is looked for until it has proven
+    /// itself (`Look`), and only then is anything taken from it. No answer
+    /// undoes the pairing: any machine on the network can give one. Not
+    /// while another PC's code is asked for (`next`), nor with the panel
+    /// closed.
+    /// `said`: what the panel says is of another PC ("Can't reach …"). It
+    /// stays when this one is found, and for 3 s more when it can't be: it
+    /// was gone before it could be read.
+    private func ask(under said: String = "") {
         guard let pc = paired, next == nil else { return }
-        let vault = self.vault
-        run(said.isEmpty ? "Looking for \(pc.name)…" : said, quietly: quietly, went: said) { mine in
-            // The keychain is another process: its answer isn't waited for
-            // on the main thread.
-            let known = await Task.detached(operation: { Keychain.get(vault, pc.id) }).value
-            guard let token = known, mine == self.asking else { return }
-            var (data, status): (Data, Int)
-            do {
-                (data, status) = try await self.send(pc, "GET", "/v1/manifest", token: token)
-                // 503: the PC doesn't know yet what it offers (it has just
-                // started, or its playlists' drive isn't there). That is not
-                // "nothing": nothing is planned from it, or every synced file
-                // would be offered for removal. Asked again while the panel is
-                // open, for half a minute.
-                var tries = 0
-                while status == 503, tries < 15, mine == self.asking, self.browser != nil {
-                    tries += 1
-                    try await Task.sleep(nanoseconds: 2_000_000_000)
-                    guard mine == self.asking else { return }
-                    (data, status) = try await self.send(pc, "GET", "/v1/manifest", token: token)
+        drop()
+        (stranger, problem) = (nil, said)
+        let (vault, mine) = (self.vault, asking)
+        // The keychain is another process: its answer isn't waited for on
+        // the main thread. (Which is busy for 30 ms with the browser's start
+        // when the panel is opened, and has the key once that is done.)
+        let key = Task.detached(priority: .userInitiated) { Keychain.get(vault, pc.id) }
+        Task { @MainActor in
+            guard let key = await key.value, mine == self.asking, self.browser != nil else { return }
+            self.looking = Look(pc, key, announced: self.places(of: pc), quietFor: said.isEmpty ? 0 : 3, proven: { [weak self] proof in
+                self?.take(proof, from: pc, under: said)
+            }, says: { [weak self] word in
+                self?.hear(word, of: pc)
+            }, another: { [weak self] other in
+                let found = Found(id: other.id, name: other.name, endpoint: other.endpoint)
+                if self?.stranger != found {
+                    self?.stranger = found
                 }
-            } catch {
+            })
+        }
+    }
+
+    /// Where Bonjour finds this PC's id.
+    private func places(of pc: PC) -> [NWEndpoint] {
+        announced.filter { $0.id == pc.id }.map(\.endpoint)
+    }
+
+    /// The paired PC hasn't proven itself, and this is what there is to say.
+    /// It is looked for all the while: should it be found with the code
+    /// boxes open, they go (`take`).
+    private func hear(_ word: Look.Word, of pc: PC) {
+        switch word {
+        case .nowhere:
+            (chosen, problem) = (nil, "Looking for \(pc.name)…")
+        case .refused(let there):
+            // Paired again there it knows this phone. That is the cure too
+            // where the PC's list still names the phone.
+            (chosen, problem) = (there, "\(pc.name) doesn't know this phone")
+        case .older:
+            // It asks for the key, and so would a machine in its place.
+            (chosen, problem) = (nil, "\(pc.name) runs an older Totems")
+        }
+    }
+
+    /// The paired PC has proven itself: what it offers, against what is on
+    /// the phone.
+    private func take(_ proof: Look.Proof, from pc: PC, under said: String) {
+        looking = nil
+        if chosen != nil {
+            // (A yes to a code that is on its way is another machine's.)
+            chosen = nil
+        }
+        if proof.moved {
+            // Asked here first from now on. The name it is announced by
+            // isn't taken: that is anybody's to say.
+            let now = PC(id: pc.id, name: pc.name, host: proof.link.host, port: proof.link.port)
+            if let who = try? JSONEncoder().encode(now) {
+                settings.set(who, forKey: "syncPC")
+            }
+            paired = now
+        }
+        let went = problem == said ? said : ""
+        if problem != went {
+            problem = went
+        }
+        run("Looking for \(pc.name)…", quietly: true, went: went) { mine in
+            var (status, data) = (proof.status, proof.body)
+            // 503: the PC doesn't know yet what it offers (it has just
+            // started, or its playlists' drive isn't there). That is not
+            // "nothing": nothing is planned from it, or every synced file
+            // would be offered for removal. Asked again while the panel is
+            // open, for half a minute.
+            var tries = 0
+            while status == 503, tries < 15, self.browser != nil {
+                tries += 1
+                try await Task.sleep(nanoseconds: 2_000_000_000)
                 guard mine == self.asking else { return }
-                // Not where it was last (another address from the router,
-                // another port): Bonjour may have found it meanwhile, and
-                // `took` let it be while this was under way.
-                if await self.relocate(pc) {
-                    return self.ask(quietly: quietly, under: said)
-                }
-                // Asked again while the panel is open: a PC that was asleep,
-                // or whose Totems was not running, comes back at the address
-                // it had, and nothing else would notice.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-                    guard let self, mine == self.asking, self.browser != nil, self.paired == pc, self.progress == nil else { return }
-                    self.ask(quietly: true)
-                }
-                throw error
+                let answer = await proof.link.ask("GET", "/v1/manifest")
+                guard mine == self.asking else { return }
+                guard case .proven(let now, let body) = answer else { return self.ask(under: went) }
+                (status, data) = (now, body)
             }
             if status == 503 {
                 throw Failure.said("\(pc.name) isn't ready yet")
-            }
-            if status == 401 {
-                throw Failure.forgotten
             }
             guard status == 200 else { throw Failure.status(status) }
             // The core reads the list against what is on the phone: a look
@@ -346,7 +404,7 @@ final class Sync: ObservableObject {
                 todo.free = free
                 todo.short = max(0, todo.fetchBytes - min(Int64(clamping: t.remove_bytes), most) - free)
             }
-            (self.plan, self.key, self.todo) = (plan, token, todo)
+            (self.plan, self.link, self.todo) = (plan, proof.link, todo)
             self.offer = Offer(lists: lists, files: Int(t.fetch) + Int(t.there), bytes: todo.fetchBytes, missing: todo.missing)
         }
     }
@@ -356,20 +414,20 @@ final class Sync: ObservableObject {
     /// Make the phone as the PC says: what it no longer lists goes, what is
     /// new is fetched, and its playlists are written last. One at a time.
     func start() {
-        guard let plan, let todo, todo.short == 0, !todo.nothing, progress == nil, let pc = paired, let token = key else { return }
+        guard let plan, let todo, todo.short == 0, !todo.nothing, progress == nil, let link else { return }
         (self.plan, result, problem) = (nil, "", "")
         progress = Progress(file: min(1, todo.fetch), files: todo.fetch, bytes: 0, ofBytes: todo.fetchBytes)
         // The screen stays on: with the app gone from the front the sync stops.
         #if canImport(UIKit)
         UIApplication.shared.isIdleTimerDisabled = true
         #endif
-        report(pc, token, ["state": "start", "files": todo.fetch, "bytes": todo.fetchBytes])
-        let f = Fetcher(plan: plan, base: "http://\(pc.host):\(pc.port)/v1/file/", token: token, tell: { [weak self] now in
+        report(link, ["state": "start", "files": todo.fetch, "bytes": todo.fetchBytes])
+        let f = Fetcher(plan: plan, link: link, tell: { [weak self] now in
             if self?.progress != nil {
                 self?.progress = now
             }
         }, end: { [weak self] end in
-            self?.ended(end, pc, token)
+            self?.ended(end, link)
         })
         fetcher = f
         f.begin()
@@ -380,18 +438,15 @@ final class Sync: ObservableObject {
         fetcher?.stop()
     }
 
-    private func ended(_ end: Fetcher.End, _ pc: PC, _ token: String) {
+    private func ended(_ end: Fetcher.End, _ link: Link) {
         (fetcher, progress) = (nil, nil)
         #if canImport(UIKit)
         UIApplication.shared.isIdleTimerDisabled = false
         #endif
         keepOutOfBackup()
         var parts: [String]
-        if end.forgotten {
-            forget()
-            parts = ["Pair again: the PC no longer knows this phone"]
-        } else if end.stopped || end.lost {
-            report(pc, token, ["state": "stopped"])
+        if end.stopped || end.lost {
+            report(link, ["state": "stopped"])
             parts = ["Sync stopped", "\(end.done.placed) new"]
             if end.lost {
                 parts.append("the PC stopped answering")
@@ -399,7 +454,7 @@ final class Sync: ObservableObject {
                 parts.append("the phone is full")
             }
         } else {
-            report(pc, token, ["state": "done", "new": Int(end.done.placed), "removed": Int(end.done.removed), "failed": Int(end.done.left)])
+            report(link, ["state": "done", "new": Int(end.done.placed), "removed": Int(end.done.removed), "failed": Int(end.done.left)])
             parts = ["Synced", "\(end.done.placed) new", "\(end.done.removed) removed"]
             if end.done.left > 0 {
                 parts.append("\(end.done.left) failed")
@@ -411,7 +466,7 @@ final class Sync: ObservableObject {
             parts.append(error)
         }
         let said = parts.joined(separator: "  ·  ")
-        (result, resultIsError) = (said, end.forgotten || end.lost || end.full || end.error != nil)
+        (result, resultIsError) = (said, end.lost || end.full || end.error != nil)
         // What the panel last showed is no longer what a sync would do.
         todo = nil
         if browser != nil, paired != nil {
@@ -425,9 +480,9 @@ final class Sync: ObservableObject {
     }
 
     /// The hub's view of this phone. Nothing waits for it.
-    private func report(_ pc: PC, _ token: String, _ what: [String: Any]) {
+    private func report(_ link: Link, _ what: [String: Any]) {
         guard let body = try? JSONSerialization.data(withJSONObject: what) else { return }
-        Task { _ = try? await self.send(pc, "POST", "/v1/report", body: body, token: token) }
+        Task { _ = await link.ask("POST", "/v1/report", body: body) }
     }
 
     /// [Liam, 2026-12-26, to the PC's session] The sounds that mirror the
@@ -461,49 +516,33 @@ final class Sync: ObservableObject {
         return mb >= 1 ? String(format: "%.0f of %.0f MB", Double(bytes) / 1_048_576, mb) : "\(bytes / 1024) of \(max(1, all / 1024)) KB"
     }
 
-    /// The PC no longer knows this phone (taken off its list there): it
-    /// has to be paired again.
-    private func forget() {
-        if let pc = paired {
-            Keychain.remove(vault, pc.id)
-        }
-        settings.removeObject(forKey: "syncPC")
-        (paired, offer, plan, key, todo) = (nil, nil, nil, nil, nil)
-    }
-
     /// One thing at a time, the last asked for wins.
     /// The work is the main thread's (`@MainActor`: without it, what it
     /// sets after its first wait was set on another thread, under the
     /// views that read it). An answer for an older request than the
-    /// newest changes nothing, a "forgotten" included: the work is given
-    /// its number, and looks whether it is still `asking` after each wait.
-    /// `went`: what the panel says if nothing went wrong. `failed`: what is
-    /// done if something did, once the panel says it.
+    /// newest changes nothing: the work is given its number, and looks
+    /// whether it is still `asking` after each wait.
+    /// `quietly`: with nothing of it on the panel while it runs. `went`: what
+    /// the panel says if nothing went wrong. `failed`: what is done if
+    /// something did, once the panel says it.
     private func run(_ unreachable: String, quietly: Bool = false, went: String = "", _ work: @escaping @MainActor (Int) async throws -> Void, failed: @escaping @MainActor () -> Void = {}) {
         asking += 1
         let mine = asking
-        busy = true
         if !quietly {
-            problem = ""
+            (busy, problem) = (true, "")
         }
         Task { @MainActor in
-            var (wrong, forgotten): (String?, Bool) = (nil, false)
+            var wrong: String?
             do {
                 try await work(mine)
             } catch Failure.said(let text) {
                 wrong = text
-            } catch Failure.forgotten {
-                forgotten = true
-                wrong = "Pair again: the PC no longer knows this phone"
             } catch Failure.status(let code) {
                 wrong = "The PC answered \(code)"
             } catch {
                 wrong = unreachable
             }
             guard mine == self.asking else { return }
-            if forgotten {
-                self.forget()
-            }
             (self.busy, self.problem) = (false, wrong ?? went)
             if wrong != nil {
                 failed()
@@ -514,50 +553,24 @@ final class Sync: ObservableObject {
     /// What is under way is not wanted any more: no answer to it changes
     /// anything.
     private func drop() {
+        looking?.end()
+        (looking, busy) = (nil, false)
         asking += 1
-        busy = false
     }
 
-    /// The paired PC is where Bonjour finds it now, if that is another
-    /// address than the one kept: true if it was moved there. (Finding out
-    /// takes a while, and another PC may have been touched meanwhile.)
-    @MainActor
-    private func relocate(_ pc: PC) async -> Bool {
-        guard let now = found.first(where: { $0.id == pc.id }), let (host, port) = await Self.resolve(now.endpoint),
-              paired == pc, next == nil, (host, port) != (pc.host, pc.port) else { return false }
-        let moved = PC(id: pc.id, name: now.name, host: host, port: port)
-        settings.set(try? JSONEncoder().encode(moved), forKey: "syncPC")
-        paired = moved
-        return true
-    }
-
-    private func hello(_ host: String, _ port: Int) async throws -> PC {
+    /// Who is there: anybody's word, good for what the panel shows. `typed`:
+    /// the name that led there, which stays its address.
+    static func hello(_ host: String, _ port: Int, typed: String? = nil, patient: Bool = false) async throws -> PC {
         struct Hello: Decodable {
             let v: Int
             let name: String
             let id: String
         }
-        var pc = PC(id: "", name: host, host: host, port: port)
-        let (data, status) = try await send(pc, "GET", "/v1/hello")
-        guard status == 200, let h = try? JSONDecoder().decode(Hello.self, from: data) else { throw Failure.said("No Totems at \(host)") }
+        guard let ask = Link.unsealed(host, port, "GET", "/v1/hello") else { throw Failure.unreachable }
+        let (data, response) = try await Link.fetch(ask, patient: patient)
+        guard response.statusCode == 200, let h = try? JSONDecoder().decode(Hello.self, from: data) else { throw Failure.said("No Totems at \(typed ?? host)") }
         guard h.v == 1 else { throw Failure.said("\(h.name) has another version of Totems") }
-        (pc.id, pc.name) = (h.id, h.name)
-        return pc
-    }
-
-    private func send(_ pc: PC, _ method: String, _ path: String, body: Data? = nil, token: String? = nil) async throws -> (Data, Int) {
-        guard let url = URL(string: "http://\(pc.host):\(pc.port)\(path)") else { throw Failure.unreachable }
-        var request = URLRequest(url: url)
-        request.httpMethod = method
-        if let body {
-            request.httpBody = body
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        }
-        if let token {
-            request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
-        }
-        let (data, response) = try await session.data(for: request)
-        return (data, (response as? HTTPURLResponse)?.statusCode ?? 0)
+        return PC(id: h.id, name: h.name, host: typed ?? host, port: port)
     }
 
     /// This install, so that pairing again replaces its old line on the PC.
@@ -584,7 +597,13 @@ final class Sync: ObservableObject {
         guard browser == nil else { return }
         let params = NWParameters()
         params.includePeerToPeer = false
-        let b = NWBrowser(for: .bonjourWithTXTRecord(type: Self.service, domain: nil), using: params)
+        if isTest {
+            // The PCs of a test are on this machine, and no other is found:
+            // a test typed its codes into Liam's PC, and he saw them there
+            // (2026-12-27).
+            params.requiredInterfaceType = .loopback
+        }
+        let b = NWBrowser(for: .bonjourWithTXTRecord(type: service, domain: nil), using: params)
         b.stateUpdateHandler = { [weak self] state in
             // Refused by the system: the Local Network switch is off.
             if case .waiting(let error) = state, case .dns(let code) = error, code == DNSServiceErrorType(kDNSServiceErr_PolicyDenied) {
@@ -610,7 +629,7 @@ final class Sync: ObservableObject {
     }
 
     private func took(_ results: Set<NWBrowser.Result>) {
-        var all: [Found] = []
+        announced = []
         for r in results {
             guard case .service(let service, _, _, _) = r.endpoint else { continue }
             var (id, name) = (service, service)
@@ -618,31 +637,40 @@ final class Sync: ObservableObject {
                 id = txt["id"] ?? id
                 name = txt["name"] ?? name
             }
-            if !all.contains(where: { $0.id == id }) {
-                all.append(Found(id: id, name: name, endpoint: r.endpoint))
-            }
+            announced.append(Found(id: id, name: name, endpoint: r.endpoint))
+        }
+        // In the panel each once.
+        var all: [Found] = []
+        for one in announced where !all.contains(where: { $0.id == one.id }) {
+            all.append(one)
         }
         found = all.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         if let pc = paired {
-            // The paired PC has another address than last time.
-            if next == nil, !busy, offer == nil {
-                Task { @MainActor in
-                    if await self.relocate(pc) {
-                        self.ask()
-                    }
-                }
-            }
+            looking?.announced(places(of: pc))
         } else if chosen == nil, !busy, problem.isEmpty, found.count == 1 {
-            // The only one there is: no need to pick it.
-            choose(found[0])
+            // The only one there is: no need to pick it. (A moment later: of
+            // two on one network the first to be found was picked, and the
+            // other never offered.)
+            let one = found[0]
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self, self.browser != nil, self.paired == nil, self.chosen == nil, !self.busy, self.problem.isEmpty, self.found == [one] else { return }
+                self.choose(one)
+            }
         }
     }
 
-    /// A service's address and port. URLSession wants a URL, so a
+    /// The address and port of a service, or of a name that was typed.
+    /// URLSession wants a URL, and the seal the address itself, so a
     /// connection is opened only to see where it goes: IPv4, as an IPv6
-    /// link-local address needs a zone that URLs carry badly.
-    private static func resolve(_ endpoint: NWEndpoint) async -> (String, Int)? {
-        await withCheckedContinuation { (found: CheckedContinuation<(String, Int)?, Never>) in
+    /// link-local address needs a zone that URLs carry badly. `patient`: also
+    /// while there is no way there.
+    @MainActor
+    static func resolve(_ endpoint: NWEndpoint, patient: Bool = true) async -> (String, Int)? {
+        let dotted = { (a: IPv4Address) in a.rawValue.map { String($0) }.joined(separator: ".") }
+        if case .hostPort(.ipv4(let a), let port) = endpoint {
+            return (dotted(a), Int(port.rawValue))
+        }
+        return await withCheckedContinuation { (found: CheckedContinuation<(String, Int)?, Never>) in
             let params = NWParameters.tcp
             (params.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options)?.version = .v4
             let c = NWConnection(to: endpoint, using: params)
@@ -658,10 +686,12 @@ final class Sync: ObservableObject {
                 switch state {
                 case .ready:
                     if case .hostPort(let host, let port)? = c.currentPath?.remoteEndpoint, case .ipv4(let a) = host {
-                        finish((a.rawValue.map { String($0) }.joined(separator: "."), Int(port.rawValue)))
+                        finish((dotted(a), Int(port.rawValue)))
                     } else {
                         finish(nil)
                     }
+                case .waiting where !patient:
+                    finish(nil)
                 case .failed, .cancelled:
                     finish(nil)
                 default:
@@ -699,22 +729,20 @@ final class Plan: @unchecked Sendable {
 /// The files of one sync, four at a time: each lands in a temp file of the
 /// system's and is handed to the core there and then, which checks it and
 /// moves it into the tree. Everything here runs on one queue of its own.
-final class Fetcher: NSObject, URLSessionDownloadDelegate {
+final class Fetcher: Straight, URLSessionDownloadDelegate {
     struct End {
         var done = TotemsSyncDone()
         var error: String?
         var stopped = false
-        /// The PC answered 401: this phone is off its list.
-        var forgotten = false
-        /// File after file failed: the PC is gone (asleep, off the network).
+        /// File after file failed: the PC is gone (asleep, off the network),
+        /// or it doesn't take this phone's requests any more.
         var lost = false
         /// No room left on the phone.
         var full = false
     }
 
     private let plan: Plan
-    private let base: String
-    private let token: String
+    private let link: Link
     private let tell: (Sync.Progress) -> Void
     private let end: (End) -> Void
     private let queue: OperationQueue = {
@@ -744,17 +772,18 @@ final class Fetcher: NSObject, URLSessionDownloadDelegate {
     private var again: Set<String> = []
     private var pending = 0
     private var halted = false
-    /// Tasks the PC answered 503: it doesn't know just now what it offers.
-    private var unready: Set<Int> = []
+    /// Tasks that were answered with no file, and with what: 503 from a PC
+    /// that doesn't know just now what it offers, or anything from a machine
+    /// that isn't the PC.
+    private var unmet: [Int: Int] = [:]
     /// A failed file is asked for once more, this much later: a moment
     /// without Wi-Fi fails the four under way together, and that was "the
     /// PC stopped answering".
     private static let retryAfter = 3.0
 
-    init(plan: Plan, base: String, token: String, tell: @escaping (Sync.Progress) -> Void, end: @escaping (End) -> Void) {
+    init(plan: Plan, link: Link, tell: @escaping (Sync.Progress) -> Void, end: @escaping (End) -> Void) {
         self.plan = plan
-        self.base = base
-        self.token = token
+        self.link = link
         self.tell = tell
         self.end = end
         super.init()
@@ -808,9 +837,7 @@ final class Fetcher: NSObject, URLSessionDownloadDelegate {
 
     private func fill() {
         while flying.count < 4, let (id, size) = waiting.popLast() {
-            guard let url = URL(string: base + id) else { continue }
-            var request = URLRequest(url: url)
-            request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+            guard let request = link.request("GET", "/v1/file/" + id) else { continue }
             let task = session.downloadTask(with: request)
             task.taskDescription = id
             flying[task.taskIdentifier] = 0
@@ -828,7 +855,7 @@ final class Fetcher: NSObject, URLSessionDownloadDelegate {
                 totems_string_free(error)
             }
             out.done = done
-            out.lost = out.lost || (failures > 0 && failures >= min(4, files) && !out.stopped && !out.forgotten)
+            out.lost = out.lost || (failures > 0 && failures >= min(4, files) && !out.stopped)
             if out.full {
                 // (The playlists don't go on a full disk either: one word is enough.)
                 out.error = nil
@@ -853,28 +880,41 @@ final class Fetcher: NSObject, URLSessionDownloadDelegate {
             say()
         }
         // More than the PC listed is not that file (the core would refuse
-        // it at its end): not taken to that end, which may never come.
-        if let size = sizes[downloadTask.taskIdentifier], size > 0, totalBytesWritten > size {
+        // it at its end): not taken to that end, which may never come. Of
+        // an answer that is no file, nothing is.
+        let status = Self.status(downloadTask)
+        if status != 200 {
+            unmet[downloadTask.taskIdentifier] = status
+            downloadTask.cancel()
+        } else if let size = sizes[downloadTask.taskIdentifier], totalBytesWritten > size {
             downloadTask.cancel()
         }
+    }
+
+    private static func status(_ task: URLSessionTask) -> Int {
+        (task.response as? HTTPURLResponse)?.statusCode ?? 0
+    }
+
+    /// (Cut off for it, and not by us.)
+    override func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        unmet[task.taskIdentifier] = 401
+        super.urlSession(session, task: task, didReceive: challenge, completionHandler: completionHandler)
     }
 
     /// The file is in a temp place that is gone when this returns: the core
     /// takes it now.
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
-        if status == 503 {
-            // This file's failure (asked for once more), not "no longer
-            // offered", which is 404.
-            unready.insert(downloadTask.taskIdentifier)
+        let status = Self.status(downloadTask)
+        // No longer offered, if it is the PC that says so.
+        let gone = status == 404 && link.proves(downloadTask.response, Data(), to: downloadTask.originalRequest)
+        guard status == 200 || gone else {
+            // This file's failure, asked for once more.
+            unmet[downloadTask.taskIdentifier] = status
             return
         }
         settled.insert(downloadTask.taskIdentifier)
         settledFiles += 1
-        guard status == 200, let id = downloadTask.taskDescription else {
-            out.forgotten = out.forgotten || status == 401
-            return
-        }
+        guard status == 200, let id = downloadTask.taskDescription else { return }
         if let refused = totems_sync_place(plan.p, id, location.path) {
             // Not the file the PC listed (it changed there meanwhile): the next sync fetches it.
             totems_string_free(refused)
@@ -902,7 +942,8 @@ final class Fetcher: NSObject, URLSessionDownloadDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         let size = sizes.removeValue(forKey: task.taskIdentifier) ?? 0
         flying.removeValue(forKey: task.taskIdentifier)
-        let failed = (error.map { ($0 as NSError).code != NSURLErrorCancelled } ?? false) || unready.remove(task.taskIdentifier) != nil
+        let unmet = self.unmet.removeValue(forKey: task.taskIdentifier)
+        let failed = (error.map { ($0 as NSError).code != NSURLErrorCancelled } ?? false) || unmet != nil
         // The phone's own fault, and the next file's too.
         if failed, !halted, Self.isFull(error) {
             (out.stopped, out.full) = (true, true)
@@ -930,9 +971,11 @@ final class Fetcher: NSObject, URLSessionDownloadDelegate {
         if failed {
             failures += 1
         }
-        // Not one request after the other into a PC that is gone, each to its timeout.
-        if out.forgotten || failures >= 4, !waiting.isEmpty {
-            out.lost = !out.forgotten
+        // Not one request after the other into a PC that is gone, each to
+        // its timeout, or into one that has taken this phone off its list
+        // (403). What it was is the next look's to find out (`Sync.ask`).
+        if !halted, unmet == 401 || unmet == 403 || (failures >= 4 && !waiting.isEmpty) {
+            out.lost = true
             halt()
         } else {
             fill()
@@ -947,12 +990,13 @@ enum Keychain {
         [kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: account]
     }
 
+    /// (A key that is there is changed where it is: taken out first, an app
+    /// that is ended then had none.)
     static func set(_ value: String, _ service: String, _ account: String) -> Bool {
-        remove(service, account)
-        var add = item(service, account)
-        add[kSecValueData] = Data(value.utf8)
-        add[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlock
-        return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+        let new: [CFString: Any] = [kSecValueData: Data(value.utf8), kSecAttrAccessible: kSecAttrAccessibleAfterFirstUnlock]
+        let item = item(service, account)
+        let there = SecItemUpdate(item as CFDictionary, new as CFDictionary)
+        return there == errSecSuccess || (there == errSecItemNotFound && SecItemAdd(item.merging(new) { $1 } as CFDictionary, nil) == errSecSuccess)
     }
 
     static func get(_ service: String, _ account: String) -> String? {

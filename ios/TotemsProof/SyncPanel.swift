@@ -24,25 +24,31 @@ struct SyncPanel: View {
             PopLabel(text: "Sync with PC")
             if let pc = sync.paired, let next = sync.next {
                 changing(from: pc, to: next)
-            } else if let pc = sync.paired {
+            } else if let pc = sync.paired, sync.progress != nil {
                 name(pc.name)
-                if sync.progress != nil {
-                    note("A sync is running")
+                note("A sync is running")
+            } else if let pc = sync.paired {
+                if let there = sync.chosen {
+                    // The PC has no such phone any more: paired again, as
+                    // the first time.
+                    codeEntry(there)
+                    trouble
                 } else {
+                    name(pc.name)
                     offer(pc)
-                    // Another Totems on this network: a touch asks for its
-                    // code, to pair with it instead.
-                    if !sync.others.isEmpty {
-                        line
-                        ForEach(sync.others) { other in
-                            dimRow(other.name) { sync.change(to: other) }
-                        }
+                }
+                // Another Totems on this network: a touch asks for its
+                // code, to pair with it instead.
+                if !sync.others.isEmpty {
+                    line
+                    ForEach(sync.others) { other in
+                        dimRow(other.name) { sync.change(to: other) }
                     }
                 }
             } else {
                 pairing
             }
-            if sync.next == nil {
+            if sync.next == nil, sync.paired == nil || sync.chosen == nil {
                 trouble
             }
         }
@@ -258,7 +264,7 @@ struct SyncPanel: View {
                 }
                 .accessibilityIdentifier("sync-go")
             }
-        } else if sync.busy, sync.problem.isEmpty {
+        } else if sync.problem.isEmpty {
             note("Asking \(pc.name)…")
         }
     }

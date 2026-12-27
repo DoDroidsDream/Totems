@@ -19,7 +19,9 @@ targets:
   TotemsProofUITests:
     type: bundle.ui-testing
     platform: iOS
-    sources: [TotemsProofUITests]
+    # The seals are pure functions: the tests hold them to the protocol's
+    # worked example (SealTests).
+    sources: [TotemsProofUITests, TotemsProof/Seal.swift]
     dependencies:
       - target: TotemsProof
     settings:
