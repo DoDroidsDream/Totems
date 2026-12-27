@@ -303,7 +303,8 @@ final class TotemsProofUITests: XCTestCase {
         start()
         // No playlists yet.
         app.buttons["playlists"].tap()
-        XCTAssert(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'No playlists'")).firstMatch.waitForExistence(timeout: 3))
+        XCTAssert(app.buttons["sync"].waitForExistence(timeout: 3))
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'adds a file'")).firstMatch.exists)
         closePopOut()
 
         // The + adds the selected file: to a new playlist, then to that one.

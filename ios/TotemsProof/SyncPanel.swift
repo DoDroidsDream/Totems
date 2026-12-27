@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// "Sync with PC…": the PC found on the network, the code its window shows
+/// "Sync with PC": the PC found on the network, the code its window shows
 /// the first time, and from then on what it would send.
 struct SyncPanel: View {
     @ObservedObject var sync: Sync

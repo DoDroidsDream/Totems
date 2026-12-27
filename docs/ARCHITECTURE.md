@@ -557,7 +557,7 @@ peaks in it.
   old version of one a sync replaced); a file that has gone keeps the waveform it had.
 - **Phone Sync, the phone's half** (`Sync.swift`, `SyncPanel.swift`, `totems_sync_*` in
   `ios/ffi`; the protocol and what goes where are the PC's and the core's). [Liam, 2026-12-26]
-  The phone's screens are as mocked up: a row "Sync with PC…" under the playlists, a panel in
+  The phone's screens are as mocked up: a row "Sync with PC" under the playlists, a panel in
   the pop-outs' style (its headings "Pc id" and "Pc Playlists" are his, 2026-12-27, in the
   file names' face and grey over names small and white), the code in six boxes, what a sync would do before it runs ("9 new · 212
   MB · 3 to remove", and each playlist of the phone's that the PC's replaces), then the panel

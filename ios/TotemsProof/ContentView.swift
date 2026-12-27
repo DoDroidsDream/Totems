@@ -721,23 +721,26 @@ struct ContentView: View {
     /// File › Playlists: a touch searches one.
     private var playlistsPopOut: some View {
         PopOut {
-            PopLabel(text: engine.playlists.isEmpty ? "No playlists  ·  + adds a file" : "Tap to search  ·  + adds a file")
             playlistRows { list in
                 query = list.query
                 close()
             }
             // The PC is the hub: its ticked playlists and their sounds come from there.
-            line.padding(.vertical, 2)
-            PopRow(title: "Sync with PC…", detail: synced) { open(.sync) }
+            if !engine.playlists.isEmpty {
+                line.padding(.vertical, 2)
+            }
+            PopRow(title: "Sync with PC", detail: synced) { open(.sync) }
                 .accessibilityIdentifier("sync")
             line.padding(.vertical, 2)
-            PopLabel(text: "Folder")
-            Text(place(engine.playlistFolder))
-                .font(.system(size: 12))
-                .foregroundColor(Pal.text)
-                .lineLimit(1)
-                .padding(.horizontal, 10)
-                .padding(.bottom, 6)
+            // [Liam, 2026-12-27] As large as the rows above it (it was 12).
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Folder").foregroundColor(Pal.dim)
+                Text(place(engine.playlistFolder)).foregroundColor(Pal.text)
+            }
+            .font(.system(size: 15, weight: .light))
+            .lineLimit(1)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
         }
     }
 
