@@ -388,7 +388,7 @@ last real row sit fully in view.
 - **[Liam 2026-12-26] Text too long for its column fades out** over the last 24 px (`FADE`) into
   whatever its row is drawn on, in place of "…". In a column that ends on the right it is cut at
   its end too: the last digits of a number would read as another number. Hovering shows all of it.
-- **[Liam 2026-12-27] In a playlist** (a `pl:` search) each row's place stands in the gutter in hexadecimal ("I want hexadecimal": 1 to 9, A to F, 10; file counts stay decimal), 7 px
+- **[Liam 2026-12-27] In a playlist** (a `pl:` search) each row's place stands in the gutter in hexadecimal, in both apps ("I want hexadecimal": 1 to 9, A to F, 10; file counts stay decimal), 7 px
   `dim`, smaller at three digits, none at four. The playing row has the ▶ instead. Both are in the
   middle of the row, and as many pixels off its baseline in every row (§9 trap 19). Above them, on
   the headings' line, a `#`: blue while the list is in the playlist's own order, else grey, and a
