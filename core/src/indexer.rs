@@ -926,6 +926,10 @@ fn watches(roots: &[PathBuf]) -> Vec<(PathBuf, notify::RecursiveMode)> {
 /// Watch `want`, keeping the watches that stay: a new watcher misses what
 /// happens between the old one going and it starting, and after a change to
 /// the folders no full scan follows to pick that up.
+/// On a Mac nothing can be kept: notify 8.2.2 stops its whole stream and starts
+/// another from "now" in every `watch` and `unwatch`, and what happens between
+/// is missed. No app of ours watches there (the phone has `start_unwatched`);
+/// one that did would have to rescan the roots after this.
 fn rewatch(
     w: &mut Option<notify::RecommendedWatcher>,
     watched: &mut Vec<(PathBuf, notify::RecursiveMode)>,
