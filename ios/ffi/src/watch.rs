@@ -76,7 +76,8 @@ fn say(report: &Path, what: &str) {
     let at = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     eprintln!("totems: {what}");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(report) {
-        let _ = writeln!(f, "{at}\t{what}");
+        // (In one go: who reads the report sees no half of a line.)
+        let _ = f.write_all(format!("{at}\t{what}\n").as_bytes());
     }
 }
 

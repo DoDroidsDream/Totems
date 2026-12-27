@@ -44,12 +44,30 @@ impl Inner {
         }
     }
 
-    /// Select `path`.
+    /// Select `path`. If its waveform is kept, it is on its way from here on.
     pub(super) fn show(&mut self, path: PathBuf) {
         if self.shown.as_ref() != Some(&path) {
+            if let Some((ix, i)) = self.index.as_ref().and_then(|ix| Some((ix, ix.find(&path)?))) {
+                self.fetch.ask(&path, (ix.size[i], ix.mtime[i]));
+            }
             self.shown_gen += 1;
             self.shown = Some(path);
         }
+    }
+
+    /// What the player says of its file, once it has opened it; with the
+    /// length the file turned out to have, if that is known. The player goes
+    /// by that too from its first word on, not by the header's until the
+    /// waveform is asked for again. (Played again, a file starts from its
+    /// header anew.)
+    pub(super) fn info(&self) -> Option<Info> {
+        self.player.info()?;
+        if let (Some((of, frames)), Some(now)) = (&self.length, &self.player.current)
+            && now.path == *of
+        {
+            self.player.correct_length(*frames);
+        }
+        self.player.info()
     }
 
     pub(super) fn play_row(&mut self, row: usize) -> bool {

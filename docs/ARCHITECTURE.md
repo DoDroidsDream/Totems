@@ -89,7 +89,8 @@ libraries and the Xcode project (full Xcode and XcodeGen needed). Test the inter
 `cargo test --release -p totems-ffi`. One file a job in `ios/ffi/src/`: `lib.rs` (the state, starting
 and stopping, what the app asks), `c.rs` (the C functions), `lookout.rs` (finding what was copied
 in), `playback.rs` (results, ticks, what plays next), `playlists.rs`, `sync.rs` (Phone Sync),
-`panel.rs` (the section above the waveform: the analyser's frames, the file's picture), `watch.rs` (naming a stall), `demo.rs` (the four test sounds), `tests.rs`. The formats are the core's, all of symphonia's:
+`panel.rs` (the section above the waveform: the analyser's frames, the file's picture),
+`waves.rs` (the waveforms kept on the disk, and files read ahead), `watch.rs` (naming a stall), `demo.rs` (the four test sounds), `tests.rs`. The formats are the core's, all of symphonia's:
 `a_flac_plays` has macOS's encoder write a FLAC from a demo sound and finds the WAV's length and
 peaks in it.
 
@@ -288,6 +289,26 @@ peaks in it.
   phone) times 1.9, at most the strip's height less 4 points at each edge, and never under one
   pixel. No peaks are drawn. It needs only `totems_wave`'s loudness, which the drawing in use
   needs too.
+- **The waveform at once** (`ios/ffi/src/waves.rs`). [Liam, 2026-12-26 and 27: "slowness with
+  the waveform drawing on longer files", "no progress on the waveform drawing speed"] Each wave
+  that has been read is kept in `Library/Caches`, in a folder `waves` beside the index: 32 bits
+  a block (lowest and highest in 724 steps each, the RMS in 13 bits), 16 KB a file, no column
+  off by half a pixel on a strip of 1,200. It is asked for as the file is selected, so the
+  first `totems_wave` after a touch has the whole of it. That call waits for the disk 5 ms at
+  most, once, with the engine's lock let go; after 250 ms the file is read as if none was kept.
+  A kept wave counts only if format, size, date, path and checksum are right. The path is the
+  one inside the app's folder, since that folder's own changes with every update of the app.
+  **Files without one are read ahead** while the app is in front: the rows after the selected
+  one, those before it, then the whole index; one at a time, on a thread of the class that the
+  system runs last, and put back as soon as a file the user has touched is being read. A file's
+  place (`.new`) is taken before it is read, so one that the decoder can't survive ends the app
+  once and is left alone for 30 days. A disk that is full stops it until the app is in front
+  again. A wave of no file in the index goes when it is 30 days old; iOS may empty the folder
+  at any time. Measured on an M1 Max (`bench_waves`, 2026-12-27): 857 s of MP3 is whole after 672 ms
+  with nothing kept, and in the first call with it kept (median of 1,000 calls 37 µs, at most
+  108 µs asked for with the touch, 2.5 ms asked for 5 ms after it); reading ahead takes 121 ms of
+  processor time a minute of sound, 1 % of it on the performance cores, and nothing once every
+  file has been read. Not measured on a phone.
 - **The section above the waveform** (`Panel.swift`, `ios/ffi/src/panel.rs`). [Liam, 2026-12-26,
   from mock-ups; on his phone the same day: "I really like the spectrum analyzer and the album
   artwork looks good as well"] Two ticks at the foot of `≡`, Spectrum and Album Artwork: one or the other, never

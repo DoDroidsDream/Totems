@@ -43,6 +43,7 @@ pub unsafe extern "C" fn totems_front(t: *mut Totems, on: i32) {
         if let Some(l) = &t.looking {
             l.thread().unpark();
         }
+        (t.wake_reader)();
     }
 }
 

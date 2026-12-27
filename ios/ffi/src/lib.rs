@@ -12,6 +12,7 @@
 //! and stopping, and what the app asks in Rust's own terms (`impl Totems`);
 //! `c.rs` is the C interface to it; `lookout.rs` finds what was copied in;
 //! `playback.rs` is the results, the ticks and what plays next;
+//! `waves.rs` keeps the waveforms on the disk and reads files ahead;
 //! `playlists.rs` the playlist commands; `sync.rs` Phone Sync's C interface;
 //! `panel.rs` the analyser's frames and the picture for the section above
 //! the waveform; `watch.rs` naming a stall;
@@ -25,6 +26,7 @@ mod playback;
 mod playlists;
 mod sync;
 mod watch;
+mod waves;
 #[cfg(test)]
 mod tests;
 
@@ -43,12 +45,14 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
+use totems_core::decode::Info;
 use totems_core::index::Index;
 use totems_core::indexer::Indexer;
 use totems_core::player::{Player, State};
 use totems_core::playlist::{self, Done, Io, Loaded, Playlist, Playlists, Seen, next_row, playlist_query, shuffled_row};
 use totems_core::query::{self, Options, Query, SortKey};
 use totems_core::workers::{Stamp, Want, Waves};
+use waves::*;
 
 /// As the desktop's (src/app.rs).
 const MAX_NEXT_FAILS: u32 = 20;
@@ -62,6 +66,8 @@ pub struct Totems {
     inner: Mutex<Inner>,
     lookout: Arc<Lookout>,
     looking: Option<JoinHandle<()>>,
+    /// Wakes the thread that reads ahead (waves.rs).
+    wake_reader: Arc<dyn Fn() + Send + Sync>,
     /// For `totems_watch`: where the engine is, and the thread that reads it.
     watch: Arc<watch::Watch>,
     watching: Mutex<Option<JoinHandle<()>>>,
@@ -131,6 +137,12 @@ struct Inner {
     /// The size and date the index last had for the selected file: once it
     /// is no longer in the index its waveform stays, and is not read anew.
     stamp: Option<(PathBuf, Stamp)>,
+    /// How many frames the selected file turned out to have, once it has
+    /// been read or its waveform was kept.
+    length: Option<(PathBuf, u64)>,
+    /// The selected file's kept waveform, and the files read ahead (waves.rs).
+    fetch: Fetch,
+    ahead: Ahead,
     pls: Arc<Playlists>,
     io: Io,
     pl_read: PlRead,
@@ -225,9 +237,20 @@ pub fn start(root: &Path) -> Totems {
 /// `resting`: the output is at rest from the start (`Player::start_resting`),
 /// as after `rest_output`: it takes no audio session until it is woken.
 pub fn start_with(root: &Path, resting: bool) -> Totems {
+    start_in(root, resting, waves::folder(), waves::LAST)
+}
+
+/// `waves`: the folder the waveforms are kept in; `class`: the class of
+/// threads that files are read ahead in (waves.rs). Both are the tests' to
+/// choose: threads of the last class got no turn for minutes on a Mac busy
+/// with other things.
+fn start_in(root: &Path, resting: bool, waves: PathBuf, class: u32) -> Totems {
     let since = SystemTime::now();
     let quiet: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
     let dir = root.join("Playlists");
+    let lookout = Arc::new(Lookout { front: AtomicBool::new(true), stop: AtomicBool::new(false), playlists: AtomicBool::new(false) });
+    let (fetch, ahead) = waves::start(root, waves, class, lookout.clone());
+    let wake_reader = ahead.waker();
     let mut inner = Inner {
         player: if resting { Player::start_resting(quiet.clone(), None) } else { Player::start(quiet.clone(), None) },
         query: String::new(),
@@ -251,6 +274,9 @@ pub fn start_with(root: &Path, resting: bool) -> Totems {
         rng: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1,
         removed_shown: None,
         stamp: None,
+        length: None,
+        fetch,
+        ahead,
         pls: Arc::new(Playlists { dir, lists: Vec::new() }),
         io: Io::start(quiet.clone()),
         pl_read: PlRead::Waiting,
@@ -262,13 +288,17 @@ pub fn start_with(root: &Path, resting: bool) -> Totems {
         by_name: false,
         spectrum: None,
     };
+    // [Liam, 2026-12-27] No test is to be heard: they play through the
+    // speakers of the machine he works on.
+    #[cfg(test)]
+    inner.player.set_volume_db(totems_core::player::MIN_DB);
     inner.reload_playlists();
     let lists = inner.pls.dir.clone();
-    let indexer = Indexer::start_unwatched(vec![root.to_path_buf()], Vec::new(), quiet.clone());
-    let lookout = Arc::new(Lookout { front: AtomicBool::new(true), stop: AtomicBool::new(false), playlists: AtomicBool::new(false) });
+    let indexer = Indexer::start_unwatched(vec![root.to_path_buf()], Vec::new(), quiet);
     let (root, ix, me) = (root.to_path_buf(), indexer.clone(), lookout.clone());
     let looking = std::thread::Builder::new().name("lookout".into()).spawn(move || look_out(root, lists, since, ix, me)).ok();
-    Totems { indexer, waves: Waves::wanting(quiet, Want { fine: false, power: true }), inner: Mutex::new(inner), lookout, looking, watch: Arc::new(watch::Watch::new()), watching: Mutex::new(None) }
+    let waves = Waves::wanting(wake_reader.clone(), WANT);
+    Totems { indexer, waves, inner: Mutex::new(inner), lookout, looking, wake_reader, watch: Arc::new(watch::Watch::new()), watching: Mutex::new(None) }
 }
 
 impl Drop for Totems {
@@ -281,6 +311,7 @@ impl Drop for Totems {
             t.thread().unpark();
             let _ = t.join();
         }
+        self.lock().ahead.stop();
         self.lock().io.finish(Duration::from_secs(3));
     }
 }
@@ -329,6 +360,7 @@ impl Totems {
         self.watch.stage(4);
         g.autoplay_next();
         self.watch.stage(5);
+        g.plan_ahead(&self.indexer);
         let status = TotemsStatus {
             index_version: self.indexer.version.load(SeqCst),
             files: self.indexer.index().map_or(0, |ix| ix.len() as u32),
@@ -342,7 +374,7 @@ impl Totems {
             loading: g.player.loading() as u8,
             undo: !g.undo.is_empty() as u8,
             position: g.player.position(),
-            duration: g.player.info().and_then(|i| i.duration).unwrap_or(0.0),
+            duration: g.info().and_then(|i| i.duration).unwrap_or(0.0),
             seq: g.seq,
             row: g.row.map_or(-1, |r| r as i32),
             shown: g.shown_gen,
@@ -457,7 +489,9 @@ impl Totems {
 
     /// The waveform of the file shown, as the desktop draws it unzoomed:
     /// `out` takes a (min, max) pair for each column, and `loud` how loud
-    /// the column is (its RMS, 0..1), which the phone draws too.
+    /// the column is (its RMS, 0..1), which the phone draws too. All of it
+    /// at once if it is kept on the disk (waves.rs); otherwise the file is
+    /// read, and it comes from the left.
     pub fn wave(&self, out: &mut [f32], loud: &mut [f32]) -> TotemsWave {
         let mut g = self.lock();
         let Some(path) = g.shown.clone() else { return TotemsWave::default() };
@@ -465,39 +499,21 @@ impl Totems {
             g.stamp = Some((path.clone(), now));
         }
         let stamp = g.stamp.as_ref().filter(|(of, _)| *of == path).map_or((0, 0), |(_, s)| *s);
-        let wave = self.waves.get(&path, stamp);
-        let cols = (out.len() / 2).min(loud.len());
-        let mut filled = 0;
-        {
-            // In this order the two are as long as each other (workers.rs).
-            let peaks = wave.peaks.read();
-            let power = wave.power.read();
-            let expected = wave.expected_blocks.read().unwrap_or(peaks.len()).max(1);
-            for x in 0..cols {
-                let from = x * expected / cols;
-                if from >= peaks.len() {
-                    break;
-                }
-                let to = ((x + 1) * expected / cols).max(from + 1).min(peaks.len());
-                let (lo, hi) = peaks[from..to].iter().fold((0f32, 0f32), |(lo, hi), &(a, b)| (lo.min(a), hi.max(b)));
-                (out[x * 2], out[x * 2 + 1]) = (lo.clamp(-1.0, 1.0), hi.clamp(-1.0, 1.0));
-                let part = power.get(from..to).unwrap_or(&[]);
-                loud[x] = if part.is_empty() { 0.0 } else { (part.iter().sum::<f32>() / part.len() as f32).sqrt().min(1.0) };
-                filled = x + 1;
-            }
-        }
+        let Some((mut g, kept)) = self.kept_wave(g, &path, stamp) else { return TotemsWave::default() };
+        let (filled, done, failed, read) = if let Some(kept) = &kept {
+            (kept.columns(out, loud), true, false, Some(kept.frames))
+        } else {
+            let wave = self.waves.get(&path, stamp);
+            g.ahead.mine(&path, stamp, &wave);
+            waves::so_far(&wave, out, loud)
+        };
         // One length for the file, as on the desktop: what was read, once it
-        // has been, and the player goes by that too.
-        let p = &g.player;
-        let info = p.current.as_ref().filter(|c| c.path == path).and_then(|_| p.info());
-        let read = wave.read_frames();
-        if let (Some(n), Some(_)) = (read, &info) {
-            p.correct_length(n);
-        }
-        let rate = info.as_ref().map_or(0, |i| i.rate);
+        // has been, and the player goes by that too (`Inner::info`).
+        g.length = read.map(|n| (path.clone(), n));
+        let info = g.info().filter(|_| g.player.current.as_ref().is_some_and(|c| c.path == path));
+        let rate = info.as_ref().map(|i| i.rate).filter(|r| *r > 0).or(kept.map(|k| k.rate)).unwrap_or(0);
         let duration = read.filter(|_| rate > 0).map(|n| n as f64 / rate as f64).or(info.and_then(|i| i.duration)).unwrap_or(0.0);
-        let failed = wave.failed.load(SeqCst);
-        TotemsWave { filled: filled as u32, done: (wave.done.load(SeqCst) || failed) as u8, failed: failed as u8, duration }
+        TotemsWave { filled: filled as u32, done: done as u8, failed: failed as u8, duration }
     }
 
     pub fn error(&self) -> Option<String> {

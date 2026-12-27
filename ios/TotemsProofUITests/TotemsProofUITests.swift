@@ -1,5 +1,9 @@
 import XCTest
 
+/// [Liam, 2026-12-27] No test is to be heard: they play through the Mac's
+/// speakers. The core takes -60 dB for no sound at all.
+private let silent = "-60"
+
 /// The proof, on a simulator or a phone: type a search, tap a result, and
 /// the engine's playhead moves; then the transport and the waveform.
 /// Screenshots go to SHOT_DIR if it is set (pass it to xcodebuild as
@@ -31,10 +35,10 @@ final class TotemsProofUITests: XCTestCase {
     }
 
     /// Start on a folder of the test's own with the four demo sounds (Kick
-    /// 808 0.6 s, Snare Noise 0.4 s, Sweep Up 2 s, Tone 440 1.5 s), quietly,
+    /// 808 0.6 s, Snare Noise 0.4 s, Sweep Up 2 s, Tone 440 1.5 s), silent,
     /// with nothing ticked under Playback and no playlists.
-    private func start() {
-        app.launchEnvironment["TOTEMS_VOLUME_DB"] = "-40"
+    private func start(level: String = silent) {
+        app.launchEnvironment["TOTEMS_VOLUME_DB"] = level
         app.launchEnvironment["TOTEMS_TEST_ROOT"] = "TotemsUITest"
         app.launchEnvironment["TOTEMS_TEST_RESET"] = "1"
         app.launch()
@@ -217,10 +221,12 @@ final class TotemsProofUITests: XCTestCase {
         XCTAssertEqual(player.file, "Tone 440.wav")
 
         // Stop is the end of it; the tick is still there after a restart.
-        row("Kick 808.wav").tap()
+        // (The longest one: a busy Mac took 0.66 s to get to Stop, and the
+        // kick is over in 0.6.)
+        row("Sweep Up.wav").tap()
         app.buttons["stop"].tap()
-        Thread.sleep(forTimeInterval: 1)
-        XCTAssertEqual(player.file, "Kick 808.wav")
+        Thread.sleep(forTimeInterval: 2.5)
+        XCTAssertEqual(player.file, "Sweep Up.wav")
         app.terminate()
         app.launchEnvironment["TOTEMS_TEST_RESET"] = nil
         app.launch()
@@ -460,7 +466,7 @@ final class TotemsProofUITests: XCTestCase {
     /// With more files in Documents than fit on the screen: the list scrolls
     /// under a finger, though its rows take touches and long presses.
     func testTheListScrolls() throws {
-        app.launchEnvironment["TOTEMS_VOLUME_DB"] = "-40"
+        app.launchEnvironment["TOTEMS_VOLUME_DB"] = silent
         app.launch()
         XCTAssert(row("Kick 808.wav").waitForExistence(timeout: 15), "the demo sounds were not indexed")
         let list = app.scrollViews.firstMatch
@@ -477,7 +483,7 @@ final class TotemsProofUITests: XCTestCase {
     /// A long MP3, if one has been copied into Documents: it plays, its
     /// waveform is drawn, and a touch half way along goes half way in.
     func testALongTrack() throws {
-        app.launchEnvironment["TOTEMS_VOLUME_DB"] = "-40"
+        app.launchEnvironment["TOTEMS_VOLUME_DB"] = silent
         app.launch()
         XCTAssert(row("Kick 808.wav").waitForExistence(timeout: 15), "the demo sounds were not indexed")
         let field = app.textFields["Search"]
@@ -501,7 +507,7 @@ final class TotemsProofUITests: XCTestCase {
     /// tmp/Big/Documents (5,000 short sounds): they are indexed, the list
     /// scrolls, a search finds one of them and it plays.
     func testABigLibrary() throws {
-        app.launchEnvironment["TOTEMS_VOLUME_DB"] = "-40"
+        app.launchEnvironment["TOTEMS_VOLUME_DB"] = silent
         app.launchEnvironment["TOTEMS_TEST_ROOT"] = "Big"
         app.launch()
         XCTAssert(app.buttons["playback"].waitForExistence(timeout: 15))
@@ -533,7 +539,7 @@ final class TotemsProofUITests: XCTestCase {
 
     /// A long track plays on while the app is left and come back to.
     func testInAndOut() throws {
-        app.launchEnvironment["TOTEMS_VOLUME_DB"] = "-40"
+        app.launchEnvironment["TOTEMS_VOLUME_DB"] = silent
         app.launch()
         XCTAssert(row("Kick 808.wav").waitForExistence(timeout: 15), "the demo sounds were not indexed")
         let field = app.textFields["Search"]
@@ -754,7 +760,8 @@ final class TotemsProofUITests: XCTestCase {
     }
 
     func testTheSectionAboveTheWaveform() {
-        start()
+        // (The analyser hears what the speaker gets: a thousandth of full scale.)
+        start(level: "-59")
         let wave = app.otherElements["waveform"]
         let (art, spectrum) = (app.otherElements["panel-artwork"], app.otherElements["panel-spectrum"])
         let waveWas = wave.frame
@@ -916,7 +923,7 @@ final class TotemsProofUITests: XCTestCase {
     /// finger, and a row held at the bottom of the list goes on down as the
     /// list comes up under it, so a playlist is crossed in one drag.
     func testALongPlaylistIsCrossedInOneDrag() throws {
-        app.launchEnvironment["TOTEMS_VOLUME_DB"] = "-40"
+        app.launchEnvironment["TOTEMS_VOLUME_DB"] = silent
         app.launchEnvironment["TOTEMS_TEST_ROOT"] = "Long"
         app.launch()
         XCTAssert(app.buttons["playback"].waitForExistence(timeout: 15))
@@ -978,6 +985,8 @@ final class TotemsProofUITests: XCTestCase {
         list.swipeUp(velocity: .fast)
         row(name).tap()
         wait("the long file") { self.player.file.hasPrefix(name) }
+        // It waits for what follows: on a busy Mac that took longer than the file.
+        app.buttons["playpause"].tap()
         // (Not the last: one has to follow it.)
         app.buttons["add"].tap()
         for _ in 1...2 where up.waitForExistence(timeout: 3) {
@@ -994,6 +1003,9 @@ final class TotemsProofUITests: XCTestCase {
         // 6.5 s from its end, however long all this took: it ends while the
         // row is held.
         app.otherElements["waveform"].coordinate(withNormalizedOffset: CGVector(dx: 0.35, dy: 0.5)).tap()
+        if player.state != 1 {
+            app.buttons["playpause"].tap()
+        }
         let playing = player.file
         XCTAssert(playing.hasPrefix(name), "the long file is not the one that plays: \(player)")
         row(held).coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
@@ -1012,7 +1024,7 @@ final class TotemsProofUITests: XCTestCase {
     /// three dots: a picture, 46), and the rows are no wider than the list.
     /// ≡ › File Path: unticked, a row is its name alone (48); kept.
     func testLongNames() throws {
-        app.launchEnvironment["TOTEMS_VOLUME_DB"] = "-40"
+        app.launchEnvironment["TOTEMS_VOLUME_DB"] = silent
         app.launchEnvironment["TOTEMS_TEST_ROOT"] = "Names"
         app.launch()
         XCTAssert(app.buttons["playback"].waitForExistence(timeout: 15))
@@ -1056,7 +1068,7 @@ final class TotemsProofUITests: XCTestCase {
     /// have been copied into tmp/Covers/Documents: the picture is shown
     /// whole in the section, goes on a file without one, and comes back.
     func testAlbumArtwork() throws {
-        app.launchEnvironment["TOTEMS_VOLUME_DB"] = "-40"
+        app.launchEnvironment["TOTEMS_VOLUME_DB"] = silent
         app.launchEnvironment["TOTEMS_TEST_ROOT"] = "Covers"
         app.launch()
         XCTAssert(app.buttons["playback"].waitForExistence(timeout: 15))
@@ -1095,7 +1107,7 @@ final class TotemsProofUITests: XCTestCase {
     }
 
     func testAnExportFromThePC() throws {
-        app.launchEnvironment["TOTEMS_VOLUME_DB"] = "-40"
+        app.launchEnvironment["TOTEMS_VOLUME_DB"] = silent
         app.launchEnvironment["TOTEMS_TEST_ROOT"] = "PhoneExport"
         app.launch()
         XCTAssert(app.buttons["playlists"].waitForExistence(timeout: 15))

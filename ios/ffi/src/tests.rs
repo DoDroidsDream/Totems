@@ -2,6 +2,10 @@ use super::*;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+/// Every start in the tests is silent (`start_in`). The analyser hears what
+/// the output gets, so its tests need a little: a thousandth of full scale.
+const NEARLY_SILENT: f32 = -59.0;
+
 fn wait(what: &str, most: Duration, mut done: impl FnMut() -> bool) {
     let t = Instant::now();
     while !done() {
@@ -94,7 +98,6 @@ fn rig(tag: &str) -> (PathBuf, *mut Totems, bool) {
     let me = unsafe { &*t };
     let mut g = me.lock();
     g.player.finish_opening();
-    g.player.set_volume_db(-40.0);
     let sound = g.player.device_error.is_none();
     if !sound {
         eprintln!("no audio output: playing not checked ({:?})", g.player.device_error);
@@ -427,6 +430,7 @@ fn the_analyser_through_the_c_interface() {
     if !sound {
         return done(&dir, t);
     }
+    unsafe { totems_set_volume_db(t, NEARLY_SILENT) };
     let (seq, _, _) = search(t, "tone");
     unsafe { totems_set_option(t, 3, 1) };
     assert_eq!(unsafe { totems_play(t, seq, 0) }, 1);
@@ -459,6 +463,7 @@ fn bench_spectrum_frame() {
     }
     let (seq, _, _) = search(t, "sweep");
     unsafe {
+        totems_set_volume_db(t, NEARLY_SILENT);
         totems_set_option(t, 3, 1);
         totems_spectrum_on(t, 1);
         assert_eq!(totems_play(t, seq, 0), 1);
@@ -1135,7 +1140,6 @@ fn at_rest_from_the_start_through_the_c_interface() {
     let sound = {
         let mut g = unsafe { &*t }.lock();
         g.player.finish_opening();
-        g.player.set_volume_db(-40.0);
         g.player.device_error.is_none()
     };
     let (seq, _, names) = search(t, "sweep");
@@ -1180,5 +1184,975 @@ fn the_output_rests_and_wakes_through_the_c_interface() {
     });
     assert!(unsafe { totems_error(t) }.is_null());
     assert_eq!(unsafe { totems_output_rest(std::ptr::null_mut()) }, 0, "no engine");
+    done(&dir, t);
+}
+
+// ------------------------------------------- the waveform at once (waves.rs)
+
+/// The first 44 bytes of a WAV: 16 bits, one channel, 44.1 kHz.
+fn wav_header(data: u32) -> Vec<u8> {
+    let mut h = b"RIFF".to_vec();
+    h.extend((data + 36).to_le_bytes());
+    h.extend(b"WAVEfmt ");
+    for x in [16u32, 1 | 1 << 16, 44_100, 88_200, 2 | 16 << 16] {
+        h.extend(x.to_le_bytes());
+    }
+    h.extend(b"data");
+    h.extend(data.to_le_bytes());
+    h
+}
+
+fn date(p: &Path, secs: u64) {
+    let at = SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+    std::fs::File::options().write(true).open(p).unwrap().set_modified(at).unwrap();
+}
+
+/// A sound of 2 s. No two `kind`s look alike, nor does any at its two ends
+/// or above and below its middle line.
+fn sound_file(p: &Path, kind: usize) {
+    let n = 88_200;
+    let mut b = wav_header(n * 2);
+    for i in 0..n {
+        let along = i as f32 / n as f32;
+        let level = 0.1 + 0.8 * (along * (1.0 + kind as f32 * 0.37)).fract();
+        let x = level * (i as f32 * 0.05).sin();
+        let x = if x < 0.0 { x * 0.6 } else { x };
+        b.extend(((x * 32_767.0) as i16).to_le_bytes());
+    }
+    std::fs::write(p, b).unwrap();
+    date(p, 1_500_000_000 + kind as u64);
+}
+
+/// A WAV of `mb` million bytes of silence, which takes no room on the disk
+/// and a while to read.
+fn long_file(p: &Path, mb: u32) {
+    use std::io::Write;
+    let mut f = std::fs::File::create(p).unwrap();
+    f.write_all(&wav_header(mb * 1_000_000)).unwrap();
+    f.set_len(44 + mb as u64 * 1_000_000).unwrap();
+    drop(f);
+    date(p, 1_500_000_000);
+}
+
+/// The same file with the size and date it had, and nothing to be heard in
+/// it: from now on only a waveform that was kept shows its sound.
+fn silence(p: &Path) {
+    let was = std::fs::metadata(p).unwrap().modified().unwrap();
+    let mut b = std::fs::read(p).unwrap();
+    b[44..].fill(0);
+    std::fs::write(p, b).unwrap();
+    std::fs::File::options().write(true).open(p).unwrap().set_modified(was).unwrap();
+}
+
+/// A folder for sounds, and one beside it for kept waveforms.
+fn two_folders(tag: &str) -> (PathBuf, PathBuf) {
+    let top = std::env::temp_dir().join(format!("totems-ffi-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&top);
+    let dir = top.join("Documents");
+    std::fs::create_dir_all(&dir).unwrap();
+    (dir, top.join("waves"))
+}
+
+/// The engine on `dir`, once it has the `files` files in it. Its output is
+/// at rest: nothing sounds. (Files are read ahead in the default class.)
+fn open(dir: &Path, kept: &Path, files: u32, front: bool) -> *mut Totems {
+    open_in(dir, kept, files, front, 0x15)
+}
+
+fn open_in(dir: &Path, kept: &Path, files: u32, front: bool, class: u32) -> *mut Totems {
+    let t = Box::into_raw(Box::new(start_in(dir, true, kept.to_path_buf(), class)));
+    unsafe { totems_front(t, front as i32) };
+    wait("the index", Duration::from_secs(30), || {
+        let st = poll(t);
+        st.scanning == 0 && st.files == files
+    });
+    t
+}
+
+fn touch(t: *mut Totems, name: &str) {
+    let (seq, _, names) = search(t, name);
+    let row = names.iter().position(|n| n == name).unwrap();
+    assert_eq!(unsafe { totems_play(t, seq, row as u32) }, 1);
+}
+
+/// One call of `totems_wave`, for as many columns as an iPhone 12 Pro's strip.
+fn ask(t: *mut Totems) -> (TotemsWave, Vec<f32>) {
+    let (mut out, mut loud, mut w) = (vec![0f32; 2340], vec![0f32; 1170], TotemsWave::default());
+    unsafe { totems_wave(t, out.as_mut_ptr(), loud.as_mut_ptr(), 1170, &mut w) };
+    out.extend(loud);
+    (w, out)
+}
+
+/// Asked for as the app does, until it is done.
+fn ask_until_done(t: *mut Totems) -> (TotemsWave, Vec<f32>) {
+    let mut got = ask(t);
+    wait("the waveform", Duration::from_secs(60), || {
+        poll(t);
+        got = ask(t);
+        got.0.done == 1
+    });
+    got
+}
+
+/// No column is half a pixel away on a strip of 1,200.
+fn same_picture(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 0.5 / 600.0)
+}
+
+/// Whether `path`'s waveform is on the disk, whole.
+fn is_kept(kept: &Path, dir: &Path, path: &Path) -> bool {
+    waves::stamp_of(path).is_some_and(|stamp| Kept::new(kept.to_path_buf(), dir).load(path, stamp).is_some())
+}
+
+fn in_folder(kept: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(kept).into_iter().flatten().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+    names.sort();
+    names
+}
+
+/// The files that were taken in hand to be read ahead, in that order.
+fn begun(t: *mut Totems) -> Vec<String> {
+    let did = unsafe { &*t }.lock().ahead.did.clone();
+    let begun = did.begun.lock().unwrap();
+    begun.iter().map(|p| p.file_name().unwrap().to_str().unwrap().to_owned()).collect()
+}
+
+/// The thread that reads ahead stands still, for a second and with the app
+/// polling all along: nothing wakes it, and it doesn't go round by itself.
+fn stands_still(t: *mut Totems) {
+    let turns = || unsafe { &*t }.lock().ahead.did.turns.load(SeqCst);
+    wait("a second without a turn", Duration::from_secs(60), || {
+        let (was, since) = (turns(), Instant::now());
+        while since.elapsed() < Duration::from_secs(1) {
+            poll(t);
+            std::thread::sleep(Duration::from_millis(33));
+        }
+        turns() == was
+    });
+}
+
+/// It reads nothing ahead, because the disk took no more.
+fn full(t: *mut Totems) -> bool {
+    unsafe { &*t }.lock().ahead.did.full.load(SeqCst)
+}
+
+fn to_the_front_again(t: *mut Totems) {
+    unsafe { totems_front(t, 0) };
+    wait("the front left", Duration::from_secs(60), || !full(t));
+    unsafe { totems_front(t, 1) };
+}
+
+/// A waveform that was read once is whole with the first call after a
+/// touch, in another run of the app and after the app's folder has moved
+/// (each update of the app moves it on an iPhone), and it is the picture and
+/// the length the file had when it was read.
+#[test]
+fn a_kept_waveform_is_there_with_the_first_call() {
+    let (dir, kept) = two_folders("kept");
+    std::fs::create_dir(dir.join("Sub")).unwrap();
+    for (i, name) in ["one.wav", "Sub/two.wav"].iter().enumerate() {
+        sound_file(&dir.join(name), i);
+    }
+    // Not in front: nothing is read but what is touched.
+    let t = open(&dir, &kept, 2, false);
+    let mut read = Vec::new();
+    for name in ["one.wav", "two.wav"] {
+        touch(t, name);
+        read.push(ask_until_done(t).1);
+    }
+    assert!(!same_picture(&read[0], &read[1]), "two sounds that look alike prove nothing");
+    wait("both kept", Duration::from_secs(60), || is_kept(&kept, &dir, &dir.join("one.wav")) && is_kept(&kept, &dir, &dir.join("Sub/two.wav")));
+    assert_eq!((begun(t), in_folder(&kept).len()), (vec![], 2));
+    unsafe { totems_free(t) };
+
+    silence(&dir.join("one.wav"));
+    silence(&dir.join("Sub/two.wav"));
+    let moved = dir.with_file_name("Moved");
+    std::fs::rename(&dir, &moved).unwrap();
+    let t = open(&moved, &kept, 2, false);
+    for (name, read) in ["one.wav", "two.wav"].iter().zip(&read) {
+        touch(t, name);
+        let (w, picture) = ask(t);
+        assert_eq!((w.done, w.failed, w.filled), (1, 0, 1170), "{name}: the first call");
+        assert!(same_picture(&picture, read), "{name}: another picture");
+        assert_eq!(w.duration, 2.0, "{name}");
+    }
+    done(&moved, t);
+}
+
+/// What is not to the byte what was written counts as not there: cut short
+/// anywhere, any byte changed, longer, of another format, another size or
+/// date, another file; also where the checksum is right.
+#[test]
+fn only_a_whole_kept_waveform_counts() {
+    let (dir, folder) = two_folders("damaged");
+    let kept = Kept::new(folder.clone(), &dir);
+    let (path, stamp) = (dir.join("Sub/a sound.wav"), (1234u64, 1_500_000_000i64));
+    let peaks: Vec<(f32, f32)> = (0..40).map(|i| (-0.01 * i as f32, 0.02 * i as f32)).collect();
+    let power: Vec<f32> = (0..40).map(|i| (0.01 * i as f32).powi(2)).collect();
+    let good = kept.bytes(&path, stamp, 640, 44_100, &peaks, &power);
+    let file = kept.file(kept.name(&path, stamp));
+    std::fs::create_dir_all(&folder).unwrap();
+    let load = |bytes: &[u8]| {
+        std::fs::write(&file, bytes).unwrap();
+        kept.load(&path, stamp)
+    };
+    assert!(kept.load(&path, stamp).is_none(), "nothing there yet");
+    assert!(load(&good).is_some_and(|p| (p.frames, p.rate) == (640, 44_100)));
+    for n in 0..good.len() {
+        assert!(load(&good[..n]).is_none(), "the first {n} of {} bytes", good.len());
+    }
+    for i in 0..good.len() {
+        for bit in [0, 4, 7] {
+            let mut bad = good.clone();
+            bad[i] ^= 1 << bit;
+            assert!(load(&bad).is_none(), "bit {bit} of byte {i}");
+        }
+    }
+    assert!(load(&[&good[..], &[0]].concat()).is_none(), "a byte more");
+    // With the checksum put right: another format, no blocks, more blocks
+    // than there are (and than any memory holds), another size, date, path.
+    let sealed = |change: &dyn Fn(&mut Vec<u8>)| {
+        let mut b = good[..good.len() - 8].to_vec();
+        change(&mut b);
+        let sum = waves::sum(&b);
+        b.extend(sum.to_le_bytes());
+        b
+    };
+    assert!(load(&sealed(&|_| ())).is_some());
+    assert!(load(&sealed(&|b| b[7] += 1)).is_none(), "another format");
+    assert!(load(&sealed(&|b| b[36..40].fill(255))).is_none(), "4,294,967,295 blocks");
+    assert!(load(&sealed(&|b| {
+        b.truncate(b.len() - 160);
+        b[36..40].fill(0);
+    }))
+    .is_none(), "no blocks");
+    assert!(load(&sealed(&|b| b[8] += 1)).is_none(), "another size");
+    assert!(load(&sealed(&|b| b[16] += 1)).is_none(), "another date");
+    assert!(load(&sealed(&|b| b[40] += 1)).is_none(), "another path");
+    // Its own name says as much.
+    std::fs::write(&file, &good).unwrap();
+    assert!(kept.load(&path, (1235, stamp.1)).is_none() && kept.load(&path, (stamp.0, stamp.1 + 1)).is_none());
+    assert!(kept.load(&dir.join("a sound.wav"), stamp).is_none());
+    // 4 GB of nothing: looked at no further than a kept waveform can go.
+    std::fs::File::create(&file).unwrap().set_len(4_000_000_000).unwrap();
+    let since = Instant::now();
+    assert!(kept.load(&path, stamp).is_none() && since.elapsed() < Duration::from_millis(500), "{:?}", since.elapsed());
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
+/// However many columns are asked for, none is half a pixel away from what
+/// the core's own blocks give on a strip of 1,200 pixels, its loudness as
+/// the app draws it (times 1.4) neither. Blocks of every kind: silence,
+/// whispers, full scale, and what a file of floats can hold beyond that.
+#[test]
+fn a_kept_waveform_draws_the_same_picture() {
+    let (dir, folder) = two_folders("picture");
+    let (kept, path, stamp) = (Kept::new(folder, &dir), dir.join("a.wav"), (1, 1));
+    let mut x = 88_172_645_463_325_252u64;
+    let mut random = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 40) as f32 / (1u64 << 24) as f32
+    };
+    let mut most = [0f32; 3];
+    for blocks in [1, 2, 3, 100, 4097, 4099, 8192] {
+        for loudest in [1e-3f32, 0.3, 1.0, 1.7, 5.0, 100.0, 1e30] {
+            let (mut peaks, mut power) = (Vec::new(), Vec::new());
+            for _ in 0..blocks {
+                // Most blocks as loud as music is, some of them as loud as it gets.
+                let top = if random() < 0.9 { loudest.min(1.0) * random() } else { loudest * random() };
+                let (lo, hi) = (-top * random(), top * random());
+                peaks.push(if random() < 0.01 { (f32::NEG_INFINITY, f32::INFINITY) } else { (lo, hi) });
+                power.push((hi.max(-lo) * random()).powi(2).min(f32::MAX));
+            }
+            let file = kept.file(kept.name(&path, stamp));
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let bytes = kept.bytes(&path, stamp, 1, 1, &peaks, &power);
+            // 4 bytes a block, 48 and the path: 16.4 KB for most files, 33 KB at most.
+            assert_eq!(bytes.len(), blocks * 4 + 48 + "a.wav".len());
+            std::fs::write(&file, bytes).unwrap();
+            let picture = kept.load(&path, stamp).unwrap();
+            for cols in [1, 2, 3, 7, 100, 361, 1169, 1170, 1320, 4096, 4097, 9000] {
+                let (mut a, mut la, mut b, mut lb) = (vec![0f32; cols * 2], vec![0f32; cols], vec![0f32; cols * 2], vec![0f32; cols]);
+                assert_eq!(waves::columns(&peaks, &power, blocks, &mut a, &mut la), cols);
+                assert_eq!(picture.columns(&mut b, &mut lb), cols);
+                let apart = |a: &[f32], b: &[f32], times: f32| a.iter().zip(b).map(|(a, b)| ((a * times).min(1.0) - (b * times).min(1.0)).abs() * 600.0).fold(0f32, f32::max);
+                for (most, now) in most.iter_mut().zip([apart(&a, &b, 1.0), apart(&la, &lb, 1.0), apart(&la, &lb, 1.4)]) {
+                    *most = most.max(now);
+                }
+                assert!(most.iter().all(|m| *m <= 0.5), "{blocks} blocks up to {loudest}, {cols} columns: {most:?} pixels");
+            }
+        }
+    }
+    eprintln!("at most {:.3} pixels for the peaks, {:.3} for the loudness, {:.3} for it as drawn", most[0], most[1], most[2]);
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+}
+
+/// An MP3 of silence, a frame of 1,152 samples for each of `kbps`, and no
+/// word in it on how long it is: a player guesses from its first frames.
+fn mp3(p: &Path, kbps: &[usize]) {
+    let table = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+    let mut b = Vec::new();
+    for k in kbps {
+        let index = table.iter().position(|x| x == k).unwrap() as u8;
+        let end = b.len() + 144 * k * 1000 / 44_100;
+        b.extend([0xff, 0xfb, index << 4, 0xc0]);
+        b.resize(end, 0);
+    }
+    std::fs::write(p, b).unwrap();
+    date(p, 1_500_000_000);
+}
+
+/// A file whose header (here: its first frames) says another length than it
+/// has: with a kept waveform the first call has the true one, also while
+/// the player has no word on the file, and the player has it from the first
+/// moment it says any, and when the file is played again. (The header says
+/// less than there is: such a waveform has more blocks than any other, near
+/// the most the core makes, and must be kept all the same.)
+#[test]
+fn a_kept_waveform_has_the_true_length() {
+    let (dir, kept) = two_folders("length");
+    let file = dir.join("guess.mp3");
+    let kbps: Vec<usize> = (0..30_000).map(|i| if i < 1000 { 320 } else { 32 }).collect();
+    mp3(&file, &kbps);
+    let truth = 30_000.0 * 1152.0 / 44_100.0;
+    let says = totems_core::decode::Source::open(&file).unwrap().info.duration.unwrap();
+    assert!((says - truth).abs() > 5.0, "the header is right, nothing to see here: {says} s of {truth}");
+
+    let t = open(&dir, &kept, 1, false);
+    touch(t, "guess.mp3");
+    ask_until_done(t);
+    wait("it is kept", Duration::from_secs(60), || is_kept(&kept, &dir, &file));
+    let blocks = (std::fs::metadata(kept.join(&in_folder(&kept)[0])).unwrap().len() as usize - 48 - "guess.mp3".len()) / 4;
+    assert!((7000..=8192).contains(&blocks), "{blocks} blocks");
+    unsafe { totems_free(t) };
+
+    // (With its output at rest from the start the player opens no file.)
+    let t = open(&dir, &kept, 1, false);
+    touch(t, "guess.mp3");
+    let (w, _) = ask(t);
+    assert_eq!((w.done, w.duration, poll(t).duration), (1, truth, 0.0), "the player has no word on it");
+    if unsafe { totems_output_wake(t) } == 0 {
+        eprintln!("no audio output: the player's own word on the length not checked");
+        return done(&dir, t);
+    }
+    // It plays now, and then again and again, with the waveform not asked
+    // for: whatever length the player says, it is the true one.
+    for _ in 0..4 {
+        let mut says = 0.0;
+        wait("the player's word", Duration::from_secs(10), || {
+            says = poll(t).duration;
+            says > 0.0
+        });
+        assert_eq!(says, truth);
+        touch(t, "guess.mp3");
+    }
+    assert_eq!(ask(t).0.duration, truth);
+    done(&dir, t);
+}
+
+/// A file that couldn't be read is not kept as if it had been. The core
+/// goes on trying it, and once it has been read it is kept.
+#[cfg(unix)]
+#[test]
+fn a_file_that_failed_is_not_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, kept) = two_folders("failed");
+    let (junk, locked) = (dir.join("junk.wav"), dir.join("locked.wav"));
+    std::fs::write(&junk, [7u8; 5000]).unwrap();
+    sound_file(&locked, 1);
+    let lock = |mode: u32| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).unwrap();
+    lock(0o000);
+    let t = open(&dir, &kept, 2, true);
+    for name in ["junk.wav", "locked.wav"] {
+        touch(t, name);
+        assert_eq!(ask_until_done(t).0.failed, 1, "{name}");
+    }
+    // Both are tried by the reading ahead too, and nothing comes of it.
+    wait("both seen to, and nothing kept", Duration::from_secs(60), || {
+        let begun = begun(t);
+        ["junk.wav", "locked.wav"].iter().all(|n| begun.iter().any(|b| b == n)) && in_folder(&kept).is_empty()
+    });
+    lock(0o644);
+    wait("the core's next try", Duration::from_secs(60), || {
+        let (w, _) = ask(t);
+        (w.done, w.failed, w.filled) == (1, 0, 1170)
+    });
+    wait("it is kept", Duration::from_secs(60), || is_kept(&kept, &dir, &locked));
+    done(&dir, t);
+}
+
+/// While the app is in front the files no one has touched are read ahead:
+/// the rows after the selected one, those before it, then the rest; and
+/// what is copied in later. Each is then there with the first call. When
+/// there is nothing left to read, nothing wakes the thread that read.
+#[test]
+fn files_are_read_ahead_and_the_next_rows_first() {
+    let (dir, kept) = two_folders("ahead");
+    let names: Vec<String> = (0..6).map(|i| format!("list {i}.wav")).chain((0..3).map(|i| format!("a other {i}.wav"))).collect();
+    for (i, name) in names.iter().enumerate() {
+        sound_file(&dir.join(name), i);
+    }
+    let t = open(&dir, &kept, 9, false);
+    let (seq, _, rows) = search(t, "list");
+    assert_eq!(rows, names[..6]);
+    assert_eq!(unsafe { totems_play(t, seq, 2) }, 1);
+    ask_until_done(t);
+    wait("the selected file kept", Duration::from_secs(60), || is_kept(&kept, &dir, &dir.join("list 2.wav")));
+    poll(t);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!((begun(t), in_folder(&kept).len()), (vec![], 1), "read ahead while the app isn't in front");
+
+    unsafe { totems_front(t, 1) };
+    wait("all of them kept", Duration::from_secs(60), || in_folder(&kept).iter().filter(|n| n.ends_with(".wave")).count() == 9);
+    assert_eq!(begun(t), ["list 3.wav", "list 4.wav", "list 5.wav", "list 0.wav", "list 1.wav", "a other 0.wav", "a other 1.wav", "a other 2.wav"]);
+    let new = dir.join("Copied/list 7.wav");
+    std::fs::create_dir(dir.join("Copied")).unwrap();
+    sound_file(&new, 9);
+    wait("the file copied in kept", Duration::from_secs(60), || {
+        poll(t);
+        is_kept(&kept, &dir, &new)
+    });
+
+    stands_still(t);
+    // It holds no index then: the indexer has the newest one, and no one
+    // else (the search has the one before).
+    let ix = unsafe { &*t }.indexer.index().unwrap();
+    wait("the index let go of", Duration::from_secs(10), || Arc::strong_count(&ix) == 2);
+
+    for name in &names {
+        silence(&dir.join(name));
+    }
+    let mut pictures: Vec<Vec<f32>> = Vec::new();
+    for name in names.iter().filter(|n| *n != "list 2.wav") {
+        touch(t, name);
+        let (w, picture) = ask(t);
+        assert_eq!((w.done, w.failed, w.filled), (1, 0, 1170), "{name}: the first call");
+        assert!(picture.iter().any(|x| *x > 0.5) && pictures.iter().all(|p| !same_picture(p, &picture)), "{name}: not its own picture");
+        pictures.push(picture);
+    }
+    let its = unsafe { &*t }.lock().ahead.did.clone();
+    done(&dir, t);
+    assert_eq!(Arc::strong_count(&its), 1, "the thread is still there");
+}
+
+/// The user's file goes before the one in hand: that is put back, nothing
+/// is begun while the user's is read, and it is taken up again after. A
+/// file in hand when the app leaves the front is finished, and no other
+/// begun. Its place goes at once: a phone may end the app in its sleep, and
+/// the next start would leave that file alone.
+#[test]
+fn the_users_file_goes_before_the_one_in_hand() {
+    let (dir, kept) = two_folders("first");
+    long_file(&dir.join("ahead.wav"), 4000);
+    long_file(&dir.join("touched.wav"), 4000);
+    sound_file(&dir.join("zlast.wav"), 0);
+    let place = |name: &str| {
+        let (kept, path) = (Kept::new(kept.clone(), &dir), dir.join(name));
+        kept.file(kept.name(&path, waves::stamp_of(&path).unwrap())).with_extension("new")
+    };
+    let is_kept = |name: &str| is_kept(&kept, &dir, &dir.join(name));
+    // The core's thread says how far it is every 40 ms.
+    let said = || waves::CLASSES.lock().unwrap().iter().filter(|(of, _)| *of == dir.join("ahead.wav")).count();
+    let t = open(&dir, &kept, 3, false);
+    // (The index has "ahead" first, and no search has been made.)
+    unsafe { totems_front(t, 1) };
+    wait("a file in hand", Duration::from_secs(60), || place("ahead.wav").exists());
+    touch(t, "touched.wav");
+    assert_eq!(ask(t).0.done, 0, "4 GB in no time");
+    wait("the file in hand put back", Duration::from_secs(60), || !place("ahead.wav").exists());
+    assert!(!is_kept("ahead.wav"), "it was finished, not put back");
+    let words = said();
+    loop {
+        // (Looked at first: then it was so before the user's file was done.)
+        let (begun, said) = (begun(t), said());
+        if ask(t).0.done == 1 {
+            break;
+        }
+        assert_eq!(begun, ["ahead.wav"], "begun while the user's file was read");
+        assert!(said <= words + 3, "read on beside the user's");
+        poll(t);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Then the row after the touched one's, which there is none of (the
+    // list is that one file), and the rest from the top.
+    wait("the file in hand again", Duration::from_secs(60), || place("ahead.wav").exists());
+    unsafe { totems_front(t, 0) };
+    wait("its place gone before it is read", Duration::from_secs(60), || !place("ahead.wav").exists() && !is_kept("ahead.wav"));
+    wait("it is finished", Duration::from_secs(120), || is_kept("ahead.wav"));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(begun(t), ["ahead.wav", "ahead.wav"]);
+    assert!(is_kept("touched.wav") && in_folder(&kept).len() == 2);
+    unsafe { totems_front(t, 1) };
+    wait("the last one", Duration::from_secs(60), || is_kept("zlast.wav"));
+    done(&dir, t);
+}
+
+/// Files stepped over as soon as each was drawn are kept, every one.
+#[test]
+fn files_stepped_over_are_kept() {
+    let (dir, kept) = two_folders("steps");
+    for i in 0..30 {
+        sound_file(&dir.join(format!("{i:02}.wav")), i);
+    }
+    let t = open(&dir, &kept, 30, false);
+    let (seq, _, _) = search(t, "");
+    for row in 0..30 {
+        assert_eq!(unsafe { totems_play(t, seq, row) }, 1);
+        while ask(t).0.done == 0 {}
+    }
+    wait("all kept", Duration::from_secs(60), || in_folder(&kept).iter().filter(|n| n.ends_with(".wave")).count() == 30);
+    done(&dir, t);
+}
+
+/// `done` is said with the whole picture, never with less of it: the app
+/// asks no more after that. Here the file is read to its end in the middle
+/// of the first call.
+#[test]
+fn done_is_said_with_the_whole_picture() {
+    let (dir, kept) = two_folders("whole");
+    let file = dir.join("a.wav");
+    long_file(&file, 2000);
+    let t = open(&dir, &kept, 1, false);
+    touch(t, "a.wav");
+    let wave = unsafe { &*t }.waves.get(&file, waves::stamp_of(&file).unwrap());
+    waves::BETWEEN.set(Some(Box::new(move || wait("read to its end", Duration::from_secs(60), || wave.done.load(SeqCst)))));
+    let first = ask(t).0;
+    assert!(first.done == 0 || first.filled == 1170, "done, with {} columns of 1170", first.filled);
+    let (w, _) = ask(t);
+    assert_eq!((w.done, w.failed, w.filled), (1, 0, 1170));
+    done(&dir, t);
+}
+
+/// A folder that can't be written to: nothing is kept, nothing is read for
+/// nothing, the reading thread doesn't go round and round, and waveforms
+/// come as they did. It is tried again when the app next comes to the front.
+#[test]
+fn a_disk_that_takes_nothing() {
+    let (dir, kept) = two_folders("full");
+    for i in 0..3 {
+        sound_file(&dir.join(format!("{i}.wav")), i);
+    }
+    std::fs::write(&kept, "a file where the folder should be").unwrap();
+    let t = open(&dir, &kept, 3, true);
+    wait("that seen", Duration::from_secs(60), || full(t));
+    stands_still(t);
+    assert_eq!(begun(t), [""; 0], "read for nothing");
+    touch(t, "1.wav");
+    let (w, picture) = ask_until_done(t);
+    assert!((w.failed, w.filled) == (0, 1170) && picture.iter().any(|x| *x > 0.5));
+    // Room again.
+    std::fs::remove_file(&kept).unwrap();
+    to_the_front_again(t);
+    wait("the others kept", Duration::from_secs(60), || is_kept(&kept, &dir, &dir.join("0.wav")) && is_kept(&kept, &dir, &dir.join("2.wav")));
+    done(&dir, t);
+}
+
+/// A disk that has room for a waveform's name and none for the rest of it:
+/// that shows only once the file has been read, and then no other is read
+/// for nothing.
+#[test]
+fn a_disk_that_is_full_when_the_file_is_read() {
+    let (dir, kept) = two_folders("room");
+    long_file(&dir.join("0.wav"), 2000);
+    sound_file(&dir.join("1.wav"), 1);
+    let own = {
+        let (kept, path) = (Kept::new(kept.clone(), &dir), dir.join("0.wav"));
+        kept.file(kept.name(&path, waves::stamp_of(&path).unwrap()))
+    };
+    let t = open(&dir, &kept, 2, true);
+    wait("a file in hand", Duration::from_secs(60), || begun(t).len() == 1);
+    // (A folder of that name with something in it: no file can take it.)
+    std::fs::create_dir(&own).unwrap();
+    std::fs::write(own.join("x"), "").unwrap();
+    wait("that seen", Duration::from_secs(60), || full(t));
+    assert_eq!((begun(t), in_folder(&kept).len()), (vec!["0.wav".to_owned()], 1));
+    std::fs::remove_dir_all(&own).unwrap();
+    to_the_front_again(t);
+    wait("both kept", Duration::from_secs(60), || is_kept(&kept, &dir, &dir.join("0.wav")) && is_kept(&kept, &dir, &dir.join("1.wav")));
+    done(&dir, t);
+}
+
+/// The disk is asked for a kept waveform when its file is touched, not when
+/// the picture is wanted. One that doesn't answer: the first call waits a
+/// moment, without the engine's lock, the next ones not at all; then the
+/// file is read. Another file selected meanwhile has its own at once.
+#[cfg(unix)]
+#[test]
+fn a_disk_that_hangs_holds_nothing_up() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let (dir, kept) = two_folders("hangs");
+    let file = dir.join("a.wav");
+    for (i, name) in ["a.wav", "b.wav"].iter().enumerate() {
+        sound_file(&dir.join(name), i);
+    }
+    let t = open(&dir, &kept, 2, false);
+    touch(t, "b.wav");
+    let b = ask_until_done(t).1;
+    wait("b kept", Duration::from_secs(60), || is_kept(&kept, &dir, &dir.join("b.wav")));
+    unsafe { totems_free(t) };
+    silence(&dir.join("b.wav"));
+    // Whoever reads from a pipe waits until there is something in it, or
+    // it is closed at its other end.
+    let pipe = {
+        let kept = Kept::new(kept.clone(), &dir);
+        kept.file(kept.name(&file, waves::stamp_of(&file).unwrap()))
+    };
+    assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    let t = open(&dir, &kept, 2, false);
+    touch(t, "a.wav");
+    // (O_NONBLOCK: this end opens only once the other is open.)
+    let mut other_end = None;
+    wait("the disk asked at the touch", Duration::from_secs(10), || {
+        let flag = if cfg!(target_vendor = "apple") { 4 } else { 2048 };
+        other_end = std::fs::File::options().write(true).custom_flags(flag).open(&pipe).ok();
+        other_end.is_some()
+    });
+    let (since, at) = (Instant::now(), t as usize);
+    let polls = std::thread::spawn(move || {
+        std::thread::sleep(WAIT / 5);
+        poll(at as *mut Totems);
+        since.elapsed()
+    });
+    let first = std::thread::spawn(move || (ask(at as *mut Totems).0, since.elapsed()));
+    wait("the first call back", Duration::from_secs(10), || first.is_finished());
+    let (w, took) = first.join().unwrap();
+    assert!((w.done, w.filled) == (0, 0) && took >= WAIT && took < LATE, "{took:?} {w:?}");
+    assert!(polls.join().unwrap() < WAIT, "the engine's lock was held meanwhile");
+    let since = Instant::now();
+    assert_eq!(ask(t).0.done, 0);
+    assert!(since.elapsed() < WAIT, "it waited again: {:?}", since.elapsed());
+    let (w, picture) = ask_until_done(t);
+    assert!((w.failed, w.filled) == (0, 1170) && picture.iter().any(|x| *x > 0.5));
+    drop(other_end);
+    wait("a kept, in the pipe's place", Duration::from_secs(60), || std::fs::metadata(&pipe).unwrap().is_file());
+    unsafe { totems_free(t) };
+
+    // Again, and `b` is touched during the wait. Then the disk answers.
+    let answer = std::fs::read(&pipe).unwrap();
+    std::fs::remove_file(&pipe).unwrap();
+    assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    let t = open(&dir, &kept, 2, false);
+    touch(t, "a.wav");
+    let at = t as usize;
+    let first = std::thread::spawn(move || ask(at as *mut Totems).0);
+    wait("the call waiting", Duration::from_secs(60), || first.is_finished() || unsafe { &*t }.lock().fetch.taken());
+    touch(t, "b.wav");
+    std::fs::write(&pipe, answer).unwrap();
+    let w = first.join().unwrap();
+    assert_eq!((w.done, w.filled), (0, 0), "a picture of a file no longer shown");
+    let (w, picture) = ask(t);
+    assert!(w.done == 1 && same_picture(&picture, &b), "{w:?}");
+    done(&dir, t);
+}
+
+/// A file that is written to while it is read ahead is not kept as it was,
+/// and one that is no longer what the index says isn't begun at all: each
+/// is read as it is now, once the index has that.
+#[test]
+fn a_file_that_changes_is_read_as_it_is_now() {
+    use std::io::Write;
+    let (dir, kept) = two_folders("changes");
+    let file = dir.join("a.wav");
+    long_file(&file, 2000);
+    let now = || waves::stamp_of(&file).unwrap();
+    let grow = || std::fs::File::options().append(true).open(&file).unwrap().write_all(&[0; 4]).unwrap();
+    let old = Kept::new(kept.clone(), &dir);
+    let kept_now = |t: *mut Totems| {
+        wait("the file kept as it is now", Duration::from_secs(120), || {
+            poll(t);
+            is_kept(&kept, &dir, &file)
+        })
+    };
+    let t = open(&dir, &kept, 1, true);
+    wait("the file in hand", Duration::from_secs(60), || begun(t).len() == 1);
+    let was = now();
+    grow();
+    kept_now(t);
+    assert!(old.load(&file, was).is_none(), "kept with the size and date it no longer had");
+    assert_eq!(begun(t).len(), 2);
+    // Not in front it changes unseen. In front again, the reading would be
+    // quicker than the look at the folders.
+    std::fs::remove_file(old.file(old.name(&file, now()))).unwrap();
+    unsafe { totems_free(t) };
+    let t = open(&dir, &kept, 1, false);
+    grow();
+    unsafe { totems_front(t, 1) };
+    kept_now(t);
+    assert_eq!(begun(t).len(), 1, "read as the index had it");
+    done(&dir, t);
+}
+
+/// The kept waveforms of files that are long gone go, and so does anything
+/// else in the folder that is no file's: once it is 30 days old. A file's
+/// own stays, however old.
+#[test]
+fn waveforms_of_files_long_gone_go() {
+    let (dir, folder) = two_folders("gone");
+    let names = ["stays.wav", "gone.wav", "gone now.wav", "rewritten.wav"];
+    for (i, name) in names.iter().enumerate() {
+        sound_file(&dir.join(name), i);
+    }
+    let kept = Kept::new(folder.clone(), &dir);
+    let files: Vec<PathBuf> = names.iter().map(|n| dir.join(n)).map(|p| kept.file(kept.name(&p, waves::stamp_of(&p).unwrap()))).collect();
+    let t = open(&dir, &folder, 4, true);
+    wait("all kept", Duration::from_secs(60), || files.iter().all(|f| f.exists()));
+    unsafe { totems_free(t) };
+    std::fs::remove_file(dir.join("gone.wav")).unwrap();
+    std::fs::remove_file(dir.join("gone now.wav")).unwrap();
+    sound_file(&dir.join("rewritten.wav"), 7);
+    let other = folder.join("something else");
+    std::fs::write(&other, "x").unwrap();
+    let days = |p: &Path, days: u64| {
+        let at = SystemTime::now() - Duration::from_secs(days * 24 * 3600);
+        std::fs::File::options().write(true).open(p).unwrap().set_modified(at).unwrap();
+    };
+    for f in [&files[0], &files[1], &files[3], &other] {
+        days(f, 31);
+    }
+    days(&files[2], 29);
+    let t = open(&dir, &folder, 2, true);
+    wait("the old ones gone", Duration::from_secs(60), || [&files[1], &files[3], &other].iter().all(|f| !f.exists()));
+    assert!(files[0].exists(), "a file's own waveform");
+    assert!(files[2].exists(), "one that is 29 days old");
+    // That file comes back as it was: its waveform is there, and a new
+    // file beside it is the only one read. (Both come whole: a file that is
+    // seen half written is begun twice.)
+    wait("the rewritten one kept", Duration::from_secs(60), || is_kept(&folder, &dir, &dir.join("rewritten.wav")));
+    for (name, kind) in [("gone now.wav", 2), ("new.wav", 8)] {
+        let made = dir.with_file_name(name);
+        sound_file(&made, kind);
+        std::fs::rename(&made, dir.join(name)).unwrap();
+    }
+    wait("the new one kept", Duration::from_secs(60), || {
+        poll(t);
+        is_kept(&folder, &dir, &dir.join("new.wav"))
+    });
+    assert_eq!(begun(t), ["rewritten.wav", "new.wav"]);
+    done(&dir, t);
+}
+
+/// While the folders are scanned the index may be half of one, and a folder
+/// that can't be read makes an empty one. By neither is a file read ahead,
+/// nor a kept waveform taken for one of a file long gone.
+#[test]
+fn half_an_index_counts_for_nothing() {
+    let (dir, folder) = two_folders("scanning");
+    let old = folder.join("0123456789abcdef.wave");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(&old, "x").unwrap();
+    std::fs::File::options().write(true).open(&old).unwrap().set_modified(SystemTime::now() - LONG - Duration::from_secs(60)).unwrap();
+    let t = open(&dir, &folder, 0, true);
+    stands_still(t);
+    assert!(old.exists(), "gone by an empty index");
+    unsafe { totems_free(t) };
+
+    for i in 0..3 {
+        sound_file(&dir.join(format!("{i}.wav")), i);
+    }
+    let t = Box::into_raw(Box::new(start_in(&dir, true, folder.clone(), 0x15)));
+    let ix = unsafe { &*t }.indexer.clone();
+    wait("the index", Duration::from_secs(30), || !ix.scanning.load(SeqCst) && ix.index().is_some_and(|ix| ix.len() == 3));
+    // Said to be scanned still, before the first poll.
+    ix.scanning.store(true, SeqCst);
+    stands_still(t);
+    assert!(old.exists() && begun(t).is_empty(), "{:?} begun during a scan", begun(t));
+    ix.scanning.store(false, SeqCst);
+    wait("all kept and the old one gone", Duration::from_secs(60), || {
+        poll(t);
+        !old.exists() && in_folder(&folder).iter().filter(|n| n.ends_with(".wave")).count() == 3
+    });
+    done(&dir, t);
+}
+
+/// The app went down with a file in hand, as it does if the decoder can't
+/// survive it. That file isn't read ahead at the next start, or the app
+/// would go down each time it is opened; the others are. Touched, it is
+/// read and kept; and after 30 days it is tried again.
+#[test]
+fn a_file_the_app_went_down_with_is_left_alone() {
+    let (dir, folder) = two_folders("down");
+    for i in 0..3 {
+        sound_file(&dir.join(format!("{i}.wav")), i);
+    }
+    let (kept, bad) = (Kept::new(folder.clone(), &dir), dir.join("0.wav"));
+    let place = kept.file(kept.name(&bad, waves::stamp_of(&bad).unwrap())).with_extension("new");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(&place, "").unwrap();
+    let t = open(&dir, &folder, 3, true);
+    wait("the others kept", Duration::from_secs(60), || is_kept(&folder, &dir, &dir.join("1.wav")) && is_kept(&folder, &dir, &dir.join("2.wav")));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(begun(t), ["1.wav", "2.wav"]);
+    touch(t, "0.wav");
+    assert_eq!(ask_until_done(t).0.failed, 0);
+    wait("it is kept", Duration::from_secs(60), || is_kept(&folder, &dir, &bad) && !place.exists());
+    unsafe { totems_free(t) };
+
+    std::fs::remove_file(kept.file(kept.name(&bad, waves::stamp_of(&bad).unwrap()))).unwrap();
+    std::fs::write(&place, "").unwrap();
+    std::fs::File::options().write(true).open(&place).unwrap().set_modified(SystemTime::now() - LONG - Duration::from_secs(60)).unwrap();
+    let t = open(&dir, &folder, 3, true);
+    wait("tried again", Duration::from_secs(60), || is_kept(&folder, &dir, &bad));
+    done(&dir, t);
+}
+
+/// A decoder that panics takes its thread with it, and the reading ahead
+/// goes on with the next file.
+#[test]
+fn a_decoder_that_panics_ends_one_file() {
+    let (dir, kept) = two_folders("panics");
+    for (i, name) in [waves::PANICS, "z.wav"].iter().enumerate() {
+        sound_file(&dir.join(name), i);
+    }
+    let t = open(&dir, &kept, 2, true);
+    wait("the one after it kept", Duration::from_secs(60), || is_kept(&kept, &dir, &dir.join("z.wav")));
+    assert_eq!((begun(t), in_folder(&kept).len()), (vec![waves::PANICS.to_owned(), "z.wav".to_owned()], 1));
+    done(&dir, t);
+}
+
+/// What a waveform takes, of the main thread and until it is whole: with
+/// nothing kept, kept (after a fresh start), and read ahead; and what
+/// reading ahead takes of the processor. `TOTEMS_AUDIO_DIR=<a folder of a
+/// few files> cargo test --release -p totems-ffi bench_waves -- --ignored
+/// --nocapture` (it works on copies of them).
+#[cfg(target_vendor = "apple")]
+#[test]
+#[ignore]
+fn bench_waves() {
+    /// What this process has used so far: seconds of processor time, those
+    /// on the performance cores, and joules.
+    fn used() -> [f64; 3] {
+        unsafe extern "C" {
+            fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+        }
+        let mut u = [0u64; 128];
+        // SAFETY: flavor 6 (`rusage_info_v6`) is under 512 bytes.
+        assert_eq!(unsafe { proc_pid_rusage(std::process::id() as i32, 6, u.as_mut_ptr()) }, 0);
+        // (Two words of a UUID come first. Times are in ticks of 125/3 ns.)
+        let u = &u[2..];
+        [(u[0] + u[1]) as f64 * 125e-9 / 3.0, (u[36] + u[37]) as f64 * 125e-9 / 3.0, u[40] as f64 * 1e-9]
+    }
+    let from = std::env::var("TOTEMS_AUDIO_DIR").expect("set TOTEMS_AUDIO_DIR");
+    let (dir, folder) = two_folders("waves-bench");
+    let mut names: Vec<String> = std::fs::read_dir(&from).unwrap().flatten().filter(|e| e.path().is_file()).map(|e| e.file_name().into_string().unwrap()).filter(|n| !n.starts_with('.')).collect();
+    names.sort();
+    for name in &names {
+        std::fs::copy(Path::new(&from).join(name), dir.join(name)).unwrap();
+    }
+    let files = names.len() as u32;
+    // The time of the call that comes `later` than the touch.
+    let call = |t: *mut Totems, name: &str, later: Duration| {
+        touch(t, name);
+        std::thread::sleep(later);
+        let since = Instant::now();
+        let w = ask(t).0;
+        (since.elapsed(), w)
+    };
+    let say = |what: &str, mut took: Vec<Duration>| {
+        took.sort();
+        let us = |d: Duration| d.as_secs_f64() * 1e6;
+        eprintln!("{what}: {:.0} µs, 99 of 100 under {:.0}, at most {:.0} ({} calls)", us(took[took.len() / 2]), us(took[(took.len() - 1) * 99 / 100]), us(took[took.len() - 1]), took.len());
+    };
+
+    let t = open(&dir, &folder, files, false);
+    let mut first = Vec::new();
+    let mut whole = Vec::new();
+    for name in &names {
+        let (took, mut w) = call(t, name, Duration::ZERO);
+        let since = Instant::now();
+        while w.done == 0 {
+            std::thread::sleep(Duration::from_micros(200));
+            w = ask(t).0;
+        }
+        first.push(took);
+        whole.push(took + since.elapsed());
+    }
+    let kept = Kept::new(folder.clone(), &dir);
+    let stamp = |name: &String| waves::stamp_of(&dir.join(name)).unwrap();
+    wait("all kept", Duration::from_secs(60), || names.iter().all(|n| is_kept(&folder, &dir, &dir.join(n))));
+    let mut sound = 0.0;
+    for (name, whole) in names.iter().zip(&whole) {
+        let p = kept.load(&dir.join(name), stamp(name)).unwrap();
+        let secs = p.frames as f64 / p.rate as f64;
+        sound += secs;
+        if files <= 12 {
+            let bytes = std::fs::metadata(kept.file(kept.name(&dir.join(name), stamp(name)))).unwrap().len();
+            eprintln!("{name}: {secs:.1} s of sound, whole after {:.1} ms with nothing kept ({:.0} times real time); {bytes} bytes kept", whole.as_secs_f64() * 1e3, secs / whole.as_secs_f64());
+        }
+    }
+    say("the first call, nothing kept", first);
+    unsafe { totems_free(t) };
+
+    for (what, later) in [("with the touch", Duration::ZERO), ("5 ms after it", Duration::from_millis(5))] {
+        let t = open(&dir, &folder, files, false);
+        let mut took = Vec::new();
+        for i in 0..1000.max(names.len()) {
+            let (d, w) = call(t, &names[i % names.len()], later);
+            assert_eq!((w.done, w.failed, w.filled), (1, 0, 1170));
+            took.push(d);
+        }
+        say(&format!("the first call, kept, whole each time, {what}"), took);
+        unsafe { totems_free(t) };
+    }
+
+    std::fs::remove_dir_all(&folder).unwrap();
+    let t = open_in(&dir, &folder, files, false, waves::LAST);
+    let (since, was) = (Instant::now(), used());
+    unsafe { totems_front(t, 1) };
+    while in_folder(&folder).iter().filter(|n| n.ends_with(".wave")).count() < names.len() {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let (took, now) = (since.elapsed().as_secs_f64(), used());
+    let [all, fast, joules] = [0, 1, 2].map(|i| now[i] - was[i]);
+    eprintln!(
+        "{files} files, {:.1} minutes of sound, read ahead in {took:.2} s: {:.0} ms of processor time and {:.0} mJ a minute of sound, {:.2} % of it on the performance cores; {:.2} ms a file",
+        sound / 60.0,
+        all * 1e3 / (sound / 60.0),
+        joules * 1e3 / (sound / 60.0),
+        fast / all * 100.0,
+        all * 1e3 / files as f64
+    );
+    assert_eq!(begun(t).len(), names.len());
+    let mut took = Vec::new();
+    for name in &names {
+        let (d, w) = call(t, name, Duration::ZERO);
+        assert_eq!((w.done, w.failed, w.filled), (1, 0, 1170));
+        took.push(d);
+    }
+    say("the first call for a file never touched, read ahead", took);
+    let turns = || unsafe { &*t }.lock().ahead.did.turns.load(SeqCst);
+    stands_still(t);
+    let before = turns();
+    for _ in 0..300 {
+        poll(t);
+        std::thread::sleep(Duration::from_millis(33));
+    }
+    eprintln!("nothing left to read: woken {} times in 10 s", turns() - before);
+    done(&dir, t);
+}
+
+/// The app has its files read ahead in the class of threads that Apple's
+/// systems run last, and only on their small cores: QOS_CLASS_BACKGROUND.
+/// The core's thread is in the default class until it is told.
+#[cfg(target_vendor = "apple")]
+#[test]
+fn files_are_read_ahead_in_the_last_class() {
+    let (dir, kept) = two_folders("class");
+    let file = dir.join("a.wav");
+    sound_file(&file, 0);
+    let t = unsafe { totems_start_resting(c(dir.to_str().unwrap()).as_ptr()) };
+    let classes = || -> Vec<u32> { waves::CLASSES.lock().unwrap().iter().filter(|(of, _)| *of == file).map(|(_, class)| *class).collect() };
+    // Before the file, and when it has been read. (A long wait: a busy Mac
+    // gives this class no turn for a while.)
+    wait("it is read", Duration::from_secs(300), || {
+        poll(t);
+        classes().len() >= 2
+    });
+    assert!(classes().iter().all(|class| *class == 0x09), "{:x?}", classes());
+    // The thread that has them read, and writes down what the user's had: UTILITY.
+    assert_eq!(unsafe { &*t }.lock().ahead.did.class.load(SeqCst), 0x11);
+    assert_eq!(in_folder(&kept), [""; 0], "kept in the app's own folder");
     done(&dir, t);
 }
