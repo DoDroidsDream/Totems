@@ -17,11 +17,13 @@ struct SyncPanel: View {
     /// (Where Apple's TN3179 says the switches are.)
     private static let denied = "Totems isn't allowed on the local network. Settings › Privacy & Security › Local Network."
 
+    private static let nameHeight: CGFloat = 27
+
     var body: some View {
         PopOut {
             // As wide as the six boxes of the code, whatever it shows.
             Color.clear.frame(width: 226, height: 0)
-            PopLabel(text: "PC id")
+            heading("PC Id")
             if let pc = sync.paired, let next = sync.next {
                 changing(from: pc, to: next)
             } else if let pc = sync.paired, sync.progress != nil {
@@ -70,13 +72,28 @@ struct SyncPanel: View {
         }
     }
 
-    private func name(_ text: String) -> some View {
+    /// What stands under it, in the heading's face and white, and the names
+    /// under it small and grey. [Liam, 2026-12-27: "flip the colours and the
+    /// size of these two headings with the playlist names beneath", "the same
+    /// font as the Totems heading"] (16 points, not the names' 15: the face's
+    /// squares are whole pixels at multiples of 4 on his phone.)
+    private func heading(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 15, weight: .light))
+            .font(Face.heading(16))
             .foregroundColor(Pal.text)
             .lineLimit(1)
             .padding(.horizontal, 10)
-            .frame(height: 34)
+            .padding(.top, 6)
+            .padding(.bottom, 2)
+    }
+
+    private func name(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 12))
+            .foregroundColor(Pal.dim)
+            .lineLimit(1)
+            .padding(.horizontal, 10)
+            .frame(height: Self.nameHeight)
             .accessibilityIdentifier("sync-pc")
     }
 
@@ -225,21 +242,25 @@ struct SyncPanel: View {
     @ViewBuilder
     private func offer(_ pc: Sync.PC) -> some View {
         if let offer = sync.offer {
-            PopLabel(text: offer.lists.isEmpty ? "Nothing is ticked on the PC" : "PC playlists")
+            if offer.lists.isEmpty {
+                PopLabel(text: "Nothing is ticked on the PC")
+            } else {
+                heading("PC Playlists")
+            }
             let rows = ForEach(offer.lists) { list in
                 HStack(spacing: 8) {
-                    Text(list.name).foregroundColor(Pal.text)
+                    Text(list.name).foregroundColor(Pal.dim)
                     Spacer(minLength: 16)
                     Text("\(list.files)").foregroundColor(Pal.dim).monospacedDigit()
                 }
-                .font(.system(size: 15, weight: .light))
+                .font(.system(size: 12))
                 .lineLimit(1)
                 .padding(.horizontal, 10)
-                .frame(height: 34)
+                .frame(height: Self.nameHeight)
                 .accessibilityElement(children: .combine)
             }
             if offer.lists.count > 6 {
-                ScrollView { VStack(spacing: 0) { rows } }.frame(height: 34 * 6)
+                ScrollView { VStack(spacing: 0) { rows } }.frame(height: Self.nameHeight * 6)
             } else {
                 rows
             }

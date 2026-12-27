@@ -587,7 +587,7 @@ final class TotemsProofUITests: XCTestCase {
         let env = ProcessInfo.processInfo.environment
         let (pc, code, other, otherCode) = (env["SYNC_PC"] ?? "", env["SYNC_CODE"] ?? "", env["SYNC_OTHER"] ?? "", env["SYNC_OTHER_CODE"] ?? "")
         try XCTSkipUnless(code.count == 6 && otherCode.count == 6 && !pc.isEmpty && !other.isEmpty, "no two PCs to pair with")
-        let (name, ticked, counts) = (app.staticTexts["sync-pc"], app.staticTexts["PC playlists"], app.staticTexts["sync-counts"])
+        let (name, ticked, counts) = (app.staticTexts["sync-pc"], app.staticTexts["PC Playlists"], app.staticTexts["sync-counts"])
         let (boxes, problem) = (app.textFields["sync-code"], app.staticTexts["sync-problem"])
         /// The panel is open and shows this PC as the paired one, what it
         /// would send too, with no code asked for.
@@ -1244,7 +1244,7 @@ final class TotemsProofUITests: XCTestCase {
         shot("25-sync-code")
         app.typeText(String(code.suffix(2)))
         app.buttons["pair"].tap()
-        let ticked = app.staticTexts["PC playlists"]
+        let ticked = app.staticTexts["PC Playlists"]
         XCTAssert(ticked.waitForExistence(timeout: 10), "not paired: '\(problem.exists ? problem.label : "")'")
         shot("26-sync-ticked")
         // Paired: no code the next time.

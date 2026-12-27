@@ -12,7 +12,7 @@ enum Face {
         .custom("GrenzeGotisch-ExtraLight", fixedSize: size)
     }
 
-    /// Jacquard 12: the heading alone. Drawn on a grid of 12 to the size,
+    /// Jacquard 12: the heading, and the two of the sync panel. Drawn on a grid of 12 to the size,
     /// so a multiple of 12 points keeps its squares whole.
     static func heading(_ size: CGFloat) -> Font {
         .custom("Jacquard12-Regular", fixedSize: size)
