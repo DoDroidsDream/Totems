@@ -161,7 +161,7 @@ peaks in it.
   drawn in purple, grey once played: the peaks dark (`#5A3FB0`) with the loudness of each
   column light (`#B497FF`) inside them, a column a pixel (1,170 on his phone; the RMS at 1.4
   times its height, never out of the peaks). The loudness comes from the core's
-  `Want::power` (the mean square of each block, read under the peaks' guard) and
+  `Waves::wanting` with `Want::power` (the mean square of each block, read under the peaks' guard) and
   `totems_wave` gives it beside the (min, max) pairs; a touch seeks at once, at full level. A
   drag scrubs [Liam, 2026-12-26: it "sounds like a garbled mess ... It should fade much more
   smoothly or we should dim the volume or something"; a seek for every point crossed had cut

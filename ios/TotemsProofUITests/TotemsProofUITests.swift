@@ -45,8 +45,8 @@ final class TotemsProofUITests: XCTestCase {
     /// to say, how many files are in the list (the name's own value: the
     /// screen shows no counts).
     private var status: String {
-        let said = app.staticTexts["status"]
-        return said.exists ? said.label : counts
+        // (In one look: said to be there and then read, it had gone between.)
+        (try? app.staticTexts["status"].snapshot())?.label ?? counts
     }
 
     private var counts: String {
