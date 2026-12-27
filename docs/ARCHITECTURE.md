@@ -607,8 +607,9 @@ peaks in it.
       and its 404 must be proven. A 401 or 403 for a file ends the sync, since every other
       file would get it too; the next look says why.
     - **On his phone against Totems on Windows** (2026-12-27, `98f7647` over a pairing from
-      before): the PC's name, its playlists and "No new files", with no code asked for. No file
-      has been fetched that way yet.
+      before): the PC's name, its playlists and "No new files", with no code asked for. Later that day (`5b2edc8`) a sync that he
+      started fetched a WAV of 5,216,780 bytes and wrote its playlist, by the phone's folders;
+      a file of its length played 2 s later.
     - Not covered, on purpose: pairing itself. A machine in the PC's place that says 403 gets
       the code boxes, and a code typed into them goes to it. The rest is in the protocol.
   - **Swift moves bytes and decides nothing.** The manifest goes to `totems_sync_plan` as it
