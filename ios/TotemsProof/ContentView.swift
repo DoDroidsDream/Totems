@@ -436,7 +436,7 @@ struct ContentView: View {
                             })
                             .accessibilityElement(children: .combine)
                             .accessibilityAddTraits(.isButton)
-                            .accessibilityValue(engine.ticked.contains(i) ? "ticked" : (i < engine.hits.count ? engine.hits[i].place : nil).map { "#\($0)" } ?? "")
+                            .accessibilityValue(engine.ticked.contains(i) ? "ticked" : (i < engine.hits.count ? engine.hits[i].place : nil).map { "#" + hex($0) } ?? "")
                         .onAppear {
                             if i == engine.hits.count - 1 {
                                 engine.loadMore()
@@ -537,7 +537,7 @@ struct ContentView: View {
                             .scaleEffect(0.65)
                             .frame(width: wavePad)
                     } else if engine.inPlaylist, let place = hit.place {
-                        Text(String(place))
+                        Text(hex(place))
                             .font(.system(size: 9))
                             .monospacedDigit()
                             .foregroundColor(Pal.dim)

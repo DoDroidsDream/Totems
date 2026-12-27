@@ -943,7 +943,7 @@ final class TotemsProofUITests: XCTestCase {
         let list = app.scrollViews.firstMatch
         XCTAssertEqual(list.buttons.firstMatch.value as? String, "#1")
         let name = String(list.buttons.firstMatch.label.prefix(12))
-        var place: Int { (row(name).value as? String).flatMap { Int($0.dropFirst()) } ?? 0 }
+        var place: Int { (row(name).value as? String).flatMap { Int($0.dropFirst(), radix: 16) } ?? 0 }
         list.swipeUp()
         wait("a swipe scrolls the list") { !self.row(name).exists || !self.row(name).isHittable }
         list.swipeDown()
@@ -965,7 +965,7 @@ final class TotemsProofUITests: XCTestCase {
         let seen = list.buttons.allElementsBoundByIndex.filter { $0.isHittable }
         XCTAssertGreaterThan(seen.count, 4)
         let moving = String(seen[2].label.prefix(12))
-        func at() -> Int { (row(moving).value as? String).flatMap { Int($0.dropFirst()) } ?? 0 }
+        func at() -> Int { (row(moving).value as? String).flatMap { Int($0.dropFirst(), radix: 16) } ?? 0 }
         let from = at()
         XCTAssertGreaterThan(from, 9, "the list is not far down: \(names)")
         row(moving).tap()
@@ -1007,7 +1007,7 @@ final class TotemsProofUITests: XCTestCase {
         XCTAssertFalse(row(name).exists && row(name).isHittable, "the file that plays is in sight")
         let there = list.buttons.allElementsBoundByIndex.filter { $0.isHittable }
         let held = String(there[there.count / 2].label.prefix(12))
-        func spot(_ name: String) -> Int { (row(name).value as? String).flatMap { Int($0.dropFirst()) } ?? 0 }
+        func spot(_ name: String) -> Int { (row(name).value as? String).flatMap { Int($0.dropFirst(), radix: 16) } ?? 0 }
         let was = spot(held)
         // 6.5 s from its end, however long all this took: it ends while the
         // row is held.

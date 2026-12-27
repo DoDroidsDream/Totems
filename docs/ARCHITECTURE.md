@@ -358,7 +358,9 @@ peaks in it.
   `playback.rs`, `move_row` in `playlists.rs`). [Liam, 2026-12-26] A playlist view has a header
   between the search box and the list, `#` and `Name`, the lit one in Totems' blue, kept between
   runs. `#` is the playlist's own order (`SortKey::Playlist`, the start); `Name` sorts by name
-  (`totems_playlist_order`). Under `#` every row says its place in its playlist, from 1, in
+  (`totems_playlist_order`). Under `#` every row says its place in its playlist, from 1 and in hexadecimal
+  (`hex`: 9, A to F, 10 [Liam, 2026-12-27: "I want hexadecimal"], as on the PC; how many files
+  there are stays decimal), in
   either order (the third field of a row's line; with several playlists in view, its place in the
   first that holds it; the desktop has no such column). The number stands in the grey gutter
   left of the list's left side, where the playing marker and the tick boxes are, in 9-point

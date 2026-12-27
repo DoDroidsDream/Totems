@@ -37,6 +37,13 @@ extension Color {
 /// The waveform's pads, and the left edge everything lines up on.
 let wavePad: CGFloat = 12
 
+/// A row's place in its playlist: 1 to 9, A to F, 10. [Liam, 2026-12-27: "I
+/// want hexadecimal"; the PC's gutter too. How many there are of anything
+/// stays decimal.]
+func hex(_ place: Int) -> String {
+    String(place, radix: 16, uppercase: true)
+}
+
 /// "0:12", "1:02:05".
 func clock(_ seconds: Double) -> String {
     let s = Int(max(seconds, 0))
