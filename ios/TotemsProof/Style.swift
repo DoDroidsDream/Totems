@@ -46,7 +46,24 @@ func clock(_ seconds: Double) -> String {
 /// The transport's icons, drawn as shapes so that they match (a font's ‖ is
 /// thin and short beside its ▶).
 struct TransportIcon: Shape {
-    enum Kind { case play, pause, stop, previous, next, loopPlaylist, add, menu }
+    enum Kind {
+        case play, pause, stop, previous, next, loopPlaylist, add, menu
+
+        /// What VoiceOver calls the key.
+        var spoken: String {
+            switch self {
+            case .play: "Play"
+            case .pause: "Pause"
+            case .stop: "Stop"
+            case .previous: "Previous"
+            case .next: "Next"
+            // (Not the menu's own words: the UI tests find that row by them.)
+            case .loopPlaylist: "Loop this playlist"
+            case .add: "Add to playlist"
+            case .menu: "Playback options"
+            }
+        }
+    }
     let kind: Kind
 
     func path(in r: CGRect) -> Path {

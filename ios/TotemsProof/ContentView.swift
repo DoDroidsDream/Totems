@@ -16,6 +16,8 @@ struct ContentView: View {
     @State private var query = ""
     @FocusState private var focus: Field?
     /// The pop-out that is open.
+    /// A touch on Stop counts from here on (see `said`).
+    @State private var stopFrom = Date.distantPast
     @State private var popOut: PopOutKind?
     /// Add's "New…" row once it has become a name box: what is typed there.
     @State private var newName: String?
@@ -227,7 +229,7 @@ struct ContentView: View {
                 .fixedSize()
                 .accessibilityIdentifier("heading")
                 // The counts are heard and tested here: nothing shows them.
-                .accessibilityValue("\(engine.found) of \(engine.status.files) files")
+                .accessibilityValue(Text(verbatim: "\(engine.found) of \(engine.status.files) files"))
             Spacer(minLength: 0)
             said
         }
@@ -253,16 +255,30 @@ struct ContentView: View {
                     .truncationMode(.middle)
                     .minimumScaleFactor(0.8)
                     .accessibilityIdentifier("status")
-                if syncing {
-                    word("Stop", Pal.text, id: "sync-stop") { sync.stop() }
-                } else if engine.notice?.undoes == true, engine.status.undo != 0 {
-                    word("Undo", Pal.prompt, id: "undo") { engine.undoRemove() }
-                } else if engine.ticking, engine.message.isEmpty, engine.notice == nil {
-                    word("Clear", Pal.prompt, id: "clear") { engine.clearTicks() }
+                switch offered {
+                case "Stop": word("Stop", Pal.prompt, id: "sync-stop") {
+                    if Date() >= stopFrom { sync.stop() }
+                }
+                case "Undo": word("Undo", Pal.prompt, id: "undo") { engine.undoRemove() }
+                case "Clear": word("Clear", Pal.prompt, id: "clear") { engine.clearTicks() }
+                default: EmptyView()
                 }
             }
             .font(.system(size: 12).monospacedDigit())
+            // Stop takes the place of the other two while a sync runs: a
+            // touch meant for them, a moment too late, stopped the sync.
+            .onChange(of: offered) { was, now in
+                if was != nil, now == "Stop" { stopFrom = Date().addingTimeInterval(1) }
+            }
         }
+    }
+
+    /// The word beside what is said, if there is something to do about it.
+    private var offered: String? {
+        if syncing { return "Stop" }
+        if engine.notice?.undoes == true, engine.status.undo != 0 { return "Undo" }
+        if engine.ticking, engine.message.isEmpty, engine.notice == nil { return "Clear" }
+        return nil
     }
 
     /// A word that is touched, with more room for the finger than it has itself.
@@ -612,6 +628,7 @@ struct ContentView: View {
             TransportIcon(kind: kind).fill(colour).frame(width: width, height: transportHeight).contentShape(Rectangle())
         }
         .buttonStyle(KeyFlash(on: flashes))
+        .accessibilityLabel(kind.spoken)
         .accessibilityIdentifier(name)
     }
 
@@ -814,21 +831,25 @@ struct ContentView: View {
         return engine.rootName + folder.dropFirst(root.count)
     }
 
-    /// What there is to say, and whether it is an error: why the file won't
-    /// play, else what the last command said, else what goes on. Mostly
-    /// nothing.
+    /// What there is to say, and whether it is an error: what the last
+    /// command said (it is gone in seconds, and an error stays as long as
+    /// its file is selected), else why the file won't play, else what goes
+    /// on. Mostly nothing.
     private var saying: (String, Bool)? {
+        if let n = engine.notice {
+            // ("Couldn't save /var/mobile/Containers/…": from the app's folder on.)
+            return (n.text.replacingOccurrences(of: engine.rootPath, with: engine.rootName), n.isError)
+        }
         if !engine.message.isEmpty {
             return (engine.message, true)
-        }
-        if let n = engine.notice {
-            return (n.text, n.isError)
         }
         if engine.ticking {
             return ("\(engine.status.selected) selected", false)
         }
         if let p = sync.progress {
-            return ("Getting \(p.file) of \(p.files)  ·  \(Sync.amount(p.bytes, of: p.ofBytes))", false)
+            // (No break inside the amount: a long line breaks at the dot.)
+            let amount = Sync.amount(p.bytes, of: p.ofBytes).replacingOccurrences(of: " ", with: "\u{a0}")
+            return ("Getting \(p.file) of \(p.files)  ·  \(amount)", false)
         }
         if !sync.result.isEmpty {
             return (sync.result, sync.resultIsError)
@@ -838,7 +859,7 @@ struct ContentView: View {
             return ("\(engine.missing) missing", false)
         }
         // Only while there is nothing to see yet: the folders are looked
-        // through again at every return to the app.
+        // through again whenever something was copied in.
         if engine.status.scanning != 0, engine.status.files == 0 {
             return ("indexing…", false)
         }
@@ -899,12 +920,13 @@ private struct TimeLabel: View {
 /// finger is, and gone soon after it ("a lot quicker" than a row's).
 private struct KeyFlash: ButtonStyle {
     static let time = 0.2
-    /// (Not on + and ≡, which open a menu.)
+    /// (Not on + and ≡, which open a menu: they are dimmed.)
     let on: Bool
 
     func makeBody(configuration: Configuration) -> some View {
         let lit = on && configuration.isPressed
         configuration.label
+            .opacity(!on && configuration.isPressed ? 0.75 : 1)
             .overlay {
                 Pal.accent
                     .opacity(lit ? Landed.most : 0)

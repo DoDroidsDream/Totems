@@ -258,14 +258,17 @@ enum WavePicture {
                 (loudFrom[x], loudRows[x]) = rows(-level, level)
             }
         }
-        let bytes = wide * high * 4
+        // (Rows of a multiple of 64 bytes: Core Animation shows those as they
+        // are, and makes a copy of any other. The rest of a row isn't shown.)
+        let across = (wide + 15) & ~15
+        let bytes = across * high * 4
         guard let memory = malloc(bytes) else { return nil }
         let pixels = memory.assumingMemoryBound(to: UInt32.self)
         let (ground, peak, loud) = (tones.ground | 0xFF00_0000, tones.peak | 0xFF00_0000, tones.loud | 0xFF00_0000)
         peakFrom.withUnsafeBufferPointer { pf in peakRows.withUnsafeBufferPointer { pn in
             loudFrom.withUnsafeBufferPointer { lf in loudRows.withUnsafeBufferPointer { ln in
                 for y in 0..<Int32(high) {
-                    let row = pixels + Int(y) * wide
+                    let row = pixels + Int(y) * across
                     for x in 0..<wide {
                         // (One comparison for "from ... and within": below it, the difference is a huge number.)
                         let inPeak = UInt32(bitPattern: y &- pf[x]) < pn[x]
@@ -281,7 +284,7 @@ enum WavePicture {
             free(memory)
             return nil
         }
-        return CGImage(width: wide, height: high, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: wide * 4, space: space,
+        return CGImage(width: wide, height: high, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: across * 4, space: space,
                        bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
                        provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
     }

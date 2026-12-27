@@ -184,6 +184,10 @@ final class TotemsProofUITests: XCTestCase {
         Thread.sleep(forTimeInterval: 1)
         shot("50-keyboard")
         XCTAssertLessThan(stop.frame.maxY, below - 100, "the keys stayed under the keyboard")
+        // (The bar of suggestions is the keyboard's top.)
+        let bar = app.otherElements["SystemInputAssistantView"]
+        let top = bar.exists ? bar.frame.minY : keyboard.frame.minY
+        XCTAssertEqual(stop.frame.maxY, top, accuracy: 1, "a gap between the keys and the keyboard")
         XCTAssertFalse(app.staticTexts["status"].exists, "something is said: \(status)")
         app.textFields["Search"].typeText("\n")
         wait("the keyboard gone") { abs(stop.frame.maxY - below) < 1 }
@@ -212,8 +216,9 @@ final class TotemsProofUITests: XCTestCase {
         wait("on to the sweep") { self.player.file == "Sweep Up.wav" && self.player.state == 1 }
         shot("10-autoplay-next")
         // Out of sight (the home screen): it still moves on.
+        // (The simulator slows the app's timer to about once a second there.)
         XCUIDevice.shared.press(.home)
-        Thread.sleep(forTimeInterval: 2.5)
+        Thread.sleep(forTimeInterval: 3.5)
         app.activate()
         XCTAssertEqual(player.file, "Tone 440.wav", "the next file didn't start while the app was out of sight")
         wait("the end of the list") { self.player.state == 3 }
@@ -486,10 +491,10 @@ final class TotemsProofUITests: XCTestCase {
         app.launchEnvironment["TOTEMS_VOLUME_DB"] = silent
         app.launch()
         XCTAssert(row("Kick 808.wav").waitForExistence(timeout: 15), "the demo sounds were not indexed")
-        let field = app.textFields["Search"]
+        let (field, all) = (app.textFields["Search"], counts)
         field.tap()
         field.typeText(".mp3\n")
-        wait("the search") { self.counts.contains(" of ") && !self.row("Kick 808.wav").exists }
+        wait("the search") { self.counts != all && !self.row("Kick 808.wav").exists }
         let track = app.buttons.matching(NSPredicate(format: "label CONTAINS '.mp3'")).firstMatch
         try XCTSkipUnless(track.exists, "no MP3 in Documents")
         track.tap()
@@ -513,11 +518,11 @@ final class TotemsProofUITests: XCTestCase {
         XCTAssert(app.buttons["playback"].waitForExistence(timeout: 15))
         let until = Date().addingTimeInterval(45)
         // (An empty folder gets the four demo sounds: then there is no library.)
-        while !status.contains(" of 5,000 files"), !status.contains(" of 4 files"), Date() < until {
+        while !status.contains(" of 5000 files"), !status.contains(" of 4 files"), Date() < until {
             usleep(200_000)
         }
         try XCTSkipIf(status.contains(" of 4 files"), "no big library in tmp/Big/Documents: \(status)")
-        XCTAssert(status.contains(" of 5,000 files"), "the library was not read within 45 s: \(status)")
+        XCTAssert(status.contains(" of 5000 files"), "the library was not read within 45 s: \(status)")
         let list = app.scrollViews.firstMatch
         let top = list.buttons.firstMatch.label
         for _ in 0..<6 {
@@ -542,10 +547,10 @@ final class TotemsProofUITests: XCTestCase {
         app.launchEnvironment["TOTEMS_VOLUME_DB"] = silent
         app.launch()
         XCTAssert(row("Kick 808.wav").waitForExistence(timeout: 15), "the demo sounds were not indexed")
-        let field = app.textFields["Search"]
+        let (field, all) = (app.textFields["Search"], counts)
         field.tap()
         field.typeText(".mp3\n")
-        wait("the search") { self.counts.contains(" of ") && !self.row("Kick 808.wav").exists }
+        wait("the search") { self.counts != all && !self.row("Kick 808.wav").exists }
         let track = app.buttons.matching(NSPredicate(format: "label CONTAINS '.mp3'")).firstMatch
         try XCTSkipUnless(track.exists, "no MP3 in Documents")
         track.tap()

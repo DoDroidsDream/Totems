@@ -192,10 +192,10 @@ peaks in it.
   `≡`, and Loop Playlist has its key). 52 points high (his, 2026-12-26; they were 44), they end
   where the safe area does: at the home bar's room, or on the keyboard's top edge (seen in the
   simulator with its keyboard up). What has to be said at times is said at the right end of the
-  name's line, over nothing and moving nothing (`said` in `ContentView`): why a file won't
-  play, what the last command did, with its Undo, "3 selected" with Clear, a sync's progress
-  with Stop and how it ended, "2 missing" in a playlist view, and "indexing…" only while there
-  is no file at all (it came and went at every return to the app). Two lines at most, then cut
+  name's line, over nothing and moving nothing (`said` in `ContentView`): what the last
+  command did, with its Undo (first, being gone in seconds), why a file won't play, "3 selected" with Clear, a sync's progress
+  with Stop (deaf for a second where Undo or Clear stood before it) and how it ended, "2 missing" in a playlist view, and "indexing…" only while there
+  is no file at all. Two lines at most, then cut
   in the middle. The counts are the name's accessibility value: heard, and read by the UI tests.
 - **Upright only** [Liam, 2026-12-27: "Lock totems to portrait"]:
   `UISupportedInterfaceOrientations` in `ios/project.yml`. On its side the phone had room for
@@ -241,7 +241,7 @@ peaks in it.
   fills pixels. Against the old drawing it differs in 51 of 262,908 pixels, at the ends of
   bars. **What reads `scenePhase` is worked out again at each change of it**, so only a
   modifier does (`Phases`); it had been the whole screen. And whether the folders are being
-  looked through (at every return) is published only while there is no file. A second trace of
+  looked through is published only while there is no file. A second trace of
   his phone (45 s, 5 times in and out): **no draw of Totems' own on the graphics chip** and 8
   hitches, 3 of them on coming on (83, 17 and 17 ms, the 83 a frame of iOS's own that took the
   chip 39 ms) and none on leaving: from some 265 ms of standing still a visit to 23. The
@@ -691,6 +691,10 @@ scrolling, a playlist's order (the `#` column, a row dragged up and down, by nam
 settings of their own: `xcodebuild test -project ios/TotemsProof.xcodeproj -scheme TotemsProof
 -destination 'platform=iOS Simulator,name=iPhone 17' CODE_SIGNING_ALLOWED=NO`.
 
+- **Not known: a gap between files with the app away.** The next file starts from the app's
+  timer (30 a second). In the simulator that timer comes about once a second in the background,
+  and the next file started 0.8 to 1.3 s late (2026-12-27, the app's log). Whether iOS does so on
+  a phone while sound plays: his phone's log has no such change of files yet.
 - **Not measured: the cost of the background mode** while a file plays with the screen off: the
   audio callback runs 94 times a second and the tick 30. (At rest the output is stopped, above.)
 - **iOS shows the launch screen before any code runs**, in the phone's look: white in Light mode,

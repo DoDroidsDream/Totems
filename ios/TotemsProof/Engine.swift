@@ -358,7 +358,7 @@ final class Engine: ObservableObject {
             audioLog.note("engine state=\(s.state) loading=\(s.loading) at=\(String(format: "%.2f", s.position))", session: true)
         }
         // (Whether the folders are being looked through is worth a new screen
-        // only while there is no file to show: they are at every return.)
+        // only while there is no file to show: a scan ends in a new index_version.)
         if s.index_version != old.index_version || s.files != old.files || (s.scanning != old.scanning && s.files == 0)
             || s.state != old.state || s.loading != old.loading
             || s.duration != old.duration || s.undo != old.undo || s.seq != old.seq || s.row != old.row
@@ -374,7 +374,8 @@ final class Engine: ObservableObject {
         }
         // The analyser stops asking when nothing moves: this starts it again.
         if panel == .spectrum, s.state != old.state || s.loading != old.loading || s.shown != old.shown {
-            frames.run(inFront)
+            // (Seen, as `front` has it: under Notification Centre too.)
+            frames.run(seen)
         }
         if s.selection != old.selection {
             readTicked()
@@ -431,7 +432,7 @@ final class Engine: ObservableObject {
             coreSaid = text
         } else if !coreSaid.isEmpty {
             // No longer so (stopped, or it played the second time): the
-            // line is the counts' again, and a sync's progress.
+            // line is free again, for a sync's progress.
             if message == coreSaid {
                 message = ""
             }
@@ -601,7 +602,8 @@ final class Engine: ObservableObject {
                     self.tick()
                 } else if text == self.query {
                     self.refused = true
-                    self.message = head.count > 1 ? head[1] : "Search failed"
+                    // (With no file yet, "indexing…" is what there is to say.)
+                    self.message = self.status.files == 0 ? "" : head.count > 1 ? head[1] : "Search failed"
                 }
             }
         }
