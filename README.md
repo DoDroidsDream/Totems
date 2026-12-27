@@ -124,8 +124,8 @@ headings. It does two things, search and playback, and is built to be as fast as
     playback when it runs out of view, also back to the start of a loop, and another file
     starts unzoomed.
   - **Click** to move the playhead there. Playback continues from that point, or starts there
-    if stopped. If paused, it stays paused at the new spot. The wave is inset from the left
-    edge; a click in that gap goes to 0:00.
+    if stopped. If paused, it stays paused at the new spot. Its first and last 12 pixels are
+    the very start and the very end, so neither can be missed.
   - **Left-drag** to select a range. On release, just that range plays and stops at its end
     with a 5 ms fade. Enter or Space replays the range, and Esc clears it. The selection's edges
     carry small white crowns, and only the selected part of the wave stays coloured. A click

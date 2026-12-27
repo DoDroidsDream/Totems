@@ -8,6 +8,7 @@
 //! its place in the playlist.
 
 use super::*;
+use egui::emath::GuiRounding as _;
 
 /// How often the list moves on under a pointer held above or below it.
 const STEP: Duration = Duration::from_millis(120);
@@ -304,16 +305,18 @@ impl App {
     }
 
     /// [Liam 2026-12-26, for the phone] Rows that were put down "very, very,
-    /// very subtly flash blue".
-    pub(super) fn flash_landed(&mut self, ui: &egui::Ui, x: egui::Rangef, top: usize) {
+    /// very subtly flash blue". `first`: the first row drawn, and its top.
+    pub(super) fn flash_landed(&mut self, ui: &egui::Ui, x: egui::Rangef, first: (usize, f32)) {
         let (Some((rows, at)), Some(list)) = (&self.landed, self.list_rect) else { return };
         let left = 1.0 - at.elapsed().as_secs_f32() / FLASH.as_secs_f32();
         if left <= 0.0 {
             self.landed = None;
             return;
         }
-        let y = |row: usize| list.top() + (row as f32 - top as f32) * ROW_H;
-        let rect = egui::Rect::from_x_y_ranges(x, y(rows.start)..=y(rows.end)).intersect(list);
+        let y = |row: usize| first.1 + (row as f32 - first.0 as f32) * ROW_H;
+        // To the ends of the list, a little past the table's; rounded as
+        // egui_extras rounds the ground of a selected row.
+        let rect = egui::Rect::from_x_y_ranges(x, egui::Rangef::new(y(rows.start), y(rows.end)).intersection(list.y_range())).round_ui();
         if rect.is_positive() {
             ui.painter().rect_filled(rect, 0.0, self.pal().accent.gamma_multiply(FLASH_MOST * left));
         }
@@ -321,9 +324,10 @@ impl App {
     }
 
     /// In a playlist's view, in the grey gutter: each row's place in its
-    /// playlist but the playing one's (at height `playing`, with the ▶), and
-    /// above them a # that goes back to the playlist's own order.
-    pub(super) fn places(&mut self, ui: &egui::Ui, gutter: egui::Rangef, top: usize, playing: Option<f32>) {
+    /// playlist but the playing one's (its top is `playing`: the ▶ is there),
+    /// and above them a # that goes back to the playlist's own order.
+    /// `first`: the first row drawn, and its top.
+    pub(super) fn places(&mut self, ui: &egui::Ui, gutter: egui::Rangef, first: (usize, f32), playing: Option<f32>) {
         let (Some(list), Some(head)) = (self.list_rect, self.header_rects.first().copied()) else { return };
         if self.res_lists.is_empty() {
             return;
@@ -338,16 +342,17 @@ impl App {
         }
         let painter = ui.painter().with_clip_rect(list);
         let rows = (list.height() / ROW_H).ceil() as usize;
-        for (i, place) in self.res_places.iter().skip(top).take(rows).enumerate() {
-            let y = list.top() + (i as f32 + 0.5) * ROW_H;
+        for (i, place) in self.res_places.iter().skip(first.0).take(rows).enumerate() {
+            let y = first.1 + i as f32 * ROW_H;
             if playing.is_some_and(|at| (at - y).abs() < ROW_H * 0.5) {
                 continue;
             }
             let text = place.to_string();
             // Smaller at three digits, to fit. Four could not be read.
-            let size = (GUTTER_ROOM / (DIGIT * text.len() as f32)).min(9.0);
+            let size = (GUTTER_ROOM / (DIGIT * text.len() as f32)).min(NUMBER_FONT);
             if text.len() <= 3 {
-                painter.text(egui::pos2(gutter.center(), y), middle, text, FontId::proportional(size), p.dim);
+                let text = painter.layout_no_wrap(text, FontId::proportional(size), p.dim);
+                painter.galley(egui::pos2(gutter.center() - text.size().x * 0.5, beside_line(ui, y, &text)), text, p.dim);
             }
         }
     }
@@ -601,7 +606,7 @@ mod tests {
 
     fn leave_with(r: &mut Rig, leave: Event) {
         let ctx = egui::Context::default();
-        crate::fonts::install(&ctx);
+        fonts::install(&ctx);
         let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 600.0)));
         // The list alone stands higher up.
         for _ in 0..2 {

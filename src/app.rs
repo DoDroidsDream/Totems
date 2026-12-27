@@ -3,6 +3,7 @@
 
 use crate::config_backup::{self, Backup};
 use crate::decode::Info;
+use crate::fonts;
 use crate::index::{Index, default_roots};
 use crate::indexer::Indexer;
 use crate::player::{MAX_DB, MIN_DB, Player, State};
@@ -12,8 +13,8 @@ use crate::selection::{MAX_COPY, Multi, clipboard_text};
 use crate::spectrum::{self, Spectrum};
 use crate::workers::{DetailKey, Details, FINE, InfoCache, Waves};
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, Event, FontFamily, FontId, Key, Layout, Modifiers, RichText, Sense,
-    Stroke, TextFormat, Vec2, text::LayoutJob,
+    self, Align, Color32, CornerRadius, Event, FontId, Key, Layout, Modifiers, RichText, Sense, Stroke, TextFormat,
+    Vec2, text::LayoutJob,
 };
 use egui_extras::{Column, TableBuilder};
 use art_ui::Artwork;
@@ -27,6 +28,8 @@ use std::time::{Duration, Instant};
 
 mod art_ui;
 mod export_ui;
+#[cfg(test)]
+mod look_tests;
 mod reorder;
 mod scrub;
 mod sync_ui;
@@ -36,8 +39,71 @@ pub const APP_NAME: &str = "Totems";
 const ROW_H: f32 = 19.0;
 /// The headings above the rows.
 const HEAD_H: f32 = 22.0;
-/// Path, Length, Size and Date are a touch smaller than Name (13).
-const SUB_FONT: f32 = 12.0;
+
+/// [Liam 2026-12-27] The main window's text sizes, in points. The table in
+/// section 5 of `docs/STYLE_GUIDE.md` has the phone's beside them.
+/// "Totems", over the search box:
+const HEADING_FONT: f32 = 27.0;
+/// File names, in a face of their own (`fonts::NAMES`).
+const NAME_FONT: f32 = 14.0;
+/// The search box.
+const SEARCH_FONT: f32 = 12.0;
+/// All that is read less: Path, Length, Size and Date, every column's
+/// heading, the menus and the status bar.
+const SUB_FONT: f32 = 10.0;
+/// A playlist's row numbers, in the gutter left of the list.
+const NUMBER_FONT: f32 = 7.0;
+
+/// How far below a row's top its text stands, in every column.
+const BASELINE: f32 = 13.5;
+
+/// The menus' and the status bar's.
+fn light_font() -> FontId {
+    fonts::font(fonts::LIGHT, SUB_FONT)
+}
+
+/// Every menu: the bar, what drops down from it and what a right-click opens.
+fn menu_style(style: &mut egui::Style) {
+    egui::containers::menu::menu_style(style);
+    for text in [egui::TextStyle::Button, egui::TextStyle::Body] {
+        style.text_styles.insert(text, light_font());
+    }
+}
+
+/// "Totems", over the search box: by its ink, as far under the menu bar as
+/// over the box. The font's own line is far higher.
+fn heading(ui: &mut egui::Ui, color: Color32) {
+    let ppp = ui.ctx().pixels_per_point();
+    let text = ui.painter().layout_no_wrap(APP_NAME.into(), fonts::font(fonts::HEADING, HEADING_FONT), color);
+    let ink = text.mesh_bounds;
+    let (slot, _) = ui.allocate_exact_size(Vec2::new(ink.width(), 2.0 + ink.height() + 5.0), Sense::hover());
+    let at = slot.left_top() + Vec2::new(0.0, 2.0) - ink.min.to_vec2();
+    ui.painter().galley(egui::pos2((at.x * ppp).round() / ppp, (at.y * ppp).round() / ppp), text, color);
+}
+
+/// A file name's fonts.
+struct NameFonts {
+    /// Grenze Gotisch: the name, and what the search found in it.
+    own: [FontId; 2],
+    /// Segoe UI for Greek, light and regular. Grenze Gotisch has Δ, Ω, μ and
+    /// π but no other of its letters: these stood out in a word.
+    greek: [FontId; 2],
+}
+
+impl NameFonts {
+    fn new() -> NameFonts {
+        let greek = NAME_FONT * fonts::SEGOE_IN_NAMES;
+        NameFonts {
+            own: [fonts::NAMES, fonts::FOUND].map(|family| fonts::font(family, NAME_FONT)),
+            greek: [fonts::font(fonts::LIGHT, greek), FontId::proportional(greek)],
+        }
+    }
+
+    fn of(&self, c: char, found: bool) -> &FontId {
+        let greek = matches!(c, '\u{370}'..='\u{3FF}' | '\u{1F00}'..='\u{1FFF}');
+        &(if greek { &self.greek } else { &self.own })[found as usize]
+    }
+}
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -507,6 +573,32 @@ fn list_geom(view_h: f32, total_rows: usize) -> (usize, usize) {
 /// cell's end. [Liam 2026-12-26, for the phone] In place of "…".
 const FADE: f32 = 24.0;
 
+/// How far above its row a letter may reach: Grenze Gotisch's tallest, an Ǻ in
+/// a match, stands 13.9 points high.
+const OVER_ROW: f32 = 1.0;
+
+/// The height at which to paint `text`, one line, in a row that starts at
+/// `top`. Names are in another face and size than the other columns, and all
+/// stand on one line: `BASELINE`, on a whole pixel.
+fn on_line(ui: &egui::Ui, top: f32, text: &egui::Galley) -> f32 {
+    let ppp = ui.ctx().pixels_per_point();
+    let base = text.rows.first().and_then(|row| {
+        // As the font's own letters stand: one from a fallback can be drawn
+        // lower than it says (`fonts::Face`).
+        let own = row.glyphs.iter().find(|g| g.font_face_ascent == g.font_ascent);
+        own.or(row.glyphs.first()).map(|g| row.pos.y + g.pos.y)
+    });
+    ((top + BASELINE) * ppp).round() / ppp - base.unwrap_or(0.0)
+}
+
+/// The same for a text in the gutter, in the middle of its row: as many pixels
+/// off the row's line in every row (at 150 % they are 28 and 29 high in turn).
+fn beside_line(ui: &egui::Ui, top: f32, text: &egui::Galley) -> f32 {
+    let ppp = ui.ctx().pixels_per_point();
+    let up = text.size().y * 0.5 + BASELINE - ROW_H * 0.5;
+    (((top + BASELINE) * ppp).round() - (up * ppp).round()) / ppp
+}
+
 /// The text of a row's cell, `pad` in from its left or right side, fading out
 /// where the cell ends if it's too long. `ground` is what the row is drawn
 /// on: its own colour if it's `selected`. Painted straight into place: as a
@@ -514,12 +606,12 @@ const FADE: f32 = 24.0;
 /// `slide`: its row is on its way there, making room for a dragged one.
 fn cell_text(ui: &mut egui::Ui, mut job: LayoutJob, pad: f32, right: bool, ground: Color32, selected: bool, slide: Option<Slide>) {
     let mut cell = ui.max_rect();
-    let mut clip = cell;
+    let mut clip = egui::Rect::from_min_max(cell.min - Vec2::new(0.0, OVER_ROW), cell.max);
     if let Some(s) = slide {
         (clip.min.y, clip.max.y) = (cell.top() + s.above, cell.top() + s.below);
         cell = cell.translate(Vec2::new(0.0, s.dy));
     }
-    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(clip));
+    let painter = ui.painter().with_clip_rect(clip);
     if selected {
         painter.rect_filled(cell.expand2(Vec2::new(4.0, 0.0)), 0.0, ground);
     }
@@ -539,8 +631,8 @@ fn cell_text(ui: &mut egui::Ui, mut job: LayoutJob, pad: f32, right: bool, groun
     job.halign = align.x();
     let galley = ui.fonts_mut(|f| f.layout_job(job));
     if !galley.elided && galley.size().x <= room.width() {
-        let rect = align.align_size_within_rect(galley.size(), room);
-        painter.galley(if right { rect.right_top() } else { rect.left_top() }, galley, Color32::PLACEHOLDER);
+        let x = if right { room.right() } else { room.left() };
+        painter.galley(egui::pos2(x, on_line(ui, cell.top(), &galley)), galley, Color32::PLACEHOLDER);
         return;
     }
     // Too long: from its start, also in a column that ends on the right (the
@@ -549,8 +641,8 @@ fn cell_text(ui: &mut egui::Ui, mut job: LayoutJob, pad: f32, right: bool, groun
     // All of it on hover, as a label would.
     let full = LayoutJob { sections: galley.job.sections.clone(), text: galley.job.text.clone(), ..Default::default() };
     ui.interact(rect.intersect(room), ui.unique_id().with("text"), Sense::hover()).on_hover_text(full);
-    let painter = painter.with_clip_rect(painter.clip_rect().intersect(room));
-    painter.galley(if right { rect.right_top() } else { rect.left_top() }, galley, Color32::PLACEHOLDER);
+    let painter = painter.with_clip_rect(egui::Rect::from_x_y_ranges(room.x_range(), egui::Rangef::EVERYTHING));
+    painter.galley(egui::pos2(if right { rect.right() } else { rect.left() }, on_line(ui, cell.top(), &galley)), galley, Color32::PLACEHOLDER);
     let mut fade = egui::Mesh::default();
     for (x, color) in [(room.right() - FADE, Color32::TRANSPARENT), (room.right(), ground)] {
         fade.colored_vertex(egui::pos2(x, cell.top()), color);
@@ -594,11 +686,15 @@ fn bar_top_at(handle_y: f32, track_top: f32, track_h: f32, len: f32, max_top: us
     (frac * max_top as f32).round() as usize
 }
 
-/// Space either side of the waveform, so its very start is easy to click: a
-/// click in the left gap lands on 0:00, in the right one on the end.
-const WAVE_PAD: f32 = 12.0;
+/// The frame's grey left of the list, with a playlist's row numbers and the ▶
+/// on it. Right of the list is as much, with the scroll bar.
+const GUTTER: f32 = 12.0;
+
+/// The waveform runs from edge to edge of the window. [Liam 2026-12-27] So
+/// near where the file begins or ends, a click means that very spot.
+const WAVE_ENDS: f32 = 12.0;
 /// Waveform strip height: default, and the range its top edge can be dragged.
-const WAVE_H: f32 = 56.0;
+const WAVE_H: f32 = 72.0;
 const WAVE_H_MIN: f32 = 32.0;
 const WAVE_H_MAX: f32 = 400.0;
 
@@ -833,7 +929,12 @@ struct Palette {
     /// The search box's fill. [Liam] Dark: #2B2B2B, like the list.
     search_bg: Color32,
     text: Color32,
+    /// All that is read less, a column's heading and the status bar too.
     dim: Color32,
+    /// `dim` on a selected row: on the dark theme's blue it was 3.1:1.
+    sel_dim: Color32,
+    /// The blue of small text and thin lines: the sorted column's heading,
+    /// the "#" and the ">", the scroll handle's outline.
     header_text: Color32,
     grid: Color32,
     hover: Color32,
@@ -842,18 +943,16 @@ struct Palette {
     sel_border: Color32,
     status_bg: Color32,
     /// [Liam] The frame round the content: the search panel behind the box,
-    /// the Name gutter, the waveform's pads and the status bar (with
-    /// `scroll_track`). Dark: #1B1B1B, darker than everything it frames.
-    /// `status_bg` is left for the entry boxes in dialogs.
+    /// the gutter left of the list and the status bar (with `scroll_track`).
+    /// Dark: #1B1B1B, darker than everything it frames. `status_bg` is left
+    /// for the entry boxes in dialogs.
     frame_bg: Color32,
-    /// [Liam] The strip between the search box and the headings, across the
-    /// box's width. Dark: the box's and the list's #2B2B2B; else the frame's.
-    search_gap: Color32,
-    /// The one blue: the list's ▶ marker, search matches (without a bold
-    /// face) and the ground of a waveform selection.
+    /// The one blue. [Liam 2026-12-27] Blue is what can be pressed or is on:
+    /// the ▶ of the file that plays, the ground of a waveform selection.
+    /// Purple is sound: the waveform.
     accent: Color32,
     /// The waveform, its peaks and the loudness inside them (`wave_ui`):
-    /// not yet played, and already played (grey).
+    /// not yet played (purple), and already played (grey).
     wave_next: Tones,
     wave_played: Tones,
     /// With a waveform selection: everything outside it (greyed out).
@@ -868,9 +967,8 @@ struct Palette {
     crown: Color32,
     crown_edge: Color32,
     playhead: Color32,
-    /// The gap left of the waveform: darker than the background so it reads
-    /// as padding.
-    /// Pencil-thin outline around each column heading.
+    /// The pencil-thin lines: above and below the headings, between the
+    /// columns, round the search box, above and below the waveform.
     header_border: Color32,
     /// The list's scroll bar: track, handle, handle under the pointer. The
     /// handle's outline is `header_text` blue.
@@ -887,8 +985,8 @@ struct Palette {
 impl Palette {
     /// The tones of the waveform column centred at `x`. `play_x` is the
     /// playhead (None when not playing); `sel` the selection's x range.
-    /// Not yet played is blue, played is grey. With a selection, the inside
-    /// is a lighter blue that never greys as it plays, and everything
+    /// Not yet played is purple, played is grey. With a selection, the inside
+    /// is a lighter purple that never greys as it plays, and everything
     /// outside is greyed out.
     fn wave_tones(&self, x: f32, play_x: Option<f32>, sel: Option<(f32, f32)>) -> Tones {
         let played = play_x.is_some_and(|p| x <= p);
@@ -907,6 +1005,7 @@ const LIGHT: Palette = Palette {
     search_bg: Color32::WHITE,
     text: Color32::from_rgb(0x1E, 0x1E, 0x1E),
     dim: Color32::from_rgb(0x6D, 0x6D, 0x6D),
+    sel_dim: Color32::from_rgb(0x5F, 0x5F, 0x5F), // 5.0:1 on `sel`, 4.5:1 without focus
     header_text: Color32::from_rgb(0x00, 0x5F, 0xB8), // 6.3:1 on white
     grid: Color32::from_rgb(0xE5, 0xE5, 0xE5),
     hover: Color32::from_rgb(0xE5, 0xF3, 0xFF),
@@ -915,7 +1014,6 @@ const LIGHT: Palette = Palette {
     sel_border: Color32::from_rgb(0x99, 0xD1, 0xFF),
     status_bg: Color32::from_rgb(0xF0, 0xF0, 0xF0),
     frame_bg: Color32::from_rgb(0xF0, 0xF0, 0xF0),
-    search_gap: Color32::from_rgb(0xF0, 0xF0, 0xF0),
     accent: Color32::from_rgb(0x00, 0x78, 0xD7),
     wave_next: Tones::new([0xC3, 0xB3, 0xF2], [0x6A, 0x45, 0xD0]),
     wave_played: Tones::new([0xCF, 0xD6, 0xDE], [0x93, 0xA0, 0xAF]),
@@ -940,6 +1038,7 @@ const DARK: Palette = Palette {
     search_bg: Color32::from_rgb(0x2B, 0x2B, 0x2B),
     text: Color32::from_rgb(0xE6, 0xE6, 0xE6),
     dim: Color32::from_rgb(0x9A, 0x9A, 0x9A),
+    sel_dim: Color32::from_rgb(0xBE, 0xBE, 0xBE), // 4.7:1 on `sel`
     header_text: Color32::from_rgb(0x4C, 0xA6, 0xF2), // 6.3:1 on #1F1F1F
     grid: Color32::from_rgb(0x33, 0x33, 0x33),
     hover: Color32::from_rgb(0x2A, 0x33, 0x3D),
@@ -948,7 +1047,6 @@ const DARK: Palette = Palette {
     sel_border: Color32::from_rgb(0x2F, 0x6E, 0xA8),
     status_bg: Color32::from_rgb(0x2B, 0x2B, 0x2B),
     frame_bg: Color32::from_rgb(0x1B, 0x1B, 0x1B),
-    search_gap: Color32::from_rgb(0x2B, 0x2B, 0x2B),
     accent: Color32::from_rgb(0x3A, 0x9B, 0xEF),
     wave_next: Tones::new([0x5A, 0x3F, 0xB0], [0xB4, 0x97, 0xFF]),
     wave_played: Tones::new([0x3F, 0x47, 0x50], [0x7A, 0x87, 0x95]),
@@ -1013,15 +1111,14 @@ pub struct App {
     /// and the frame it opened on (that frame's click must not close it).
     help_anchor: egui::Pos2,
     help_opened: u64,
-    has_bold: bool,
     last_title: String,
     styled: Option<bool>,
     /// File to hand to the OS drag-and-drop at the end of this frame.
     drag_out: Option<DragOut>,
-    /// Waveform selection (file, start s, end s) and the anchor of an
-    /// in-progress selection drag.
+    /// Waveform selection (file, start s, end s), and where a drag that
+    /// makes one began: in the file, and across the screen.
     wsel: Option<(PathBuf, f64, f64)>,
-    wave_drag: Option<f64>,
+    wave_drag: Option<(f64, f32)>,
     /// A Ctrl+left drag on the waveform, and how many dB it takes off the
     /// volume at the moment (`fn level`).
     scrub: Scrub,
@@ -1119,8 +1216,6 @@ pub struct App {
     playlist_input: String,
     /// The selected row's Name cell on screen (where Ctrl+P's menu opens).
     sel_rect: Option<egui::Rect>,
-    /// The search box's outline, for the strip under it (`Palette::search_gap`).
-    search_outline: Option<egui::Rect>,
     window_focused: bool,
     /// Something other than the search box (a dialog's text box) had the
     /// keyboard at the end of the last frame.
@@ -1180,7 +1275,7 @@ impl App {
         let busy = config_backup::copy_unreadable(stored.as_deref(), backup.as_deref());
         let backup = backup.filter(|_| !busy);
         let (mut cfg, restored) = config_backup::load(stored.as_deref(), backup.as_deref());
-        let has_bold = crate::fonts::install(&cc.egui_ctx);
+        fonts::install(&cc.egui_ctx);
         // Clear selection exports left by the last run (or a crash).
         std::thread::spawn(|| crate::region::cleanup(crate::region::GRACE));
         let indexer = Indexer::start(cfg.active_roots(), cfg.roots_off.clone(), repaint.clone());
@@ -1227,7 +1322,6 @@ impl App {
             show_help: false,
             help_anchor: egui::Pos2::ZERO,
             help_opened: 0,
-            has_bold,
             last_title: String::new(),
             styled: None,
             drag_out: None,
@@ -1291,7 +1385,6 @@ impl App {
             out_devices_frame: 0,
             playlist_input: String::new(),
             sel_rect: None,
-            search_outline: None,
             window_focused: true,
             other_text: false,
             spectrum: None,
@@ -1903,7 +1996,7 @@ impl App {
         let list = self.list_rect.unwrap_or(egui::Rect::from_min_size(egui::pos2(40.0, 80.0), Vec2::ZERO));
         let at = match self.sel_rect.filter(|r| !all && list.contains(r.left_bottom() - Vec2::new(-1.0, 1.0))) {
             Some(r) => r.left_bottom() + Vec2::new(NAME_PAD, 0.0),
-            None => list.left_top() + Vec2::new(NAME_PAD + WAVE_PAD, 0.0),
+            None => list.left_top() + Vec2::new(NAME_PAD + GUTTER, 0.0),
         };
         let hot = self.res_lists.first().and_then(|n| self.pls.position(n)).unwrap_or(0);
         self.pl_menu = Some(PlMenu { all, hot, new_name: None, at, opened: ctx.cumulative_frame_nr() });
@@ -1973,7 +2066,7 @@ impl App {
         let title = if m.all { format!("Add {} to", fmt_int(self.results.len() as u64)) } else { "Add to".to_string() };
         let mut new_name = m.new_name.clone();
         let mut picked: Option<usize> = None;
-        let small = FontId::proportional(12.0);
+        let font = light_font();
         let area = egui::Area::new(egui::Id::unique("playlist-menu"))
             .order(egui::Order::Foreground)
             .fixed_pos(at)
@@ -1985,11 +2078,10 @@ impl App {
                         // names last frame, which cut its hint to "Na…".
                         ui.set_min_width(NEW_NAME_W);
                     }
-                    ui.label(RichText::new(title).font(small.clone()).color(p.dim));
-                    // Items like egui's menu buttons (Semilight 12, padding
-                    // 4 px across, 18 high), as wide as the longest name, so
-                    // ↑ ↓ can highlight one without the pointer.
-                    let font = egui::TextStyle::Button.resolve(ui.style());
+                    ui.label(RichText::new(title).font(font.clone()).color(p.dim));
+                    // Items like egui's menu buttons (padding 4 px across,
+                    // 18 high), as wide as the longest name, so ↑ ↓ can
+                    // highlight one without the pointer.
                     let pad = ui.spacing().button_padding.x;
                     let names = self.pls.lists.iter().map(|l| l.name.as_str()).chain(["New…"]);
                     let widest = names.map(|t| ui.painter().layout_no_wrap(t.to_owned(), font.clone(), p.text).size().x).fold(0.0, f32::max);
@@ -2016,11 +2108,13 @@ impl App {
                         }
                         Some(text) => {
                             let id = new_name_id();
+                            // As small as the names round it. (egui draws a
+                            // hint without a font of its own in the body's.)
                             ui.add(
                                 egui::TextEdit::singleline(text)
                                     .id(id)
-                                    .hint_text("Name, then Enter")
-                                    .font(small.clone())
+                                    .hint_text(RichText::new("Name, then Enter").font(font.clone()))
+                                    .font(font.clone())
                                     .frame(
                                         egui::Frame::new()
                                             .fill(p.status_bg)
@@ -2275,7 +2369,7 @@ impl App {
     // ------------------------------------------------------------------ ui
 
     fn menu(&mut self, ui: &mut egui::Ui) {
-        egui::MenuBar::new().ui(ui, |ui| {
+        egui::MenuBar::new().style(menu_style).config(egui::containers::menu::MenuConfig::new().style(menu_style)).ui(ui, |ui| {
             ui.menu_button("File", |ui| {
                 if ui.button("Folders…").clicked() {
                     self.show_folders = true;
@@ -2430,6 +2524,7 @@ impl App {
 
     fn header_cell(&mut self, ui: &mut egui::Ui, title: &str, key: Option<SortKey>, right: bool, pad: f32) {
         let p = self.pal();
+        let font = FontId::proportional(SUB_FONT);
         let active = key.is_some() && key == Some(self.cfg.sort);
         let layout = if right { Layout::right_to_left(Align::Center) } else { Layout::left_to_right(Align::Center) };
         ui.shrink_clip_rect(ui.max_rect());
@@ -2439,8 +2534,9 @@ impl App {
             let ui = &mut cell;
             {
                 ui.add_space(pad); // same as the column's rows, so text lines up
+                // [Liam 2026-12-27] Grey, but blue where the list is sorted.
                 ui.add(
-                    egui::Label::new(RichText::new(title).color(p.header_text))
+                    egui::Label::new(RichText::new(title).font(font.clone()).color(if active { p.header_text } else { p.dim }))
                         .selectable(false)
                         .truncate(),
                 )
@@ -2472,13 +2568,11 @@ impl App {
             }
         }
         if ui.is_sizing_pass() {
-            let font = egui::TextStyle::Body.resolve(ui.style());
-            natural_width(ui, LayoutJob::simple_singleline(title.into(), font, p.header_text), pad);
+            natural_width(ui, LayoutJob::simple_singleline(title.into(), font, p.dim), pad);
         }
     }
 
-    fn name_job(&self, name: &str, color: Color32, font: &FontId) -> LayoutJob {
-        let p = self.pal();
+    fn name_job(&self, name: &str, color: Color32, fonts: &NameFonts) -> LayoutJob {
         let mut marks = vec![false; name.len()];
         let lower = name.to_ascii_lowercase();
         for h in &self.highlights {
@@ -2492,28 +2586,29 @@ impl App {
                 from = s + h.len().max(1);
             }
         }
-        let bold = if self.has_bold {
-            FontId::new(font.size, FontFamily::Name("bold".into()))
-        } else {
-            font.clone()
-        };
         let mut job = LayoutJob::default();
+        let mut add = |from: usize, to: usize, font: &FontId| {
+            // Centred: fonts whose lines differ in height share a baseline
+            // (`fonts::Face`).
+            job.append(&name[from..to], 0.0, TextFormat { font_id: font.clone(), color, valign: Align::Center, ..Default::default() });
+        };
         // Some names start with spaces (" (Freeze) ….wav"); showing them
         // would indent those rows. Search still sees the real name.
-        let mut i = name.len() - name.trim_start().len();
-        while i < name.len() {
-            let m = marks[i];
-            let mut j = i;
-            while j < name.len() && (marks[j] == m || !name.is_char_boundary(j)) {
-                j += 1;
+        let start = name.len() - name.trim_start().len();
+        let mut part: Option<(usize, &FontId)> = None;
+        for (i, c) in name[start..].char_indices().map(|(i, c)| (start + i, c)) {
+            if part.is_some() && matches!(c, '\u{300}'..='\u{36F}') {
+                continue; // an accent: it's drawn on the letter before it
             }
-            let fmt = if m {
-                TextFormat { font_id: bold.clone(), color: if self.has_bold { color.lerp_to_gamma(p.list_bg, 0.12) } else { p.accent }, ..Default::default() }
-            } else {
-                TextFormat { font_id: font.clone(), color, ..Default::default() }
-            };
-            job.append(&name[i..j], 0.0, fmt);
-            i = j;
+            let font = fonts.of(c, marks[i]);
+            if let Some((from, last)) = part.filter(|(_, last)| *last != font) {
+                add(from, i, last);
+                part = None;
+            }
+            part = part.or(Some((i, font)));
+        }
+        if let Some((from, last)) = part {
+            add(from, name.len(), last);
         }
         job.wrap.max_rows = 1;
         job.wrap.break_anywhere = true;
@@ -2532,7 +2627,7 @@ impl App {
         self.carry_rows(ui);
         let carried = carried || self.lift.is_some();
         let results = self.results.clone();
-        let font = FontId::proportional(13.0);
+        let fonts = NameFonts::new();
         let mut clicked: Option<(usize, bool)> = None;
         let mut dragged: Option<usize> = None;
         let mut reveal: Option<PathBuf> = None;
@@ -2558,17 +2653,22 @@ impl App {
         self.page_rows = view_rows;
 
         // Our scroll bar fills the last LIST_BAR_WIDTH points of the
-        // window, flush against the black border that ends the last column
-        // (`list_border_x`). egui's own bar is hidden: it can't be outlined,
-        // and ours moves in whole rows by construction.
+        // window. egui's own is hidden: it can't be outlined, and ours moves
+        // in whole rows by construction.
         let ppp = ui.ctx().pixels_per_point();
+        // [Liam 2026-12-27] No line at either side of the list: its own grey
+        // begins in the pixel column of the search box's left line and ends
+        // in that of its right one.
+        let list_left = (((area.left() + GUTTER) * ppp).round() - 1.0) / ppp;
         let border_x = list_border_x(area.right());
-        // Right edge of the border's physical pixel.
         let bar_left = ((border_x * ppp).round() + 1.0) / ppp;
-        // The last heading's outline (the border) sits half a column gap
-        // past its cell, so the table stops that much short of it.
-        let table_rect = egui::Rect::from_min_max(area.min, egui::pos2(border_x - ui.spacing().item_spacing.x * 0.5, area.bottom()));
-        let track = self.list_rect.map(|b| egui::Rect::from_min_max(egui::pos2(bar_left, b.top()), area.max));
+        // A selected row's ground ends half a column gap past its last cell,
+        // so the table stops that much short of the bar.
+        let table_rect = egui::Rect::from_min_max(area.min, egui::pos2(bar_left - ui.spacing().item_spacing.x * 0.5, area.bottom()));
+        // Down to the section over the list, or to the waveform.
+        let track = self.list_rect.map(|b| {
+            egui::Rect::from_min_max(egui::pos2(bar_left, b.top()), egui::pos2(area.right(), above.map_or(area.bottom(), |h| b.top() + h)))
+        });
         let mut bar_hovered = false;
         if let Some(track) = track {
             let resp = ui.interact(track, ui.scope_id().with("list-scrollbar"), Sense::click_and_drag());
@@ -2637,7 +2737,10 @@ impl App {
             .map(|c| c.path.clone());
         let playing_name = playing_path.as_deref().and_then(|p| p.file_name()).and_then(|n| n.to_str());
         let infos = self.infos.clone();
-        let mut marker: Option<egui::Pos2> = None;
+        // The top of the playing row, and the first row drawn with its top:
+        // the scroll area puts them on whole pixels.
+        let mut marker: Option<f32> = None;
+        let mut first: Option<(usize, f32)> = None;
         let mut sel_rect: Option<egui::Rect> = None;
         let mut sel_ys: Vec<egui::Rangef> = Vec::new();
         // The row under the pointer in the last frame: egui_extras lights it.
@@ -2668,27 +2771,24 @@ impl App {
                 let name = ix.name(id);
                 let path = ix.full_path(id);
                 let is_playing = playing_name.is_some_and(|n| n == name) && playing_path.as_ref() == Some(&path);
-                let color = p.text;
                 let ground = if selected { sel_fill } else if lit == Some(at) { p.hover } else { p.list_bg };
-                let sub = |text: String| LayoutJob::single_section(
-                    text,
-                    TextFormat { font_id: FontId::proportional(SUB_FONT), color, valign: Align::Center, ..Default::default() },
-                );
+                let sub = |text: String| {
+                    LayoutJob::simple_singleline(text, FontId::proportional(SUB_FONT), if selected { p.sel_dim } else { p.dim })
+                };
                 let (_, name_cell) = row.col(|ui| {
+                    first.get_or_insert((at, ui.max_rect().top()));
                     if sel_row == Some(r) {
                         sel_rect = Some(ui.max_rect());
                     }
                     if selected {
                         sel_ys.push(ui.max_rect().y_range());
                     }
-                    // The ▶ marker is painted into the left padding, so it
-                    // never pushes the name sideways, clear of the black
-                    // line at WAVE_PAD (see `wave_frame`).
                     if is_playing {
-                        // Painted after the table, on the grey gutter.
-                        marker = Some(egui::pos2(ui.max_rect().left() + 2.0, ui.max_rect().center().y + slide.map_or(0.0, |s| s.dy)));
+                        // Painted after the table, on the gutter: it never
+                        // pushes the name sideways.
+                        marker = Some(ui.max_rect().top() + slide.map_or(0.0, |s| s.dy));
                     }
-                    cell_text(ui, self.name_job(name, color, &font), NAME_PAD, false, ground, selected, slide);
+                    cell_text(ui, self.name_job(name, p.text, &fonts), NAME_PAD, false, ground, selected, slide);
                 });
                 // The cell, not the room its contents took: that's none.
                 let (_, path_cell) = row.col(|ui| cell_text(ui, sub(ix.dir_str(id).into()), CELL_PAD, false, ground, selected, slide));
@@ -2772,47 +2872,29 @@ impl App {
         }
         let painter = ui.painter();
         let px = |v: f32| ((v * ppp).round() + 0.5) / ppp; // centre of a physical pixel
-        // The gutter left of the Name column, up to the black line at
-        // WAVE_PAD (`wave_frame`): the waveform pads' grey, headings to the
-        // bottom of the list, the ▶ marker on top.
+        // The gutter: the frame's grey from the headings down, the ▶ and a
+        // playlist's row numbers on it.
         if let (Some(head), Some(list)) = (self.header_rects.first(), self.list_rect) {
-            let right = ((area.left() + WAVE_PAD) * ppp).round() / ppp;
-            painter.rect_filled(egui::Rect::from_min_max(egui::pos2(area.left(), head.top()), egui::pos2(right, area.bottom())), 0.0, p.frame_bg);
-            let marker = marker.filter(|m| list.y_range().contains(m.y));
-            if let Some(at) = marker {
-                painter.text(at, egui::Align2::LEFT_CENTER, "▶", FontId::proportional(9.0), p.accent);
+            painter.rect_filled(egui::Rect::from_min_max(egui::pos2(area.left(), head.top()), egui::pos2(list_left, area.bottom())), 0.0, p.frame_bg);
+            let marker = marker.filter(|top| list.y_range().contains(top + ROW_H * 0.5));
+            if let Some(top) = marker {
+                let mark = painter.layout_no_wrap("▶".into(), FontId::proportional(9.0), p.accent);
+                painter.galley(egui::pos2(area.left() + 2.0, beside_line(ui, top, &mark)), mark, p.accent);
             }
-            self.places(ui, egui::Rangef::new(area.left(), right), top, marker.map(|m| m.y));
-            self.flash_landed(ui, egui::Rangef::new(right, border_x), top);
+            let first = first.unwrap_or((top, list.top()));
+            self.places(ui, egui::Rangef::new(area.left(), area.left() + GUTTER), first, marker);
+            self.flash_landed(ui, egui::Rangef::new(list_left, bar_left), first);
         }
         let painter = ui.painter();
-        // [Liam] The headings' top line is the first row that isn't grey:
-        // at some scales (100 %) the list's dark fill starts a fraction of a
-        // pixel above it and smudged it to two pixels. Grey up to the line.
+        // The headings' two lines, over the list alone: none runs across the
+        // gutter or beside the scroll bar. Drawn here, outside the header
+        // cells, because each cell clips to its own rect.
+        let line = Stroke::new(1.0 / ppp, p.header_border);
         if let Some(head) = self.header_rects.first() {
-            let line = (head.top() * ppp).round();
-            let above = egui::Rect::from_min_max(egui::pos2(area.left(), (line - 2.0) / ppp), egui::pos2(ui.ctx().content_rect().right(), line / ppp));
-            painter.with_clip_rect(egui::Rect::EVERYTHING).rect_filled(above, 0.0, p.frame_bg);
-            if let Some(o) = self.search_outline {
-                // From under the box's bottom line to the headings' top one.
-                let strip = egui::Rect::from_min_max(egui::pos2(o.left() - 0.5 / ppp, o.bottom() + 0.5 / ppp), egui::pos2(o.right() + 0.5 / ppp, line / ppp));
-                painter.with_clip_rect(egui::Rect::EVERYTHING).rect_filled(strip, 0.0, p.search_gap);
+            for y in [head.top(), head.bottom() - 1.0] {
+                painter.hline(list_left..=bar_left, px(y), line);
             }
         }
-        // Pencil-thin outline around each heading. Drawn here, outside the
-        // header cells, because each cell clips to its own rect. [Liam] The
-        // first starts on column L (`wave_frame` draws that side): no line
-        // runs over the grey gutter.
-        let col_l = ((area.left() + WAVE_PAD) * ppp).round() - 0.5;
-        for (i, r) in self.header_rects.iter().enumerate() {
-            let left = if i == 0 { col_l / ppp } else { px(r.left()) };
-            let r = egui::Rect::from_min_max(egui::pos2(left, px(r.top())), egui::pos2(px(r.right()), px(r.bottom() - 1.0)));
-            painter.rect_stroke(r, 0.0, Stroke::new(1.0 / ppp, p.header_border), egui::StrokeKind::Middle);
-        }
-        // Column dividers down the body: the heading outlines carried on,
-        // same pixel column, same one-pixel width, always black: hovering
-        // or dragging one only changes the cursor. The last heading's right
-        // edge carries on as the border beside the scroll bar.
         // [Liam] While the list hasn't the keyboard, a selected row is grey
         // with a blue tab on each divider: three pixels either side of it.
         if let (false, Some(list)) = (self.list_focus, self.list_rect) {
@@ -2825,10 +2907,12 @@ impl App {
                 }
             }
         }
-        if let Some(head) = self.header_rects.first() {
-            let (top, bottom) = (px(head.bottom() - 1.0), area.bottom());
-            for r in &self.header_rects {
-                painter.vline(px(r.right()), top..=bottom, Stroke::new(1.0 / ppp, p.header_border));
+        // The dividers between the columns, from the headings' top line down,
+        // always black: hovering or dragging one only changes the cursor.
+        // None after the last column.
+        if let Some((_, others)) = self.header_rects.split_last() {
+            for r in others {
+                painter.vline(px(r.right()), (r.top() * ppp).round() / ppp..=area.bottom(), line);
             }
         }
 
@@ -2889,14 +2973,14 @@ impl App {
     }
 
     /// The spectrum analyser or the selected file's picture: over the bottom
-    /// of the list, from the end of its rows to the waveform's top line, its
-    /// sides on columns L and A (`wave_frame`).
+    /// of the list, from the end of its rows to the waveform's top line, and
+    /// like the waveform from edge to edge of the window.
     fn section_ui(&mut self, ui: &egui::Ui, wave: egui::Rect) {
         let p = self.pal();
         let Some(list) = self.list_rect.filter(|_| self.has_section()) else { return };
         let ppp = ui.ctx().pixels_per_point();
         let snap = |x: f32, y: f32| egui::pos2((x * ppp).round() / ppp, (y * ppp).round() / ppp);
-        let rect = egui::Rect::from_min_max(snap(wave.left() + WAVE_PAD, list.bottom()), snap(wave.right() - WAVE_PAD, wave.top()));
+        let rect = egui::Rect::from_min_max(snap(wave.left(), list.bottom()), snap(wave.right(), wave.top()));
         if rect.height() < ROW_H {
             // The window is too low for it (`spectrum::rows_above`).
             if let Some(s) = &mut self.spectrum {
@@ -2939,29 +3023,18 @@ impl App {
         }
     }
 
-    /// Black one-pixel lines framing the waveform: its top edge (also the
-    /// resize handle) and bottom edge across the window, a line on each side
-    /// of the wave between it and its pads, and the left one carried up
-    /// through the list to the top of the headings. Drawn after the list so
-    /// it sits on top of it.
+    /// The waveform's black one-pixel lines, above it (also the handle that
+    /// resizes it) and below. [Liam 2026-12-27] Both from edge to edge of the
+    /// window, and none at its sides. Drawn after the list, which ends under
+    /// the upper one.
     fn wave_frame(&self, ui: &egui::Ui, wave: egui::Rect) {
-        let p = self.pal();
         let ppp = ui.ctx().pixels_per_point();
-        let stroke = Stroke::new(1.0 / ppp, p.header_border);
-        // The physical pixel starting at `v`, and the one ending at it.
-        let after = |v: f32| ((v * ppp).round() + 0.5) / ppp;
-        let before = |v: f32| ((v * ppp).round() - 0.5) / ppp;
-        let painter = ui.painter();
-        let (top, bottom) = (after(wave.top()), before(wave.bottom()));
-        let (left, right) = (before(wave.left() + WAVE_PAD), after(wave.right() - WAVE_PAD));
-        // [Liam] The top and bottom lines run between the side lines only:
-        // the grey pads join the gutter, scroll column and status bar with
-        // no line across them.
-        painter.hline(left..=right, top, stroke);
-        painter.hline(left..=right, bottom, stroke);
-        let list_top = self.header_rects.first().map_or(wave.top(), |h| h.top());
-        painter.vline(left, after(list_top)..=bottom, stroke);
-        painter.vline(right, top..=bottom, stroke);
+        let line = Stroke::new(1.0 / ppp, self.pal().header_border);
+        // The pixel that begins at the strip's top, and the one that ends at
+        // its bottom.
+        for y in [(wave.top() * ppp).round() + 0.5, (wave.bottom() * ppp).round() - 0.5] {
+            ui.painter().hline(wave.x_range(), y / ppp, line);
+        }
     }
 
     fn waveform(&mut self, ui: &mut egui::Ui) {
@@ -2984,15 +3057,6 @@ impl App {
         let wheel = std::mem::take(&mut self.wave_wheel);
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, p.bg);
-        // The wave is inset by the same pad on both sides, framed by black
-        // lines drawn by the caller (`wave_frame`). `resp` still covers both
-        // pads: a click on the left one maps to 0:00, on the right one to the
-        // end. Both pads are the status bar's grey.
-        let wave_right = rect.right() - WAVE_PAD;
-        for x in [rect.left()..=rect.left() + WAVE_PAD, wave_right..=rect.right()] {
-            painter.rect_filled(egui::Rect::from_x_y_ranges(x, rect.y_range()), 0.0, p.frame_bg);
-        }
-        let rect = egui::Rect::from_min_max(rect.min + Vec2::new(WAVE_PAD, 0.0), egui::pos2(wave_right, rect.bottom()));
         let Some((path, stamp)) = self.shown_file() else { return };
         if self.wave_view_for.as_ref() != Some(&path) {
             self.wave_view_for = Some(path.clone());
@@ -3145,7 +3209,7 @@ impl App {
             let txt = format!("{} – {}   ({:.3} s)", fmt_time(a), fmt_time(b), b - a);
             let font = FontId::proportional(11.0);
             let galley = painter.layout_no_wrap(txt, font, p.text);
-            let at = rect.left_top() + Vec2::new(4.0, 3.0);
+            let at = rect.left_top() + Vec2::new(GUTTER, 3.0);
             painter.rect_filled(egui::Rect::from_min_size(at, galley.size()).expand(2.0), 2.0, p.bg.gamma_multiply(0.85));
             painter.galley(at, galley, p.text);
         }
@@ -3176,6 +3240,14 @@ impl App {
         // drag: scrub. Right click: seek, keeping the selection.
         let Some(d) = duration.filter(|d| *d > 0.0) else { return };
         let t_at = |x: f32| view.at(((x - rect.left()) / w).clamp(0.0, 1.0) as f64) * d;
+        // The same for a click, a press and an edge of the selection: near
+        // where the file begins or ends (`WAVE_ENDS`), that very spot. Zoomed
+        // in, only where it does so in view. A scrub goes on to the edge.
+        let near = |x: f32| match x {
+            _ if x < x_of(0.0) + WAVE_ENDS => 0.0,
+            _ if x >= x_of(1.0) - WAVE_ENDS => d,
+            _ => t_at(x),
+        };
         let in_sel = |t: f64| sel.is_some_and(|(a, b)| t >= a && t <= b);
         let ctx = ui.ctx().clone();
         // Inside the selection, playing stays inside it (it still stops or
@@ -3204,7 +3276,7 @@ impl App {
             let ctrl = ctx.input(|i| i.modifiers.command);
             let icon = if self.scrub.held() || (ctrl && self.wave_drag.is_none()) {
                 egui::CursorIcon::ResizeHorizontal
-            } else if DRAG_OUT_SUPPORTED && self.wave_drag.is_none() && in_sel(t_at(h.x)) {
+            } else if DRAG_OUT_SUPPORTED && self.wave_drag.is_none() && in_sel(near(h.x)) {
                 egui::CursorIcon::Grab
             } else {
                 egui::CursorIcon::Text
@@ -3218,7 +3290,7 @@ impl App {
         if resp.is_pointer_button_down_on() || resp.clicked() {
             let (down, ctrl, pos) = ctx.input(|i| (i.pointer.primary_pressed(), i.modifiers.command, i.pointer.interact_pos()));
             if down {
-                let t = pos.filter(|_| ctrl).map(|p| t_at(p.x));
+                let t = pos.filter(|_| ctrl).map(|p| near(p.x));
                 self.scrub.press(t, now);
                 if let Some(t) = t {
                     seek_or_play(self, t, false);
@@ -3232,19 +3304,20 @@ impl App {
                 self.scrub.to(t_at(pos.x));
             }
         } else if left || right {
-            let origin = ctx.input(|i| i.pointer.press_origin()).map(|o| t_at(o.x)).unwrap_or(0.0);
+            let x = ctx.input(|i| i.pointer.press_origin()).map_or(rect.left(), |o| o.x);
+            let origin = near(x);
             if left && DRAG_OUT_SUPPORTED && let Some((a, b)) = sel.filter(|_| in_sel(origin)) {
                 self.drag_out = Some(DragOut::Region(path.clone(), a, b));
             } else {
-                self.wave_drag = Some(origin);
+                self.wave_drag = Some((origin, x));
                 self.wsel = Some((path.clone(), origin, origin));
             }
         }
         let selecting = (resp.dragged_by(Primary) && !scrubbing) || resp.dragged_by(Secondary);
-        if let (Some(anchor), true) = (self.wave_drag, selecting)
+        if let (Some((anchor, _)), true) = (self.wave_drag, selecting)
             && let Some(pos) = resp.interact_pointer_pos()
         {
-            let t = t_at(pos.x);
+            let t = near(pos.x);
             self.wsel = Some((path.clone(), anchor.min(t), anchor.max(t)));
         }
         // Scrubbing keeps the selection.
@@ -3258,10 +3331,14 @@ impl App {
         if let Some(t) = to {
             seek_or_play(self, t, false);
         }
-        if (resp.drag_stopped_by(Primary) || resp.drag_stopped_by(Secondary)) && self.wave_drag.take().is_some() {
+        if (resp.drag_stopped_by(Primary) || resp.drag_stopped_by(Secondary))
+            && let Some((_, from)) = self.wave_drag.take()
+        {
+            // Back within 3 px of where it began it's a sloppy click, not a
+            // selection.
+            let far = resp.interact_pointer_pos().is_some_and(|p| (p.x - from).abs() >= 3.0);
             match self.selection_for(&path) {
-                // Anything under ~3 px is a sloppy click, not a selection.
-                Some((a, b)) if (b - a) / d * view.zoom * w as f64 >= 3.0 => {
+                Some((a, b)) if far && b > a => {
                     let (a, b) = at_least_a_sample(a, b, rate, d);
                     self.wsel = Some((path.clone(), a, b));
                     self.player.play_range(path.clone(), a, Some(b));
@@ -3272,7 +3349,7 @@ impl App {
         if resp.clicked()
             && let Some(pos) = resp.interact_pointer_pos()
         {
-            let t = t_at(pos.x);
+            let t = near(pos.x);
             if !self.scrub.clicked() {
                 seek_or_play(self, t, true);
             } else if !in_sel(t) {
@@ -3282,7 +3359,7 @@ impl App {
         if resp.secondary_clicked()
             && let Some(pos) = resp.interact_pointer_pos()
         {
-            seek_or_play(self, t_at(pos.x), false);
+            seek_or_play(self, near(pos.x), false);
         }
     }
 
@@ -3301,11 +3378,11 @@ impl App {
 
     fn status(&mut self, ui: &mut egui::Ui) {
         let p = self.pal();
+        let font = light_font();
         ui.horizontal(|ui| {
-            // [Liam] The text starts under the waveform's bottom left
-            // corner (column L), not left of it: the frame's left side
-            // stays clear all the way down.
-            ui.add_space(WAVE_PAD);
+            // [Liam] The text starts under the list's left edge: the frame's
+            // left side stays clear all the way down.
+            ui.add_space(GUTTER);
             let left = self.notice.as_mut().and_then(Notice::remaining);
             let notice = self.notice.as_ref().zip(left);
             let left = if let Some((n, left)) = notice {
@@ -3315,7 +3392,7 @@ impl App {
             } else if let Some(e) = &self.res_error {
                 RichText::new(e).color(Color32::from_rgb(0xC4, 0x2B, 0x1C))
             } else if self.res_index.is_none() {
-                RichText::new(indexing_text(&self.indexer)).color(p.text)
+                RichText::new(indexing_text(&self.indexer)).color(p.dim)
             } else {
                 let n = self.results.len() as u64;
                 let mut s = format!("{} {}", fmt_int(n), if n == 1 { "object" } else { "objects" });
@@ -3325,14 +3402,14 @@ impl App {
                 if self.indexer.scanning.load(Relaxed) {
                     s += &format!("   ·   {}", indexing_text(&self.indexer));
                 }
-                RichText::new(s).color(p.text)
+                RichText::new(s).color(p.dim)
             };
             // A long notice is cut short ("…") before it reaches the volume.
             let right_min = 8.0 + VOL_LABEL_W + 160.0 + 14.0 + TRANSPORT_H + 4.0 * ui.spacing().item_spacing.x;
             let max_left = (ui.available_width() - right_min).max(40.0);
             ui.scope(|ui| {
                 ui.set_max_width(max_left);
-                ui.add(egui::Label::new(left).truncate());
+                ui.add(egui::Label::new(left.font(font.clone())).truncate());
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(8.0);
@@ -3347,7 +3424,6 @@ impl App {
                     // A narrow window drops the format, then the times, so
                     // nothing runs over the text on the left.
                     let room = ui.available_width() - TRANSPORT_H - 2.0 * ui.spacing().item_spacing.x;
-                    let font = egui::TextStyle::Body.resolve(ui.style());
                     let fits = |t: &str| ui.painter().layout_no_wrap(t.to_owned(), font.clone(), *color).size().x <= room;
                     let short = s.split("    ").next().unwrap_or("");
                     let s = if fits(s) {
@@ -3357,7 +3433,7 @@ impl App {
                     } else {
                         s.as_str() // an error: truncated with "…" below
                     };
-                    let mut resp = ui.add(egui::Label::new(RichText::new(s).color(*color)).truncate().sense(Sense::click()));
+                    let mut resp = ui.add(egui::Label::new(RichText::new(s).font(font.clone()).color(*color)).truncate().sense(Sense::click()));
                     if let Some(icon) = icon {
                         // Right to left: the icon goes left of the text.
                         let size = Vec2::new(TRANSPORT_H, resp.rect.height());
@@ -3413,7 +3489,7 @@ impl App {
                 s += &format!("    {desc}");
             }
         }
-        Some((Some(icon), s, p.text))
+        Some((Some(icon), s, p.dim))
     }
 
     /// Volume: a label, then a fader from -inf to +24 dB (`fader_db` spreads
@@ -3435,10 +3511,12 @@ impl App {
             format!("{db:+.1} dB")
         };
         let boost = db > 0.0;
-        let color = if boost { BOOST } else { p.text };
-        let (slot, _) = ui.allocate_exact_size(Vec2::new(VOL_LABEL_W, 16.0), Sense::hover());
-        let galley = ui.painter().layout_no_wrap(label, egui::TextStyle::Body.resolve(ui.style()), color);
-        let at = egui::pos2(snap(slot.left() + 4.0), slot.center().y - galley.size().y / 2.0);
+        let color = if boost { BOOST } else { p.dim };
+        let galley = ui.painter().layout_no_wrap(label, light_font(), color);
+        // As high as the text beside it, so both stand on one line at any
+        // scale: centred by hand it was a pixel higher at some.
+        let (slot, _) = ui.allocate_exact_size(Vec2::new(VOL_LABEL_W, galley.size().y), Sense::hover());
+        let at = egui::pos2(snap(slot.left() + 4.0), slot.top());
         if boost {
             // [Liam] Boosting: the orange label in a pencil-thin black box,
             // hugging the text.
@@ -3528,7 +3606,7 @@ impl App {
             }
         }
 
-        resp.context_menu(|ui| {
+        egui::Popup::context_menu(&resp).style(menu_style).show(|ui| {
             ui.label(RichText::new("When boosting above 0 dB").color(p.dim));
             if ui.radio_value(&mut self.cfg.soft_clip, true, "Soft Clip").clicked()
                 || ui.radio_value(&mut self.cfg.soft_clip, false, "Hard Clip").clicked()
@@ -3843,10 +3921,11 @@ impl App {
         if DRAG_OUT_SUPPORTED {
             keys.push(("Drag row / selection", "copy file / WAV"));
         }
-        let font = FontId::proportional(12.0);
+        let font = light_font(); // the menus' size and weight
         let column = |ui: &mut egui::Ui, id: &str, title: &str, rows: &[(&str, &str)]| {
             ui.vertical(|ui| {
-                ui.label(RichText::new(title).font(font.clone()).color(p.header_text));
+                // Grey, as "Indexed" over the folders: blue can be pressed.
+                ui.label(RichText::new(title).font(font.clone()).color(p.dim));
                 egui::Grid::new(id).num_columns(2).spacing([10.0, 1.0]).show(ui, |ui| {
                     for (a, b) in rows {
                         ui.label(RichText::new(*a).font(font.clone()).color(p.text));
@@ -3905,11 +3984,10 @@ impl App {
             s.spacing.menu_margin = egui::Margin::symmetric(3, 2);
             s.interaction.selectable_labels = false;
             s.text_styles.insert(egui::TextStyle::Body, FontId::proportional(13.0));
-            // Buttons (and menu items) and window titles: smaller and in
-            // Segoe UI Semilight, with padding hugging the text (egui: 8×2).
-            let light = FontFamily::Name("light".into());
-            s.text_styles.insert(egui::TextStyle::Button, FontId::new(12.0, light.clone()));
-            s.text_styles.insert(egui::TextStyle::Heading, FontId::new(13.0, light));
+            // Buttons and window titles: smaller and in Segoe UI Semilight,
+            // with padding hugging the text (egui: 8×2). Menus: `menu_style`.
+            s.text_styles.insert(egui::TextStyle::Button, fonts::font(fonts::LIGHT, 12.0));
+            s.text_styles.insert(egui::TextStyle::Heading, fonts::font(fonts::LIGHT, 13.0));
             s.spacing.button_padding = Vec2::new(4.0, 1.0);
             s.text_styles.insert(egui::TextStyle::Monospace, FontId::monospace(12.0));
             // A thin scroll bar that's always there (not one that appears on
@@ -3998,16 +4076,15 @@ fn paint_transport(painter: &egui::Painter, center: egui::Pos2, icon: Transport,
 const DRAG_OUT_SUPPORTED: bool = cfg!(windows);
 const SCROLL_HANDLE_SCALE: f32 = 1.3;
 const SCROLL_BAR_WIDTH: f32 = 8.0;
-/// The list's own scroll bar: as wide as the waveform's right pad, so its
-/// left edge and the waveform's right line are one straight column.
-const LIST_BAR_WIDTH: f32 = WAVE_PAD;
-/// x of the black border that ends the list's last column, given the
-/// window content's right edge: the scroll bar is right of it. The search
-/// box ends on it too.
+/// The list's own scroll bar: as wide as the gutter on its other side.
+const LIST_BAR_WIDTH: f32 = GUTTER;
+/// x of the pixel column in which the list ends, given the window content's
+/// right edge: the search box's right line is in it too, and the scroll bar
+/// begins after it.
 fn list_border_x(right: f32) -> f32 {
     right - LIST_BAR_WIDTH
 }
-/// Search caret height in points: about the height of the 13.5 pt text.
+/// Search caret height in points: the text's, and a little over.
 const CARET_H: f32 = 13.0;
 /// Shortest the list's scroll handle gets (egui's 12 px, 30% taller).
 const SCROLL_HANDLE_MIN: f32 = 16.0;
@@ -4425,10 +4502,11 @@ impl eframe::App for App {
         // scroll column with no line, like the rest of the frame.
         let search_top = egui::Panel::top("search")
             .show_separator_line(false)
-            .frame(egui::Frame::new().fill(p.frame_bg).inner_margin(egui::Margin { left: WAVE_PAD as i8, right: LIST_BAR_WIDTH as i8, top: 3, bottom: 4 }))
+            .frame(egui::Frame::new().fill(p.frame_bg).inner_margin(egui::Margin { left: GUTTER as i8, right: LIST_BAR_WIDTH as i8, top: 3, bottom: 4 }))
             .show(ui, |ui| {
                 // Pencil-thin black, like every other line, focused or not.
                 let border = p.header_border;
+                heading(ui, p.text);
                 // egui's caret is a full line tall and 1 point wide (a soft
                 // ~2 px line on scaled displays). Hide it here and draw a
                 // native-looking one below: one physical pixel, text height.
@@ -4446,7 +4524,7 @@ impl eframe::App for App {
                 // from the box never carries a divider.
                 let mut gaps = Vec::new();
                 let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _wrap: f32| {
-                    let (job, at) = search_job(text.as_str(), FontId::proportional(13.5));
+                    let (job, at) = search_job(text.as_str(), FontId::proportional(SEARCH_FONT));
                     gaps = at;
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
@@ -4454,7 +4532,7 @@ impl eframe::App for App {
                         .id(search_id)
                         .layouter(&mut layouter)
                         .desired_width(f32::INFINITY)
-                        .font(FontId::proportional(13.5))
+                        .font(FontId::proportional(SEARCH_FONT))
                         // Padding goes on the frame: with a custom frame egui
                         // ignores `.margin()`, which left the text and caret
                         // touching the border.
@@ -4468,10 +4546,9 @@ impl eframe::App for App {
                         )
                     .show(ui);
                 let resp = out.response.response.clone();
-                // Outline: one physical pixel, snapped, its right side on the
-                // pixel column of the list's border below (egui's own 1 pt
-                // stroke is a 2 px blur ending a pixel short of it), and
-                // [Liam] its left side on column L, the gutter's line.
+                // Outline: one physical pixel, snapped (egui's own 1 pt stroke
+                // is a 2 px blur). [Liam] Its sides are the two pixel columns
+                // in which the list below begins and ends.
                 {
                     let ppp = ui.ctx().pixels_per_point();
                     let (start, end) = (|v: f32| ((v * ppp).round() + 0.5) / ppp, |v: f32| ((v * ppp).round() - 0.5) / ppp);
@@ -4479,7 +4556,6 @@ impl eframe::App for App {
                     let outline = egui::Rect::from_min_max(egui::pos2(end(r.left()), start(r.top())), egui::pos2(start(r.right()), end(r.bottom())));
                     ui.painter().set(fill_slot, egui::Shape::rect_filled(outline.expand(0.5 / ppp), 0.0, p.search_bg));
                     ui.painter().rect_stroke(outline, 0.0, Stroke::new(1.0 / ppp, border), egui::StrokeKind::Middle);
-                    self.search_outline = Some(outline);
                 }
                 // [Liam] A blue bar between pasted paths, pencil thin, as tall
                 // as the caret, in the middle of the widened gap.
@@ -4499,7 +4575,8 @@ impl eframe::App for App {
                     }
                 }
                 self.paint_caret(ui, &out, p.text);
-                // A static blue ">" prompt at the start of the box.
+                // A static blue ">" prompt at the start of the box: a mark, a
+                // little bigger than the text.
                 ui.painter().text(
                     egui::pos2(resp.rect.left() + 7.0, resp.rect.center().y),
                     egui::Align2::LEFT_CENTER,
@@ -4541,9 +4618,8 @@ impl eframe::App for App {
             ui.painter().rect_filled(rows(edge - 2.0, edge), 0.0, p.bg);
             ui.painter().rect_filled(rows(edge, edge + 2.0), 0.0, p.frame_bg);
         }
-        // [Liam] No egui separator above the status bar: it ran across the
-        // waveform's grey pads. The waveform's own bottom line (`wave_frame`)
-        // is the only line there.
+        // No egui separator above the status bar: the waveform's own bottom
+        // line (`wave_frame`) is the only one there.
         egui::Panel::bottom("status")
             .show_separator_line(false)
             .frame(egui::Frame::new().fill(p.frame_bg).inner_margin(egui::Margin::symmetric(0, 3)))
@@ -4555,7 +4631,9 @@ impl eframe::App for App {
         let saved = ui.style().clone();
         let w = &mut ui.style_mut().visuals.widgets;
         (w.noninteractive.bg_stroke, w.hovered.fg_stroke, w.active.fg_stroke) = (Stroke::NONE, Stroke::NONE, Stroke::NONE);
-        let wave = egui::Panel::bottom("wave")
+        // (egui keeps the height by this name. It was "wave" until 2026-12-27:
+        // with the new look everyone's strip is `WAVE_H` high, once.)
+        let wave = egui::Panel::bottom("waveform")
             .resizable(true)
             .show_separator_line(false)
             .default_size(WAVE_H)
@@ -5132,12 +5210,12 @@ mod tests {
             let play = Some(150.0);
             assert_eq!(p.wave_tones(50.0, play, sel), p.wave_outside, "played but outside: grey");
             assert_eq!(p.wave_tones(250.0, play, sel), p.wave_outside, "unplayed, outside: grey");
-            // [Liam] Inside the selection: lighter blue, played or not.
+            // [Liam] Inside the selection: a lighter purple, played or not.
             assert_eq!(p.wave_tones(120.0, play, sel), p.wave_sel, "inside, played: never grey");
             assert_eq!(p.wave_tones(180.0, play, sel), p.wave_sel, "inside, not yet played");
             assert_eq!(p.wave_tones(180.0, None, sel), p.wave_sel, "inside, stopped");
             assert_ne!(p.wave_sel, p.wave_next);
-            // No selection: played grey, not yet played blue.
+            // No selection: played grey, not yet played purple.
             assert_eq!(p.wave_tones(50.0, play, None), p.wave_played);
             assert_eq!(p.wave_tones(250.0, play, None), p.wave_next);
             assert_eq!(p.wave_tones(50.0, None, None), p.wave_next, "stopped: all of it to come");
@@ -5228,7 +5306,7 @@ mod tests {
     #[test]
     fn path_dividers_are_never_text() {
         let q = "\"F:\\ä b\\x.wav\" \"F:\\c.wav\"  \"F:\\d.wav\"";
-        let (job, idx) = search_job(q, FontId::proportional(13.5));
+        let (job, idx) = search_job(q, FontId::proportional(SEARCH_FONT));
         assert_eq!(job.text, q, "the box holds the query and nothing else");
         assert_eq!(idx.len(), 2);
         for (from, to) in idx {
@@ -5236,7 +5314,7 @@ mod tests {
             assert_eq!(q.chars().nth(to), Some('"'));
             assert!(q.chars().skip(from).take(to - from).all(char::is_whitespace) && to > from);
         }
-        let (job, idx) = search_job("kick snare", FontId::proportional(13.5));
+        let (job, idx) = search_job("kick snare", FontId::proportional(SEARCH_FONT));
         assert_eq!((job.text.as_str(), job.sections.len(), idx.len()), ("kick snare", 1, 0));
     }
 
@@ -5304,12 +5382,14 @@ mod app_tests {
 
     pub(super) struct Rig {
         pub app: App,
-        ctx: egui::Context,
+        pub ctx: egui::Context,
         frame: eframe::Frame,
         pub dir: PathBuf,
         /// When eframe would next wake a minimised window.
         due: Arc<parking_lot::Mutex<Option<Instant>>>,
         pub focused: bool,
+        /// The window's, in points.
+        pub size: Vec2,
     }
 
     impl Rig {
@@ -5339,7 +5419,8 @@ mod app_tests {
             let settings = Settings(ron::to_string(&cfg).unwrap());
             let mut cc = eframe::CreationContext::_new_kittest(ctx.clone());
             cc.storage = Some(&settings);
-            let mut rig = Rig { app: App::new(&cc), ctx, frame: eframe::Frame::_new_kittest(), dir, due, focused: true };
+            let size = Vec2::new(900.0, 600.0);
+            let mut rig = Rig { app: App::new(&cc), ctx, frame: eframe::Frame::_new_kittest(), dir, due, focused: true, size };
             rig.app.player.finish_opening();
             if rig.app.player.device_error.is_some() {
                 eprintln!("no output device; skipping");
@@ -5357,7 +5438,7 @@ mod app_tests {
 
         pub fn draw(&mut self, events: Vec<Event>) -> egui::FullOutput {
             let mut raw = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 600.0))),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
                 events,
                 focused: self.focused,
                 ..Default::default()
@@ -5398,7 +5479,7 @@ mod app_tests {
 
         /// Where fraction `x` of the waveform strip is on screen.
         fn on_wave(&self, x: f32) -> egui::Pos2 {
-            let r = self.app.wave_rect.unwrap().shrink2(Vec2::new(WAVE_PAD, 0.0));
+            let r = self.app.wave_rect.unwrap();
             egui::pos2(egui::lerp(r.x_range(), x), r.center().y)
         }
 
@@ -5605,18 +5686,19 @@ mod app_tests {
     #[test]
     fn nothing_is_cut_without_a_fade() {
         let ctx = egui::Context::default();
-        crate::fonts::install(&ctx);
+        fonts::install(&ctx);
         let text = "Симфония №5.mp3";
-        for w in 60..260 {
+        let fonts = [fonts::font(fonts::NAMES, NAME_FONT), FontId::proportional(SUB_FONT)];
+        for (w, font) in (60..260).flat_map(|w| fonts.clone().map(|font| (w, font))) {
             let cell = egui::Rect::from_min_size(egui::pos2(8.0, 8.0), Vec2::new(w as f32 * 0.5, ROW_H));
             let mut fits = false;
             let out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                fits = ui.painter().layout_no_wrap(text.into(), FontId::proportional(13.0), Color32::WHITE).size().x <= cell.width();
-                let job = LayoutJob::single_section(text.into(), TextFormat { font_id: FontId::proportional(13.0), ..Default::default() });
+                fits = ui.painter().layout_no_wrap(text.into(), font.clone(), Color32::WHITE).size().x <= cell.width();
+                let job = LayoutJob::single_section(text.into(), TextFormat { font_id: font.clone(), ..Default::default() });
                 ui.scope_builder(egui::UiBuilder::new().max_rect(cell), |ui| cell_text(ui, job, 0.0, false, Color32::BLACK, false, None));
             });
             let faded = out.shapes.iter().any(|s| matches!(s.shape, egui::Shape::Mesh(_)));
-            assert_eq!(faded, !fits, "in {} points", cell.width());
+            assert_eq!(faded, !fits, "{font:?} in {} points", cell.width());
         }
     }
 
@@ -5684,7 +5766,7 @@ mod app_tests {
         for _ in 0..4 {
             let ctx = egui::Context::default();
             let t = Instant::now();
-            crate::fonts::install(&ctx);
+            fonts::install(&ctx);
             let fonts = t.elapsed();
             let t = Instant::now();
             let player = Player::new(Arc::new(|| ()), None);
@@ -5851,13 +5933,13 @@ mod app_tests {
         }
     }
 
-    fn press(key: Key, modifiers: Modifiers) -> Event {
+    pub fn press(key: Key, modifiers: Modifiers) -> Event {
         Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
     }
 
     const CTRL: Modifiers = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
 
-    fn button(pos: egui::Pos2, button: egui::PointerButton, pressed: bool) -> Event {
+    pub fn button(pos: egui::Pos2, button: egui::PointerButton, pressed: bool) -> Event {
         Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }
     }
 
@@ -6241,10 +6323,14 @@ mod app_tests {
     fn only_the_left_button_drags_a_file_out() {
         let Some(mut r) = Rig::new("rdrag", &[0.1; 5], |c| c.autoplay = false) else { return };
         r.app.cfg.sort = SortKey::Name; // in the playlist's order it moves the row
-        let a = r.app.list_rect.unwrap().left_top() + Vec2::new(60.0, ROW_H * 2.5);
         let ctx = egui::Context::default();
-        crate::fonts::install(&ctx);
+        fonts::install(&ctx);
         let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(900.0, 600.0)));
+        // The list alone stands higher up.
+        for _ in 0..2 {
+            let _ = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| r.app.table(ui));
+        }
+        let a = r.app.list_rect.unwrap().left_top() + Vec2::new(60.0, ROW_H * 2.5);
         for (with, drags) in [(egui::PointerButton::Secondary, false), (egui::PointerButton::Middle, false), (egui::PointerButton::Primary, true)] {
             let far = a + Vec2::new(24.0, 0.0);
             for e in [Event::PointerMoved(a), Event::PointerMoved(a), button(a, with, true), Event::PointerMoved(far), button(far, with, false)] {
@@ -6463,16 +6549,19 @@ mod app_tests {
         // A double-click on a divider: whatever egui_extras makes of it, the
         // column stays wide enough.
         let folder = r.app.entry_path(0).unwrap().parent().unwrap().to_string_lossy().into_owned();
-        let text = |ctx: &egui::Context, t: &str, size| ctx.fonts_mut(|f| f.layout_no_wrap(t.into(), FontId::proportional(size), Color32::WHITE).size().x);
+        let text = |ctx: &egui::Context, t: &str, font: &FontId| ctx.fonts_mut(|f| f.layout_no_wrap(t.into(), font.clone(), Color32::WHITE).size().x);
+        let (name, sub) = (fonts::font(fonts::NAMES, NAME_FONT), FontId::proportional(SUB_FONT));
         let pos = egui::pos2(r.app.header_rects[1].right(), r.app.list_rect.unwrap().top() + 30.0);
         r.frame(vec![Event::PointerMoved(pos)]);
         for pressed in [true, false, true, false] {
             r.frame(vec![button(pos, egui::PointerButton::Primary, pressed)]);
         }
         (0..3).for_each(|_| r.frame(vec![]));
-        assert!(r.app.header_rects[1].width() > text(&r.ctx, &folder, SUB_FONT) + CELL_PAD);
-        // Fitted: as wide as the longest cell, or the heading.
-        for (cells, longest) in [(["short", "a much longer name than that.wav"], "a much longer name than that.wav"), (["", "1"], "Length")] {
+        assert!(r.app.header_rects[1].width() > text(&r.ctx, &folder, &sub) + CELL_PAD);
+        // Fitted: as wide as the longest cell, or the heading, each in its
+        // own font.
+        let long = "a much longer name than that.wav";
+        for (cells, longest, font) in [(["short", long], long, &name), (["", "1"], "Date Modified", &sub)] {
             let mut widths = Vec::new();
             for fit in [false, true, false, false] {
                 let app = &mut r.app;
@@ -6482,18 +6571,18 @@ mod app_tests {
                     let table = table.resizable(true).header(HEAD_H, |mut h| {
                         h.col(|ui| {
                             widths.push(ui.max_rect().width());
-                            app.header_cell(ui, "Length", None, false, NAME_PAD);
+                            app.header_cell(ui, "Date Modified", None, false, NAME_PAD);
                         });
                     });
                     table.body(|mut b| {
                         for t in cells {
-                            let job = LayoutJob::simple_singleline(t.into(), FontId::proportional(13.0), Color32::WHITE);
+                            let job = LayoutJob::simple_singleline(t.into(), name.clone(), Color32::WHITE);
                             b.row(ROW_H, |mut row| _ = row.col(|ui| cell_text(ui, job, NAME_PAD, false, Color32::BLACK, false, None)));
                         }
                     });
                 });
             }
-            let need = text(&r.ctx, longest, 13.0) + NAME_PAD;
+            let need = text(&r.ctx, longest, font) + NAME_PAD;
             assert_eq!(widths[0], 200.0);
             assert!(widths[3] >= need && widths[3] < need + 10.0, "{longest}: {widths:?}, needs {need}");
         }

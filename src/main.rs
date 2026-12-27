@@ -3,6 +3,7 @@
 mod advert;
 mod app;
 mod config_backup;
+mod faces;
 mod fonts;
 mod spectrum;
 

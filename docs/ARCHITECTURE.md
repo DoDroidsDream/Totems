@@ -43,6 +43,8 @@ switches the feature on as a dev-dependency only, so the shipped build never has
 | `core/src/spectrum.rs` | Spectrum analyser without its drawing: the FFT, the curve's motion, the callouts, when it listens. The desktop and the phone draw from it |
 | `src/spectrum.rs` | Spectrum analyser (View › Spectrum, off by default): the drawing |
 | `src/config_backup.rs` | The safety copy of the settings: written at every save that changed something, read at start-up when eframe's own file can't be |
+| `src/fonts.rs` | Which face draws what, and what stands in for a character it lacks: sized and moved to stand on the same line; the three CJK fonts are read only when a character needs one |
+| `src/faces.rs` | The two faces that are built in (Grenze Gotisch, Jacquard 12), from `ios/TotemsProof/Fonts`: one copy for both apps, one place for the path. Their licence texts are in `licenses/` and go with every copy that is handed on |
 | `src/app.rs` | egui UI: search box, table, waveform, status bar, keyboard, drag-out |
 
 ### Where things live in `src/app.rs`
@@ -55,7 +57,7 @@ numbers go stale.
 | Job | Search for |
 |---|---|
 | Saved settings, bookmarks | `struct Config`, `struct Bookmark`, `fn load_config`, `fn readable_config`; the safety copy is `src/config_backup.rs` |
-| Colours, fonts, spacing | `struct Palette`, `fn apply_style` |
+| Colours, sizes, spacing | `struct Palette`, `fn apply_style`, `fn menu_style`, the `_FONT` constants; the faces are `src/fonts.rs` |
 | Search: send a query, take in results, keep the selection | `struct SearchReq`, `fn spawn_searcher`, `fn pump_search`, `fn reselect` |
 | Row selection and copying paths | `fn select`, `fn set_current`, `fn toggle_row`, `fn extend_to`, `fn copy_selection`, `fn select_all` |
 | What plays, and when | `fn play_selected`, `fn play_selected_or_range`, `fn autoplay_next`, `struct ClickPlay` |
@@ -64,7 +66,7 @@ numbers go stale.
 | Menu bar, output device menu | `fn menu`, `fn output_menu` |
 | File › Phone Sync…, and the server's life in the app | not in `app.rs`: `src/app/sync_ui.rs` (`fn sync_window`, `fn pump_sync`; the playlist tick rows and the wording of counts are `export_ui.rs`'s); announcing the PC on the network is `src/advert.rs` |
 | File › Export for Phone… | not in `app.rs`: `src/app/export_ui.rs` (a child module, so it uses `folder_entry_row`, `tick_square`, `Notice`) |
-| Results list: headings, rows, clicks, scrolling | `fn header_cell`, `fn table`, `fn name_job`, `fn list_top_row`, `fn bar_handle`, `struct ScrollIntent` |
+| Results list: headings, rows, clicks, scrolling | `fn header_cell`, `fn table`, `fn name_job`, `struct NameFonts`, `fn on_line` (a row's text on one baseline), `fn list_top_row`, `fn bar_handle`, `struct ScrollIntent` |
 | Waveform strip, time selection, scrub, wheel zoom | `fn waveform`, `fn wave_frame`, `fn selection_for`, `fn consume_seek`, `struct WaveView` (wheel events are taken in `raw_input_hook`, as the list's are); the drawing (peaks, the loudness in them, the play mark) is `src/app/wave_ui.rs`, the scrub's seeks and level `src/app/scrub.rs`, applied in `fn level` (as on the phone: the press seeks at once at full level, then one seek per 120 ms, 12 dB down, and the level comes back over 0.25 s) |
 | Rows dragged into another order or out of the window, the places in the gutter | `src/app/reorder.rs` (`fn carry_rows`, `fn put_down`, `fn places`) |
 | Album artwork above the waveform | `src/app/art_ui.rs` |
@@ -76,7 +78,7 @@ numbers go stale.
 | Drag a file out, show in Explorer | `enum DragOut`, `fn start_os_drag`, `fn reveal_in_explorer` |
 | Number, size, date, time text | `fn fmt_size`, `fn fmt_date`, `fn fmt_len`, `fn fmt_time` |
 | Playback going on with no frame drawn (minimised) | `fn logic`, `fn next_look` |
-| Tests | `mod tests`; `mod app_tests`, at the end of the file, runs the whole app without a window |
+| Tests | `mod tests`; `mod app_tests`, at the end of the file, runs the whole app without a window; what it looks like (baselines, sizes, colours, edges) is `src/app/look_tests.rs` |
 
 ## iPhone proof (`ios/`)
 
@@ -1305,8 +1307,8 @@ What must stay true:
 - **Home networks only:** a peer whose address is not private, link-local or loopback is not
   answered. The token is kept as it is in the settings: whoever can read those can read the
   sounds.
-- **Both sides prove that they hold the token, and neither sends it** (2026-12-27, the PC's half;
-  the phone's follows). Any machine on the network can answer in the PC's place: at its last
+- **Both sides prove that they hold the token, and neither sends it** (2026-12-27, the PC's half
+  and the phone's). Any machine on the network can answer in the PC's place: at its last
   address while the PC is off, or under its id, which is announced. It was sent the token by
   every phone that asked it, and a tap on Sync then did to the phone's synced files whatever
   that machine said. Now it can prove nothing, so the phone takes nothing from it, and what it
@@ -1565,7 +1567,7 @@ Measured on 4 cores in Linux CI; Windows desktops are typically faster. Rows mar
 | Open of a file with a cover inside (a 6.5 MB JPEG) | as without one: FLAC 0.14–0.20 ms, MP3 0.08–0.12, M4A 0.32 (with the cover read, as before 2026-12-26: 3.6–4.3, 4.6–6.1 and 3.0–4.2 ms, and 6.6 MB held while the file is open). `decode::artwork` gives that cover in 1.7–3.1 ms, and says there is none in 0.12–0.19 ms. Ryzen 9 5950X, files in the temp folder, 2026-12-26 | `cargo test --release bench_cover -- --ignored --nocapture` (needs ffmpeg) |
 | Keypress to sound | 1 device buffer (~10 ms); never a gap after a switch, rendered in real time | `switching_is_click_free_and_immediate`, `a_switch_never_starves_the_new_sound`, `rapid_switching_never_clicks` |
 | Seek to first audio, warm | WAV 0.01 ms, FLAC 0.07–0.12 ms, MP3 median 0.34 ms (0.05 with symphonia's own lead-in, too short to be right), 95 % below 0.9 ms; WebM / MKA 0.3–5 ms; one-hour files: MP3 0.3–4.5 ms, with no Xing header up to 7.6 ms, ADPCM up to 38 ms | `TOTEMS_AUDIO_LIST=files.txt cargo test --release bench_seek -- --ignored --nocapture` (also checks the samples) |
-| Zoomed waveform, long files, up to ≈ 35 times | no close-up needed (was 28–326 ms of decoding for each new view); the UI's share of a frame is the same at 2.5 times and up to 20 µs more at 5. With the loudness drawn too (2026-12-27): a whole frame of a one-row list 75–87 µs before, 90–122 after | `cargo test --release bench_zoomed_frame -- --ignored --nocapture` |
+| Zoomed waveform, long files, up to ≈ 35 times | no close-up needed (was 28–326 ms of decoding for each new view); the UI's share of a frame is the same at 2.5 times and up to 20 µs more at 5. With the loudness drawn too (2026-12-27): a whole frame of a one-row list 75–87 µs before, 90–122 after. The new look (same day; 24 px more waveform, and the heading): 3–6 µs more, 90–125 | `cargo test --release bench_zoomed_frame -- --ignored --nocapture` |
 | Waveform close-up, 1,900 columns | background; 25 s WAV 0.1–2.5 ms; 13 min 24-bit FLAC 28–31 ms at 20 times and 0.9–1.0 ms at 1,000; one-hour MP3 37–39 and 3.2–3.3 ms (both: only from ≈ 35 times on, or before the overview is read) | `TOTEMS_WAVE=file cargo test --release bench_wave_close_up -- --ignored --nocapture` |
 | Waveform, 10 min 48 kHz stereo | ≈ decode time (WAV 120 ms, FLAC 250 ms; was 235 / 361 ms); 13 min 24-bit FLAC 559–564 ms with the finer peaks, 566–570 without; one-hour MP3 688–697 and 685–731. With the loudness of each block (`Want::power`, both apps): one more pass over each packet, 7–11 ms for these 57.6 million samples (0.12–0.19 ns a sample, the same as the min/max pass: 7.5–12 ms), measured alone on 2026-12-26. Whole file that night on a quiet machine, least of five: WAV 101.8 ms, 110.1 with the loudness, 105.1 with the loudness and without the finer peaks (512 KB less for this file); FLAC 240.3, 251.5 and 245.6 | `TOTEMS_WAVE=file cargo test --release bench_waveform -- --ignored --nocapture` |
 | Album artwork, one cover, off the UI thread | 600 px 4.4 ms, 1,400 px 18–19, 3,000 px 79–82 (JPEG and PNG alike); the same cover in the next file 0.1–1.3 ms, 6 for a 16 MB PNG. 2026-12-27 | `cargo test --release bench_artwork -- --ignored --nocapture` |
@@ -1573,8 +1575,8 @@ Measured on 4 cores in Linux CI; Windows desktops are typically faster. Rows mar
 | Resampler setup per Load | ≤ 1 µs (cached kernel; cold 44.1→48 kHz build 0.36 ms, was 1.1 ms on every Load) | `cargo test --release bench_resampler_new -- --ignored --nocapture` |
 | Audio callback, 480-frame stereo buffer | ≈ 0.06 µs at 0 dB, ≈ 1 µs with volume or soft clip (was 4.8–6.4 µs); the spectrum analyser's tap adds ≈ 0.2 µs in stereo and up to 1.4 µs with 8 channels while it's on, nothing measurable off | `cargo test --release bench_render -- --ignored --nocapture` |
 | Spectrum analyser, while it's on | analysis ≈ 19 µs a frame at 48 kHz, 35 at 96, 66 at 192; with the drawing ≈ 48 µs a frame with 150 points on the curve (43 with 120, before 2026-12-24; 17 without new audio), on the UI thread. The analysis and the motion moved to the core on 2026-12-26 with these numbers unchanged (19, 35 and 67 µs; 47 with the drawing) and every shape of 2,700 frames the same; one `Spectrum::step` without any drawing, which is what a phone pays, ≈ 21 µs. Switching it on ≈ 3 ms, once (mostly reading the Japanese font). The app then draws 75–80 frames a second while playing: ≈ 5–7 % of a core for a long file, against ≈ 1 % with it off. ≈ 15 MB (font and ring) stays held after it is switched off. Ryzen 9 5950X, Windows, 2026-12-23 | `cargo test --release bench_spectrum -- --ignored --nocapture` |
-| A whole UI frame, 79k results | 48 rows (1920×1080): ≈ 0.35 ms of UI (was 0.51), 0.5 ms while scrolling (was 0.68), plus 0.12 ms of tessellation; 91 rows (2160×1900): ≈ 0.6 ms (was 0.89). 32-core Windows desktop, 2026-12-24; a busy PC takes up to twice as long. With the loudness drawn, names that fade and places in the gutter (2026-12-27, same PC, before / after): 48 rows 0.35 / 0.38 ms, scrolling 0.52 / 0.56; 91 rows 0.61 / 0.61 and 0.76 / 0.78; with every path cut short (`TOTEMS_CUT=1`) 0.37 / 0.40 and 0.61 / 0.66 | `cargo test --release bench_frame -- --ignored --nocapture` |
-| Start-up on the UI thread, before the first frame | `App::new` ≈ 2–3 ms (was 24–33 ms: it waited for the output device to open), then ≈ 1–2 ms for each of the first two frames; the window itself isn't in it | `cargo test --release bench_startup -- --ignored --nocapture` |
+| A whole UI frame, 79k results | 48 rows (1920×1080): ≈ 0.35 ms of UI (was 0.51), 0.5 ms while scrolling (was 0.68), plus 0.12 ms of tessellation; 91 rows (2160×1900): ≈ 0.6 ms (was 0.89). 32-core Windows desktop, 2026-12-24; a busy PC takes up to twice as long. With the loudness drawn, names that fade and places in the gutter (2026-12-27, same PC, before / after): 48 rows 0.35 / 0.38 ms, scrolling 0.52 / 0.56; 91 rows 0.61 / 0.61 and 0.76 / 0.78; with every path cut short (`TOTEMS_CUT=1`) 0.37 / 0.40 and 0.61 / 0.66. The new look (same day, same windows, so 46 and 89 rows): 0.37 / 0.37 ms, scrolling 0.53 / 0.54; 0.60 / 0.61 and 0.78 / 0.77; cut short 0.40 / 0.41 and 0.65 / 0.67; tessellation 0.12 / 0.12 and 0.21 / 0.20 | `cargo test --release bench_frame -- --ignored --nocapture` |
+| Start-up on the UI thread, before the first frame | `App::new` ≈ 2–3 ms (was 24–33 ms: it waited for the output device to open), then ≈ 1–2 ms for each of the first two frames (since the new look's two faces, 2026-12-27: 1.7 and 1.2 ms, were 1.1 and 0.7); the window itself isn't in it | `cargo test --release bench_startup -- --ignored --nocapture` |
 | Region export (warm) | ≤ 3 ms for SFX-length ranges | `TOTEMS_AUDIO_DIR=… TOTEMS_OUT=… cargo test --release export_dir -- --ignored --nocapture` |
 | Search while a scan runs, 2.3M files | median 1.5–9 ms, worst 15 ms (was 4.3–6.7 s on the shared pool) | `TOTEMS_SCAN='C:\;F:\' cargo test --release bench_search_during_scan -- --ignored --nocapture` |
 | Idle CPU | ~0 (UI is reactive), also with the spectrum analyser on | |
@@ -1591,5 +1593,6 @@ cargo build --release --target x86_64-pc-windows-gnu
 ```
 
 The engine tests drive the decoder thread and the `Renderer` directly, with no sound card.
-GUI checks: on Windows, run the app (`cargo run --release`). On Linux, run under Xvfb with a
-window manager (openbox) and a PulseAudio null sink.
+GUI checks: on Windows, build the preview and drive it (`CLAUDE.md`, "Environment notes"), never a
+copy on the user's own folders. On Linux, run under Xvfb with a window manager (openbox) and a
+PulseAudio null sink.
