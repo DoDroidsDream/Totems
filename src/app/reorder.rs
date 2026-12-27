@@ -351,20 +351,28 @@ impl App {
             if playing.is_some_and(|at| (at - y).abs() < ROW_H * 0.5) {
                 continue;
             }
-            let text = place.to_string();
-            // Smaller at three digits, to fit. Four could not be read.
-            let size = (GUTTER_ROOM / (DIGIT * text.len() as f32)).min(NUMBER_FONT);
+            let text = place_text(*place);
+            // Smaller where three are too wide, to fit. Four could not be read.
             if text.len() <= 3 {
-                let text = painter.layout_no_wrap(text, FontId::proportional(size), p.dim);
+                let lay = |size: f32| painter.layout_no_wrap(text.clone(), FontId::proportional(size), p.dim);
+                let mut text = lay(NUMBER_FONT);
+                if text.size().x > GUTTER_ROOM {
+                    text = lay(NUMBER_FONT * GUTTER_ROOM / text.size().x);
+                }
                 painter.galley(egui::pos2(gutter.center() - text.size().x * 0.5, beside_line(ui, y, &text)), text, p.dim);
             }
         }
     }
 }
 
-/// How wide a place in the gutter may be, and a digit for its font's size.
+/// How wide a place in the gutter may be.
 const GUTTER_ROOM: f32 = 11.0;
-const DIGIT: f32 = 0.54;
+
+/// [Liam 2026-12-27: "I want hexadecimal"] A row's place as the gutter shows
+/// it: 1 to 9, A to F, 10. Only there: counts of files stay decimal.
+pub(super) fn place_text(place: u32) -> String {
+    format!("{place:X}")
+}
 
 #[cfg(test)]
 mod tests {

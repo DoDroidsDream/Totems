@@ -30,7 +30,7 @@ headings. It does two things, search and playback, and is built to be as fast as
   **Delete** takes the selected rows out of the playlist (never off the disk; **Ctrl+Z** puts
   them back) and
   **Alt+↑ ↓** moves it, as does dragging it (several selected rows move together). Each row
-  shows its place in the playlist; **#** above them goes back to the playlist's order after a
+  shows its place in the playlist, in hexadecimal (… 9, A … F, 10); **#** above them goes back to the playlist's order after a
   heading was clicked. Each playlist is a `.m3u8` (one path per line, so REAPER, VLC and
   foobar2000 open it) in `%APPDATA%\Totems\Playlists`; **File › Playlists…** moves the folder
   (to a synced drive, say) and lists them. **File › Export for Phone…** copies the ticked

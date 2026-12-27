@@ -113,7 +113,7 @@ fn the_status_bar_stands_on_one_line() {
     }
 }
 
-/// [Liam 2026-12-27] 5 pixels above "Totems", and 5 below.
+/// [Liam 2026-12-27] 6 pixels above "Totems", and 6 below (5 at first).
 #[test]
 fn the_heading_stands_between_the_menu_and_the_box() {
     let Some(mut r) = Rig::new("look-heading", &[0.1], |_| ()) else { return };
@@ -122,12 +122,37 @@ fn the_heading_stands_between_the_menu_and_the_box() {
         let texts = texts(&mut r);
         let find = |s: &str| texts.iter().find(|t| text_of(t) == s).unwrap().visual_bounding_rect();
         let (ink, menu, box_) = (find(APP_NAME), find("File"), find(">"));
-        // The panel's top is 21 points down, the box's 46.
+        // The panel's top is 21 points down, the box's 48.
         let above = ink.top() - 21.0;
-        let below = 46.0 - ink.bottom();
-        assert!((4.0..=7.0).contains(&above) && (3.0..=6.0).contains(&below), "at {ppp}: {above} above, {below} below ({menu:?}, {box_:?})");
+        let below = 48.0 - ink.bottom();
+        assert!((5.0..=8.0).contains(&above) && (4.0..=7.0).contains(&below), "at {ppp}: {above} above, {below} below ({menu:?}, {box_:?})");
         assert!((ink.left() - GUTTER).abs() <= 1.0, "{ink:?}");
     }
+}
+
+/// [Liam 2026-12-27] The ">" stands over the N of "Name", and is as far from
+/// the box's left line as the text is from it.
+#[test]
+fn the_prompt_stands_over_the_name_heading() {
+    let Some(mut r) = Rig::new("look-prompt", &[0.1], |_| ()) else { return };
+    r.app.query = "N".into();
+    for ppp in SCALES {
+        scale(&mut r, ppp);
+        let texts = texts(&mut r);
+        let find = |s: &str| texts.iter().find(|t| text_of(t) == s).unwrap_or_else(|| panic!("no {s}")).visual_bounding_rect();
+        let (prompt, name, typed) = (find(">"), find("Name"), find("N"));
+        let line = r.ctx.read_response(egui::Id::unique("search")).expect("the box").rect.left() + 1.0;
+        let (px, before, after) = (1.0 / ppp, prompt.left() - line, typed.left() - prompt.right());
+        assert!((prompt.left() - name.left()).abs() <= px, "at {ppp}: {prompt:?} over {name:?}");
+        assert!((before - after).abs() <= 0.5 + px, "at {ppp}: {before} before, {after} after");
+    }
+}
+
+/// [Liam 2026-12-27] A playlist's places are in hexadecimal.
+#[test]
+fn places_are_hexadecimal() {
+    let seen: Vec<_> = [1, 9, 10, 15, 16, 31, 255, 256, 4095].map(super::reorder::place_text).into();
+    assert_eq!(seen, ["1", "9", "A", "F", "10", "1F", "FF", "100", "FFF"]);
 }
 
 /// What was found is heavier, not another colour. Greek isn't in Grenze

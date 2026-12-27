@@ -55,6 +55,8 @@ const SUB_FONT: f32 = 11.0;
 const MENU_FONT: f32 = 11.0;
 /// The status bar.
 const STATUS_FONT: f32 = 10.0;
+/// The ">" in the search box: a mark, a little bigger than the text.
+const PROMPT_FONT: f32 = 13.5;
 /// A playlist's row numbers, in the gutter left of the list.
 const NUMBER_FONT: f32 = 7.0;
 
@@ -77,16 +79,20 @@ fn menu_style(style: &mut egui::Style) {
     for text in [egui::TextStyle::Button, egui::TextStyle::Body] {
         style.text_styles.insert(text, light_font());
     }
+    // [Liam 2026-12-27] Tick boxes and radio buttons beside 11 px text: 12 px
+    // (egui: 14, "slightly too big").
+    style.spacing.icon_width = 12.0;
+    style.spacing.icon_width_inner = 7.0;
 }
 
 /// "Totems", over the search box: by its ink, as far under the menu bar as
-/// over the box. The font's own line is far higher.
+/// over the box: 6 px [Liam 2026-12-27, after 5]. The font's own line is far higher.
 fn heading(ui: &mut egui::Ui, color: Color32) {
     let ppp = ui.ctx().pixels_per_point();
     let text = ui.painter().layout_no_wrap(APP_NAME.into(), fonts::font(fonts::HEADING, HEADING_FONT), color);
     let ink = text.mesh_bounds;
-    let (slot, _) = ui.allocate_exact_size(Vec2::new(ink.width(), 2.0 + ink.height() + 5.0), Sense::hover());
-    let at = slot.left_top() + Vec2::new(0.0, 2.0) - ink.min.to_vec2();
+    let (slot, _) = ui.allocate_exact_size(Vec2::new(ink.width(), 3.0 + ink.height() + 6.0), Sense::hover());
+    let at = slot.left_top() + Vec2::new(0.0, 3.0) - ink.min.to_vec2();
     ui.painter().galley(egui::pos2((at.x * ppp).round() / ppp, (at.y * ppp).round() / ppp), text, color);
 }
 
@@ -976,6 +982,8 @@ struct Palette {
     crown: Color32,
     crown_edge: Color32,
     playhead: Color32,
+    /// [Liam 2026-12-27] The play mark on top of the playhead: red.
+    playhead_mark: Color32,
     /// The pencil-thin lines: above and below the headings, between the
     /// columns, round the search box, above and below the waveform.
     header_border: Color32,
@@ -1033,6 +1041,7 @@ const LIGHT: Palette = Palette {
     crown_edge: Color32::from_rgb(0x6D, 0x6D, 0x6D),
     // White would vanish on the light theme's white strip.
     playhead: Color32::from_rgb(0x1E, 0x1E, 0x1E),
+    playhead_mark: Color32::from_rgb(0xC4, 0x2B, 0x1C),
     header_border: Color32::from_rgb(0xA0, 0xA0, 0xA0),
     scroll_track: Color32::from_rgb(0xF0, 0xF0, 0xF0),
     scroll_handle: Color32::from_rgb(0xC2, 0xC2, 0xC2),
@@ -1065,6 +1074,7 @@ const DARK: Palette = Palette {
     crown: Color32::WHITE,
     crown_edge: Color32::TRANSPARENT,
     playhead: Color32::WHITE,
+    playhead_mark: Color32::from_rgb(0xE0, 0x48, 0x3C),
     header_border: Color32::BLACK,
     scroll_track: Color32::from_rgb(0x1B, 0x1B, 0x1B),
     scroll_handle: Color32::from_rgb(0x9E, 0x9E, 0x9E),
@@ -1159,6 +1169,8 @@ pub struct App {
     list_wheel_rows: i32,
     /// Heading cells of this frame, for their outlines.
     header_rects: Vec<egui::Rect>,
+    /// Where the text of the "Name" heading starts: the ">" stands over it.
+    name_head_x: Option<f32>,
     /// The row the pointer is on, as the table lights it in the next frame.
     lit_row: Option<usize>,
     /// Where the list's scroll handle was grabbed (y within the handle).
@@ -1358,6 +1370,7 @@ impl App {
             list_wheel_acc: 0.0,
             list_wheel_rows: 0,
             header_rects: Vec::new(),
+            name_head_x: None,
             lit_row: None,
             bar_grab: None,
             caret_key: None,
@@ -2551,6 +2564,9 @@ impl App {
                 )
             }
         };
+        if key == Some(SortKey::Name) {
+            self.name_head_x = Some(resp.rect.left());
+        }
         let full = ui.interact(ui.max_rect(), ui.scope_id().with(title), Sense::click());
         let gap = ui.spacing().item_spacing.x * 0.5;
         self.header_rects.push(ui.max_rect().expand2(Vec2::new(gap, 0.0)));
@@ -4544,6 +4560,14 @@ impl eframe::App for App {
                     gaps = at;
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
+                // [Liam 2026-12-27] The ">" stands over the N of "Name", and
+                // the text starts as far right of it as the box's left line
+                // is left of it. (By their ink: both letters have a bearing.)
+                let ink = |text: &str, font: FontId| ui.painter().layout_no_wrap(text.into(), font, p.header_text).mesh_bounds;
+                let (prompt_ink, box_left) = (ink(">", FontId::proportional(PROMPT_FONT)), ui.available_rect_before_wrap().left());
+                let prompt_left = self.name_head_x.map_or(box_left + 5.0, |x| x + ink("N", FontId::proportional(SUB_FONT)).left());
+                let prompt_gap = (prompt_left - box_left - 1.0).max(0.0);
+                let text_left = (prompt_gap + prompt_ink.width() + prompt_gap).round().clamp(0.0, 100.0) as i8;
                 let out = egui::TextEdit::singleline(&mut self.query)
                         .id(search_id)
                         .layouter(&mut layouter)
@@ -4558,7 +4582,7 @@ impl eframe::App for App {
                                 .stroke(Stroke::new(1.0, Color32::TRANSPARENT))
                                 .fill(Color32::TRANSPARENT)
                                 // Left room for the ">" prompt.
-                                .inner_margin(egui::Margin { left: 20, right: 6, top: 3, bottom: 3 }),
+                                .inner_margin(egui::Margin { left: text_left, right: 6, top: 3, bottom: 3 }),
                         )
                     .show(ui);
                 let resp = out.response.response.clone();
@@ -4594,10 +4618,10 @@ impl eframe::App for App {
                 // A static blue ">" prompt at the start of the box: a mark, a
                 // little bigger than the text.
                 ui.painter().text(
-                    egui::pos2(resp.rect.left() + 7.0, resp.rect.center().y),
+                    egui::pos2(prompt_left - prompt_ink.left(), resp.rect.center().y),
                     egui::Align2::LEFT_CENTER,
                     ">",
-                    FontId::proportional(13.5),
+                    FontId::proportional(PROMPT_FONT),
                     p.header_text,
                 );
                 if resp.clicked() || resp.gained_focus() {
@@ -6226,7 +6250,7 @@ mod app_tests {
         (0..2).for_each(|_| r.frame(vec![]));
         let rect = r.ctx.read_response(egui::Id::unique("volume-clicks")).expect("the fader").rect;
         let at = egui::pos2(rect.right() - 12.0, rect.center().y);
-        let mut click = |r: &mut Rig, button| {
+        let click = |r: &mut Rig, button| {
             r.frame(vec![Event::PointerMoved(at)]);
             for pressed in [true, false] {
                 r.frame(vec![Event::PointerButton { pos: at, button, pressed, modifiers: Modifiers::NONE }]);

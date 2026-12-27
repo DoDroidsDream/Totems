@@ -158,7 +158,8 @@ Two themes with the same token names. Dark is the default look Liam reviews in.
 | `wave_sel` | `#7D63D6`, `#D3C4FF` | `#A992EA`, `#9374E6` | **[Liam]** Inside a selection: a lighter purple, played or not |
 | `wave_outside` | `#2D3034`, `#464B51` | `#E4E7EA`, `#CBD0D6` | Outside a selection (greyed) |
 | `wave_out` | `#3A3E43` | `#D6DADF` | Under the spectrum analyser's curve |
-| `playhead` | `#FFFFFF` | `#1E1E1E` | Playhead line and its play mark (white would vanish on the light strip); the spectrum analyser's curve and note names |
+| `playhead` | `#FFFFFF` | `#1E1E1E` | Playhead line (white would vanish on the light strip); the spectrum analyser's curve and note names |
+| `playhead_mark` | `#E0483C` | `#C42B1C` | [Liam 2026-12-27] The play mark on top of the playhead: red (white at first, "need a different colour") |
 | `crown` / `crown_edge` | white / none | white / `#6D6D6D` | Selection edge triangles |
 | `BOOST` | `#D87A00` | `#D87A00` | Volume label while above 0 dB, in a pencil-thin `header_border` box (2.7:1 on the light status bar; the box is what makes it read) |
 | error (literal) | `#C42B1C` | `#C42B1C` | Error notices (Windows' own error red) |
@@ -279,8 +280,8 @@ one-pixel black line:
   column, so heading and cell text line up exactly.
 - **Spacing:** item spacing 6×0, interact height 18. Tight on purpose.
 - **Margins, all in px.** Menu bar 2×1. Menus and pop-outs 3×2. Buttons 4×1. Secondary entry
-  boxes 4×1. Search panel L12 (= gutter) R12 (= scroll bar width) T3 B4; search box L20 R6 T3 B3. "Totems":
-  5 px from its ink to the menu bar, 5 to the search box. Dialog windows L6 R8 T6 B6. Status bar 0×3. If you need a
+  boxes 4×1. Search panel L12 (= gutter) R12 (= scroll bar width) T3 B4; search box R6 T3 B3, its left set by the `>` (§6). "Totems":
+  6 px from its ink to the menu bar, 6 to the search box [Liam 2026-12-27, after 5]. Dialog windows L6 R8 T6 B6. Status bar 0×3. If you need a
   number that isn't here, start from the smallest one that still keeps text off the border.
 - **Sort chevron:** a 1 px `dim` line chevron (8×3 px) centred on the top edge of the active
   heading, like Explorer. Clicking a heading sorts by it; clicking again reverses. Name and Path
@@ -298,7 +299,7 @@ There are two kinds. Both follow the same rules. Only the size and fill differ.
 | | Main search box | Secondary entry (Folders "…" box, any dialog field) |
 |---|---|---|
 | Text | 12 px Regular | **12 px Regular** |
-| Inner margin | L20 (room for `>`), R6, T3, B3 | **4×1** |
+| Inner margin | left by the `>` (about 14), R6, T3, B3 | **4×1** |
 | Fill | `search_bg`, on the grey (`frame_bg`) search panel | `status_bg`, so it reads as a box against the dialog |
 | Outline, idle | **[Liam]** 1 physical px `header_border` (black), drawn by us, snapped | 1 px `dim` at 60 % |
 | Outline, focused | the same black (the search box holds the caret almost always) | 1 px `sel_border` |
@@ -366,7 +367,7 @@ sharper. It does nothing when clicked.
 ### Search box
 
 Has the caret whenever nothing else needs the keyboard, like a launcher. Blue `>` prompt painted
-7 px in, 13.5 px. Text 12 px, starts 20 px in. **[Liam]** Caret: 1 *physical* pixel wide, 13 px tall,
+13.5 px. **[Liam 2026-12-27]** Its left side stands over the left side of the N of "Name" below it (ink over ink), and the text starts as far right of it as the box's left line is left of it (about 4 px each). Text 12 px. **[Liam]** Caret: 1 *physical* pixel wide, 13 px tall,
 blinks 0.5 s on / 0.5 s off, solid right after any move. egui's own caret is hidden and not
 blinking (§9 trap 2). A pasted full path finds that file. **[Liam]** Several pasted paths get
 a blue bar between them (2026-12-23): `accent`, one physical pixel, as tall as the caret, in a
@@ -387,7 +388,7 @@ last real row sit fully in view.
 - **[Liam 2026-12-26] Text too long for its column fades out** over the last 24 px (`FADE`) into
   whatever its row is drawn on, in place of "…". In a column that ends on the right it is cut at
   its end too: the last digits of a number would read as another number. Hovering shows all of it.
-- **[Liam 2026-12-27] In a playlist** (a `pl:` search) each row's place stands in the gutter, 7 px
+- **[Liam 2026-12-27] In a playlist** (a `pl:` search) each row's place stands in the gutter in hexadecimal ("I want hexadecimal": 1 to 9, A to F, 10; file counts stay decimal), 7 px
   `dim`, smaller at three digits, none at four. The playing row has the ▶ instead. Both are in the
   middle of the row, and as many pixels off its baseline in every row (§9 trap 19). Above them, on
   the headings' line, a `#`: blue while the list is in the playlist's own order, else grey, and a
@@ -475,8 +476,8 @@ one below.
   never greys as it plays; outside `wave_outside`. Its ground is a faint blue (it is on, §3.3), and
   its edges get small white downward triangles ("crowns"). The label
   (`0:01.200 – 0:02.500   (1.300 s)`, 11 px) sits top left, 12 px in, on a translucent `bg` chip.
-- **[Liam 2026-12-26] Playhead:** a line one physical pixel wide with a small play mark on it, white
-  like the line (dark on the light theme), "a very thin black outline" round it. The mark's back is
+- **[Liam 2026-12-26] Playhead:** a line one physical pixel wide with a small play mark on it, red (`playhead_mark`, 2026-12-27), the line white
+  (dark on the light theme), "a very thin black outline" round the mark and, since 2026-12-27, down both sides of the line. The mark's back is
   the line and its top is flush under the strip's top line. Hidden while loading and once the sound
   has ended.
 - Hover shows a faint `dim` line. Cursor: text beam to select, grab inside a selection, resize while
@@ -584,7 +585,7 @@ nothing flashes.
 ### Menus and pop-outs
 
 **[Liam]** The border sits snug round the text: `menu_margin` 3×2 px (egui's default 6 was too
-roomy). Radius 2, widgets radius 1, `hover` fill. **[Liam 2026-12-27]** Menu text is 11 px (10 was "slightly too small")
+roomy). Radius 2, widgets radius 1, `hover` fill. **[Liam 2026-12-27]** Menu text is 11 px (10 was "slightly too small"), tick boxes and radio buttons in menus 12 px (egui's 14 was "slightly too big")
 Semilight: the bar, and (Claude's reading of that) every menu, also the volume's right-click menu and
 Ctrl+P's (`fn menu_style`). **[Liam]** Help > Search Syntax is a thin
 pop-out, not a window: an `Area` hung under the Help menu in the menu frame, no title bar, two

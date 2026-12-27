@@ -122,10 +122,13 @@ pub(super) fn playhead(painter: &egui::Painter, strip: egui::Rect, x: f32, p: &P
     let x = (x * ppp).round().min((strip.right() * ppp).round() - 1.0).max((strip.left() * ppp).round()) / ppp;
     let top = (strip.top() * ppp).round() / ppp + px;
     let mark = vec![egui::pos2(x, top), egui::pos2(x + SIDE, top + SIDE * 0.5), egui::pos2(x, top + SIDE)];
-    // The outline first: it would cut the line below the mark.
+    // The outlines first: the mark's would cut the line below it. [Liam
+    // 2026-12-27] The line has the mark's thin black outline too, a pixel on
+    // either side, and the mark is red.
     painter.add(egui::Shape::closed_line(mark.clone(), egui::Stroke::new(2.0 * px, p.header_border)));
+    painter.rect_filled(egui::Rect::from_min_max(egui::pos2(x - px, top), egui::pos2(x + 2.0 * px, strip.bottom())), 0.0, p.header_border);
     painter.rect_filled(egui::Rect::from_min_max(egui::pos2(x, top), egui::pos2(x + px, strip.bottom())), 0.0, p.playhead);
-    painter.add(egui::Shape::convex_polygon(mark, p.playhead, egui::Stroke::NONE));
+    painter.add(egui::Shape::convex_polygon(mark, p.playhead_mark, egui::Stroke::NONE));
 }
 
 #[cfg(test)]
