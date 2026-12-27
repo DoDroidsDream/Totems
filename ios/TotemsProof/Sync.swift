@@ -598,9 +598,11 @@ final class Sync: ObservableObject {
         let params = NWParameters()
         params.includePeerToPeer = false
         if isTest {
-            // The PCs of a test are on this machine, and no other is found:
-            // a test typed its codes into Liam's PC, and he saw them there
-            // (2026-12-27).
+            // The PCs of a test are on this machine. This alone doesn't keep
+            // the others out: Liam's PC was found all the same in the
+            // simulator (2026-12-27). What does is a subtype that only the
+            // stand-ins have (TOTEMS_TEST_SERVICE), and a test types its
+            // codes into no PC but its own.
             params.requiredInterfaceType = .loopback
         }
         let b = NWBrowser(for: .bonjourWithTXTRecord(type: service, domain: nil), using: params)

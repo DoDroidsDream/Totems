@@ -44,8 +44,7 @@ final class SealTests: XCTestCase {
 /// Phone Sync among machines that are not the PC. The PCs and the machines
 /// are ios/stand_ins.py's, which says how to run these: skipped without it
 /// (TEST_RUNNER_SYNC_STAGE, its port). They are on this machine's loopback,
-/// where alone the app looks for PCs in a test, and announced with a subtype
-/// that it is told here: no real PC is found, asked or typed a code into.
+/// and announced with a subtype that the app is told here: no real PC is found, asked or typed a code into.
 ///
 /// The PC (core's sync_serve) stands behind a door, a machine that passes
 /// on what it is asked. There the phone finds it and pairs with it, and so
