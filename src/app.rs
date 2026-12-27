@@ -45,21 +45,30 @@ const HEAD_H: f32 = 22.0;
 /// "Totems", over the search box:
 const HEADING_FONT: f32 = 27.0;
 /// File names, in a face of their own (`fonts::NAMES`).
-const NAME_FONT: f32 = 14.0;
+const NAME_FONT: f32 = 15.0;
 /// The search box.
 const SEARCH_FONT: f32 = 12.0;
-/// All that is read less: Path, Length, Size and Date, every column's
-/// heading, the menus and the status bar.
-const SUB_FONT: f32 = 10.0;
+/// All that is read less in the list: Path, Length, Size and Date, and every
+/// column's heading.
+const SUB_FONT: f32 = 11.0;
+/// The menu bar, every menu and Search Syntax.
+const MENU_FONT: f32 = 11.0;
+/// The status bar.
+const STATUS_FONT: f32 = 10.0;
 /// A playlist's row numbers, in the gutter left of the list.
 const NUMBER_FONT: f32 = 7.0;
 
 /// How far below a row's top its text stands, in every column.
 const BASELINE: f32 = 13.5;
 
-/// The menus' and the status bar's.
+/// The menus'.
 fn light_font() -> FontId {
-    fonts::font(fonts::LIGHT, SUB_FONT)
+    fonts::font(fonts::LIGHT, MENU_FONT)
+}
+
+/// The status bar's.
+fn status_font() -> FontId {
+    fonts::font(fonts::LIGHT, STATUS_FONT)
 }
 
 /// Every menu: the bar, what drops down from it and what a right-click opens.
@@ -3378,7 +3387,7 @@ impl App {
 
     fn status(&mut self, ui: &mut egui::Ui) {
         let p = self.pal();
-        let font = light_font();
+        let font = status_font();
         ui.horizontal(|ui| {
             // [Liam] The text starts under the list's left edge: the frame's
             // left side stays clear all the way down.
@@ -3512,7 +3521,7 @@ impl App {
         };
         let boost = db > 0.0;
         let color = if boost { BOOST } else { p.dim };
-        let galley = ui.painter().layout_no_wrap(label, light_font(), color);
+        let galley = ui.painter().layout_no_wrap(label, status_font(), color);
         // As high as the text beside it, so both stand on one line at any
         // scale: centred by hand it was a pixel higher at some.
         let (slot, _) = ui.allocate_exact_size(Vec2::new(VOL_LABEL_W, galley.size().y), Sense::hover());
@@ -3542,7 +3551,14 @@ impl App {
             })
             .inner
             .on_hover_text("Volume · double-click for 0 dB · right-click for clipping");
-        let mut changed = resp.changed();
+        // egui's slider follows any mouse button. Only the left one sets the
+        // volume: the right one opens the menu, and from -30 dB it went to
+        // +20 dB with that click.
+        let other_button = ui.input(|i| {
+            let p = &i.pointer;
+            !(p.primary_down() || p.primary_released()) && (p.any_down() || p.any_released())
+        });
+        let mut changed = resp.changed() && !other_button;
         if changed {
             self.cfg.volume_db = (fader_db(t) * 10.0).round() / 10.0;
         }
@@ -6200,6 +6216,32 @@ mod app_tests {
         assert_eq!(r.app.query, "pl:t ");
         r.frame(vec![Event::Text("4".into())]);
         assert_eq!(r.app.query, "pl:t 4");
+    }
+
+    /// A right-click on the fader opens its menu, and also moved the volume
+    /// to the pointer: from -30 dB to nearly full with one click.
+    #[test]
+    fn a_right_click_on_the_fader_leaves_the_volume() {
+        let Some(mut r) = Rig::new("fader-right", &[0.1; 2], |c| (c.autoplay, c.volume_db) = (false, -30.0)) else { return };
+        (0..2).for_each(|_| r.frame(vec![]));
+        let rect = r.ctx.read_response(egui::Id::unique("volume-clicks")).expect("the fader").rect;
+        let at = egui::pos2(rect.right() - 12.0, rect.center().y);
+        let mut click = |r: &mut Rig, button| {
+            r.frame(vec![Event::PointerMoved(at)]);
+            for pressed in [true, false] {
+                r.frame(vec![Event::PointerButton { pos: at, button, pressed, modifiers: Modifiers::NONE }]);
+                r.frame(vec![]);
+            }
+        };
+        click(&mut r, egui::PointerButton::Middle);
+        assert_eq!(r.app.cfg.volume_db, -30.0, "middle button");
+        click(&mut r, egui::PointerButton::Secondary);
+        assert_eq!(r.app.cfg.volume_db, -30.0, "right button");
+        // The left button still sets it.
+        let Some(mut r) = Rig::new("fader-left", &[0.1; 2], |c| (c.autoplay, c.volume_db) = (false, -30.0)) else { return };
+        (0..2).for_each(|_| r.frame(vec![]));
+        click(&mut r, egui::PointerButton::Primary);
+        assert!(r.app.cfg.volume_db > -30.0, "{}", r.app.cfg.volume_db);
     }
 
     /// Nothing in the main window keeps the keyboard, however it got it.

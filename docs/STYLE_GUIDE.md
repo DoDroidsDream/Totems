@@ -38,7 +38,7 @@ the wrong version first, then the right one.
    Liam: "reduce horizontal borders on buttons, note this as a consistent thing claude does
    wrong", "make the size of text smaller in all buttons, make it thinner it looks too bold".
 3. **Menus and pop-outs sit snug.** Wrong: egui's 6 px menu margin, and its text. Right:
-   **3×2 px**, and **10 px Semilight** in every menu. Liam:
+   **3×2 px**, and **11 px Semilight** in every menu. Liam:
    "the border needs to sit nice and snug up against the text with a little bit of padding but
    much less than whats there right now."
 4. **Symbols, not words.** Wrong: a "Remove" or "Add" text button, long hints, a sentence where
@@ -87,7 +87,7 @@ Two more checks that follow from these:
 
 ## 3. Rules that define the feel
 
-1. **Dense and quiet.** 19 px rows, 14 px names, 10 px for the rest, no row stripes, no gridlines
+1. **Dense and quiet.** 19 px rows, 15 px names, 11 px for the rest, no row stripes, no gridlines
    in the body.
 2. **[Liam 2026-12-27] Quiet, with a look of its own.** Segoe UI, Windows selection blues, a
    1-pixel caret, square-ish corners (radius 1 to 2). Two faces are Totems' alone: Jacquard 12 for
@@ -124,7 +124,7 @@ Two more checks that follow from these:
    black line goes round the search box, above and below the headings, and above and below the
    waveform. **[Liam 2026-12-27]** None stands at the list's sides, where its grey meets the
    frame's in one pixel column. The waveform has no frame beside it: it runs from edge to edge.
-10. **Small chrome, full-size content.** Names are 14 px. All that is read less is 10 px: the other
+10. **Small chrome, full-size content.** Names are 15 px. All that is read less is 11 px (the status bar 10): the other
    columns, the headings, the menus, the status bar. The search box is 12 px, and so is the text in
    windows. Controls are lighter as well. The chrome should never compete with the list.
 
@@ -195,12 +195,12 @@ in both themes.
   | PC | Phone | Face | Used for |
   |---|---|---|---|
   | 27 (`HEADING_FONT`) | 36 | Jacquard 12 | "Totems" |
-  | 14 (`NAME_FONT`) | 18 | Grenze Gotisch | File names |
+  | 15 (`NAME_FONT`) | 18 | Grenze Gotisch | File names |
   | 12 (`SEARCH_FONT`) | 17 | Regular | The search box |
-  | 10 (`SUB_FONT`) | 12 | Regular | Path, Length, Size, Date and all headings; the phone: a file's folder, under its name |
-  | 10 | 15 | Semilight | Menus |
+  | 11 (`SUB_FONT`) | 12 | Regular | Path, Length, Size, Date and all headings; the phone: a file's folder, under its name |
+  | 11 (`MENU_FONT`) | 15 | Semilight | Menus, Search Syntax |
   | 10 | 13 | Semilight; the phone: Regular | The times of what plays |
-  | 10 | 12 | Semilight; the phone: Regular | All else in the status bar; the phone: notices, beside "Totems" |
+  | 10 (`STATUS_FONT`) | 12 | Semilight; the phone: Regular | All else in the status bar; the phone: notices, beside "Totems" |
   | 7 (`NUMBER_FONT`) | 9 | Regular | A row's place in its playlist |
   | 13 | – | Semilight | Window titles, centred |
   | 12 | 15 | Semilight | Buttons in windows |
@@ -211,8 +211,8 @@ in both themes.
   The `>` prompt is 13.5 beside the box's 12. The spectrum analyser has sizes of its own, from the
   reference (§7).
 
-- **[Liam 2026-12-27] The names are the one big thing in the list.** They are 14 px, everything
-  beside them is 10 px and grey, and all of a row stands on one baseline: 13.5 px below its top
+- **[Liam 2026-12-27] The names are the one big thing in the list.** They are 15 px [Liam 2026-12-27, up from 14], everything
+  beside them is 11 px [up from 10] and grey, and all of a row stands on one baseline: 13.5 px below its top
   (`BASELINE`), on a whole pixel. (Before, the other columns were one size smaller, 12 to 13.)
 - **A row is 19 px, less than the face's own line** (22.2 px). So the text is placed by its
   baseline, never centred by its line, and a cell may paint 1 px over its row (`OVER_ROW`): the
@@ -310,7 +310,7 @@ There are two kinds. Both follow the same rules. Only the size and fill differ.
 Rules for both:
 
 1. **Text smaller than the content it filters or names.** 12 px in every entry box of a window,
-   10 px Semilight in a menu (Ctrl+P's name box). If you're unsure, go smaller.
+   11 px Semilight in a menu (Ctrl+P's name box). If you're unsure, go smaller.
 2. **The border hugs the text.** Box height = text row + 2 px margin + 2 px outline, about the
    height of a list row (19 px). If there's visible empty space above or below the text, the
    margin is too big.
@@ -417,7 +417,7 @@ moves by whole rows.
 
 ### Headings
 
-10 px, `dim` grey, 22 px tall. **[Liam 2026-12-27]** Only the one the list is sorted by is
+11 px, `dim` grey, 22 px tall. **[Liam 2026-12-27]** Only the one the list is sorted by is
 `header_text` blue. One black line above them and one below, as wide as the list, and the
 dividers between them. The lines are drawn after the table (cells clip their own rect).
 
@@ -584,11 +584,11 @@ nothing flashes.
 ### Menus and pop-outs
 
 **[Liam]** The border sits snug round the text: `menu_margin` 3×2 px (egui's default 6 was too
-roomy). Radius 2, widgets radius 1, `hover` fill. **[Liam 2026-12-27]** Menu text is 10 px
+roomy). Radius 2, widgets radius 1, `hover` fill. **[Liam 2026-12-27]** Menu text is 11 px (10 was "slightly too small")
 Semilight: the bar, and (Claude's reading of that) every menu, also the volume's right-click menu and
 Ctrl+P's (`fn menu_style`). **[Liam]** Help > Search Syntax is a thin
 pop-out, not a window: an `Area` hung under the Help menu in the menu frame, no title bar, two
-side-by-side columns (Search | Keys and mouse) of rows in the menus' 10 px Semilight [Liam 2026-12-27]: `dim` section label, key in `text`,
+side-by-side columns (Search | Keys and mouse) of rows in the menus' 11 px Semilight [Liam 2026-12-27]: `dim` section label, key in `text`,
 a 2–4 word description in `dim`. Esc or any click outside closes it. Keep its wording terse; it
 must stay a small box. **[Liam]** "Reset Folders to Defaults" lives in the Help menu.
 
@@ -651,7 +651,7 @@ the folder, and the same last row (`folder_entry_row`) to move it.
 
 **Ctrl+P's menu** is a pop-out (`Area` in the menu frame) hung under the selected row's name:
 a `dim` line "Add to" (Ctrl+Shift+P: "Add 1,234 to"), then the playlists and "New…" as
-menu items (10 px Semilight like every menu, 4 px inset, 18 px high, `hover` fill on the
+menu items (11 px Semilight like every menu, 4 px inset, 18 px high, `hover` fill on the
 highlighted one, as wide as the longest name). ↑ ↓ and Enter work without the pointer; "New…"
 turns into a 140 px entry box ("Name, then Enter"), in the menu's own font. Esc or a click outside
 closes it.
@@ -722,7 +722,7 @@ ctx.all_styles_mut(|s| {
     s.spacing.scroll = scroll;
 });
 
-// Menus are smaller: 10 px Semilight. `style` is the bar's, `config` what drops down from it.
+// Menus are smaller: 11 px Semilight. `style` is the bar's, `config` what drops down from it.
 egui::MenuBar::new().style(menu_style).config(MenuConfig::new().style(menu_style)).ui(ui, |ui| ...);
 egui::Popup::context_menu(&resp).style(menu_style).show(|ui| ...);
 ```

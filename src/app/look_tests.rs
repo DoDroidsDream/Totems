@@ -109,7 +109,7 @@ fn the_status_bar_stands_on_one_line() {
         assert_eq!(bottom.len(), 3, "{:?}", bottom.iter().map(text_of).collect::<Vec<_>>());
         let seen: Vec<_> = bottom.iter().flat_map(|t| feet(t, ppp, "1kHzMB")).collect();
         assert!(seen.iter().all(|s| s.1 == seen[0].1), "at {ppp}: {seen:?}");
-        assert!(bottom.iter().all(|t| t.galley.job.sections.iter().all(|s| s.format.font_id == light_font())));
+        assert!(bottom.iter().all(|t| t.galley.job.sections.iter().all(|s| s.format.font_id == status_font())));
     }
 }
 
@@ -143,8 +143,8 @@ fn a_name_is_split_by_face() {
         let part = |s: &egui::text::LayoutSection| (job.text[s.byte_range.start.0..s.byte_range.end.0].to_string(), s.format.font_id.clone());
         job.sections.iter().map(part).collect::<Vec<_>>()
     };
-    let (own, hit) = (fonts::font(fonts::NAMES, 14.0), fonts::font(fonts::FOUND, 14.0));
-    let greek = 14.0 * fonts::SEGOE_IN_NAMES;
+    let (own, hit) = (fonts::font(fonts::NAMES, 15.0), fonts::font(fonts::FOUND, 15.0));
+    let greek = 15.0 * fonts::SEGOE_IN_NAMES;
     let (light, regular) = (fonts::font(fonts::LIGHT, greek), FontId::proportional(greek));
     let part = |t: &str, f: &FontId| (t.to_string(), f.clone());
     assert_eq!(split("Kick 01.wav", ""), [part("Kick 01.wav", &own)]);
@@ -166,7 +166,7 @@ fn only_the_sorted_heading_is_blue() {
         let mut blue = Vec::new();
         for t in texts(r).iter().filter(|t| headings.contains(&text_of(t))) {
             let f = &t.galley.job.sections[0].format;
-            assert_eq!(f.font_id, FontId::proportional(10.0));
+            assert_eq!(f.font_id, FontId::proportional(11.0));
             let color = if f.color == Color32::PLACEHOLDER { t.fallback_color } else { f.color };
             assert!(color == p.dim || color == p.header_text);
             blue.extend((color == p.header_text).then(|| text_of(t).to_string()));
@@ -185,7 +185,7 @@ fn only_the_sorted_heading_is_blue() {
     r.frames_until(|a| *a.res_places == [1, 2, 3]);
     let texts = texts(&mut r);
     let font = |s: &str| texts.iter().find(|t| text_of(t) == s).unwrap_or_else(|| panic!("no {s}")).galley.job.sections[0].format.font_id.clone();
-    assert_eq!(font("1.wav"), fonts::font(fonts::NAMES, 14.0));
+    assert_eq!(font("1.wav"), fonts::font(fonts::NAMES, 15.0));
     assert_eq!(font("2"), FontId::proportional(7.0));
     assert_eq!(font("pl:t"), FontId::proportional(12.0));
     assert_eq!(font(APP_NAME), fonts::font(fonts::HEADING, 27.0));

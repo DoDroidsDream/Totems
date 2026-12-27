@@ -336,7 +336,11 @@ impl App {
         let own = self.cfg.sort == SortKey::Playlist;
         let sharp = egui::Rect::from_x_y_ranges(gutter, head.y_range());
         let middle = egui::Align2::CENTER_CENTER;
-        ui.painter().text(sharp.center(), middle, "#", FontId::proportional(SUB_FONT), if own { p.header_text } else { p.dim });
+        // Placed as egui places the other headings' labels, so that it stands
+        // on their line at every scale (at 125 % it was a pixel higher).
+        let text = ui.painter().layout_no_wrap("#".into(), FontId::proportional(SUB_FONT), if own { p.header_text } else { p.dim });
+        let at = egui::emath::GuiRounding::round_ui(middle.anchor_size(sharp.center(), text.size()).min);
+        ui.painter().galley(at, text, p.dim);
         if ui.interact(sharp, ui.scope_id().with("playlist order"), Sense::click()).clicked() {
             (self.cfg.sort, self.cfg.ascending) = (SortKey::Playlist, true);
         }
