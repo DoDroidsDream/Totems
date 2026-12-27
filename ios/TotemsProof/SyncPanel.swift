@@ -72,14 +72,14 @@ struct SyncPanel: View {
         }
     }
 
-    /// What stands under it, in the heading's face and white, and the names
-    /// under it small and grey. [Liam, 2026-12-27: "flip the colours and the
-    /// size of these two headings with the playlist names beneath", "the same
-    /// font as the Totems heading"] (16 points, not the names' 15: the face's
-    /// squares are whole pixels at multiples of 4 on his phone.)
+    /// What stands under it: white, in the file names' face and size, and
+    /// the names under it small and grey. [Liam, 2026-12-27: "flip the
+    /// colours and the size of these two headings with the playlist names
+    /// beneath", "the font that's used for file names"; the Totems heading's
+    /// was tried before, and "doesn't quite look right".]
     private func heading(_ text: String) -> some View {
         Text(text)
-            .font(Face.heading(16))
+            .font(Face.name(18))
             .foregroundColor(Pal.text)
             .lineLimit(1)
             .padding(.horizontal, 10)
