@@ -72,15 +72,15 @@ struct SyncPanel: View {
         }
     }
 
-    /// What stands under it: white, in the file names' face and size, and
-    /// the names under it small and grey. [Liam, 2026-12-27: "flip the
-    /// colours and the size of these two headings with the playlist names
-    /// beneath", "the font that's used for file names"; the Totems heading's
-    /// was tried before, and "doesn't quite look right".]
+    /// What stands under it: grey, in the file names' face and size, and
+    /// the names under it small and white. [Liam, 2026-12-27: "the font
+    /// that's used for file names", "Heading should be grey, and playlist
+    /// name should be white"; the Totems heading's face and white headings
+    /// over grey names were tried before.]
     private func heading(_ text: String) -> some View {
         Text(text)
             .font(Face.name(18))
-            .foregroundColor(Pal.text)
+            .foregroundColor(Pal.dim)
             .lineLimit(1)
             .padding(.horizontal, 10)
             .padding(.top, 6)
@@ -90,7 +90,7 @@ struct SyncPanel: View {
     private func name(_ text: String) -> some View {
         Text(text)
             .font(.system(size: 12))
-            .foregroundColor(Pal.dim)
+            .foregroundColor(Pal.text)
             .lineLimit(1)
             .padding(.horizontal, 10)
             .frame(height: Self.nameHeight)
@@ -249,7 +249,7 @@ struct SyncPanel: View {
             }
             let rows = ForEach(offer.lists) { list in
                 HStack(spacing: 8) {
-                    Text(list.name).foregroundColor(Pal.dim)
+                    Text(list.name).foregroundColor(Pal.text)
                     Spacer(minLength: 16)
                     Text("\(list.files)").foregroundColor(Pal.dim).monospacedDigit()
                 }
