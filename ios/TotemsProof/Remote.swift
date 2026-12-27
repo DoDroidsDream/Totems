@@ -52,6 +52,11 @@ final class Remote {
         Thread.isMainThread ? work() : DispatchQueue.main.sync(execute: work)
     }
 
+    /// The position is told once more at the next `show`.
+    func again() {
+        at = .distantPast
+    }
+
     /// What plays, for the system to show. Called on every poll: the system
     /// is told only when something it can't work out itself has changed (it
     /// moves the bar on by the clock).

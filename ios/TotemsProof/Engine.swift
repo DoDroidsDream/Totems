@@ -223,8 +223,8 @@ final class Engine: ObservableObject {
     /// The session and the output are changed on a thread of their own, one
     /// change after the other. On the main thread the screen stood still
     /// meanwhile (the log of his phone, 2026-12-26 and 27): 55 to 108 ms at
-    /// the first sound after a rest, 870 to 940 when another app's music had
-    /// to fade out first, and 10 to 33 as the audio was let go, which came
+    /// the first sound after a rest, 870 to 940 when another app's audio had
+    /// to end first, and 6 to 33 as the audio was let go, which came
     /// due just as the app was come back to.
     private let audioQueue = DispatchQueue(label: "audio session", qos: .userInteractive)
     /// Counts the changes asked for, and each time another app takes the
@@ -234,6 +234,8 @@ final class Engine: ObservableObject {
     private let engineBusy = OSAllocatedUnfairLock(initialState: 0)
     /// When nothing was playing any more; nil while something plays.
     private var quietSince: Double?
+    /// Where the waveform was touched before the file's length was known.
+    private var early: Double?
     /// A finger is on the waveform.
     private var holding = false
     /// + is open for the selected file.
@@ -448,6 +450,10 @@ final class Engine: ObservableObject {
         if let n = notice, n.until < Date() {
             notice = nil
         }
+        if s.loading == 0, let to = early {
+            early = nil
+            seek(fraction: to)
+        }
     }
 
     /// Another file is selected: by a tap, or because the one before it ended.
@@ -457,7 +463,7 @@ final class Engine: ObservableObject {
         totems_string_free(raw)
         guard let hit, hit != current else { return }
         strip.columns = WaveFeed.Columns()
-        length = 0
+        (length, early) = (0, nil)
         (current, waveDone, waveFrom, reasks, untold) = (hit, false, 0, 0, false)
         by = (hit.folder as NSString).lastPathComponent
         message = ""
@@ -814,7 +820,9 @@ final class Engine: ObservableObject {
     /// plays. (Looked at again 1 s later first: a headset that comes back
     /// from a call may be away for a moment.)
     private func goOn(_ why: String, looked: Bool = false) {
-        guard heldForOther else { return }
+        // (Not taken by another while a file is held: a start of this one's
+        // is under way already, and tells how it went.)
+        guard heldForOther, taken else { return }
         heldLater?.cancel()
         heldLater = nil
         if heldAway, Self.onThePhone {
@@ -906,6 +914,10 @@ final class Engine: ObservableObject {
             let late = !isTurn(mine)
             if late {
                 _ = withEngine { totems_output_rest(core) }
+            }
+            // Nor is it kept from others by an output that didn't start:
+            // `rest` looks only at what `taken` says is ours.
+            if late || !started {
                 try? session.setActive(false, options: .notifyOthersOnDeactivation)
             }
             audioLog.note("wake: output \(late ? "put to rest, the audio was taken meanwhile," : started ? "started" : "NOT started") in \(Self.ms(from, now)) ms (the session \(Self.ms(from, active)), the output \(Self.ms(active, now)))", session: true)
@@ -914,6 +926,10 @@ final class Engine: ObservableObject {
                 let mineStill = isTurn(mine)
                 if mineStill {
                     taken = !started
+                    if started {
+                        // Its clock has run since the touch, the sound only now.
+                        remote.again()
+                    }
                 }
                 then?(mineStill && started)
             }
@@ -993,7 +1009,15 @@ final class Engine: ObservableObject {
 
     /// Go to `fraction` (0 to 1) of the current file. Stopped, it plays from there.
     func seek(fraction: Double) {
-        guard current != nil, length > 0 else { return }
+        guard current != nil else { return }
+        guard length > 0 else {
+            // The first start of a run opens the output, and the file's
+            // length is known only then; its waveform is there before.
+            if status.loading != 0 {
+                early = fraction
+            }
+            return
+        }
         totems_seek(core, min(max(fraction, 0), 1) * length)
         // Paused for another app, not by the user: the touch plays it.
         if heldForOther {
@@ -1117,9 +1141,10 @@ final class Engine: ObservableObject {
         // Each does nothing where it has nothing to do. (iOS shows Play
         // or Pause by the rate it is told: seen on an iPhone 12 Pro, iOS
         // 27.3.1, when the engine's output still ran on at rest.)
-        case .play: if status.state != 1 { togglePause() }
-        // A file held for another app is paused already: it stays so.
-        case .pause: if status.state == 1 { togglePause() } else { dropHold() }
+        // A file held for another app is paused already, also if `status`,
+        // which is as old as the last tick, doesn't say so yet.
+        case .play: if status.state != 1 || heldForOther { togglePause() }
+        case .pause: if status.state == 1, !heldForOther { togglePause() } else { dropHold() }
         case .toggle: togglePause()
         case .stop: stop()
         }
@@ -1133,6 +1158,7 @@ final class Engine: ObservableObject {
     }
 
     func stop() {
+        early = nil
         totems_stop(core)
         dropHold()
     }

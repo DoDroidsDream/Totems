@@ -451,8 +451,8 @@ peaks in it.
   unticked, Next on the last row or a touch on a paused file takes the audio from no one.
   **Both, and the letting go, are on a thread of their own** (`audioQueue`, one change after
   the other): on the main thread the screen stood still meanwhile. The log of his phone has 27
-  starts: 18 from rest in 55 to 108 ms, 3 with another app's music to fade out first in 871
-  to 936, the others in 12 to 26; and letting go took 6 to 33, twice just as the app was come
+  starts: 18 from rest in 55 to 108 ms, 3 with another app's audio to end first (a dictation
+  still recording in 923 and 936, other audio as Totems was opened in 871), the others in 12 to 26; and letting go took 6 to 33, twice just as the app was come
   back to. With the thread, the same phone, the same day: 6 starts from rest in 52 to 86 ms (the
   session 5 to 22, the output 46 to 65), two of them within 2 s of a launch and the screen not
   50 ms late at either, where a start of 108 ms had held it for 130; two dictations while a
