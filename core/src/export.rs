@@ -320,6 +320,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows paths")]
     fn it_never_writes_over_totems_own_playlists() {
         assert!(clashes(Path::new(r"C:\Users\x\AppData\Roaming\Totems"), Path::new(r"c:\users\x\appdata\roaming\totems\playlists")));
         assert!(!clashes(Path::new(r"D:\Phone"), Path::new(r"C:\Users\x\AppData\Roaming\Totems\Playlists")));

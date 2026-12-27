@@ -1440,6 +1440,9 @@ mod tests {
         let ix = ix_of(r"C:\sfx", &[("ΟΔΟΣ 01.wav", 1)]);
         assert_eq!(hits(&ix, "Σ"), ["ΟΔΟΣ 01.wav"]);
         assert_eq!(hits(&ix, "οδος"), ["ΟΔΟΣ 01.wav"]);
+        if !cfg!(windows) {
+            return; // The rest are Windows paths.
+        }
         let ix = ix_of(r"C:\ΑΣ", &[("x.wav", 1)]);
         assert_eq!(hits(&ix, r"Σ\x"), ["x.wav"]);
         assert_eq!(ix.find(std::path::Path::new(r"C:\ΑΣ\X.WAV")), Some(0));
@@ -1476,6 +1479,7 @@ mod tests {
     /// A bookmark key types a quoted folder; with Enable Regex on, the whole
     /// query was one regex, so `\S`, `\F` etc. never matched the folder.
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows paths")]
     fn regex_mode_keeps_a_leading_folder_literal() {
         let e = |dir, n: &str| RawEntry { dir, name: n.into(), size: 1, mtime: 0 };
         let ix = Index::build(
@@ -1645,6 +1649,7 @@ mod tests {
     /// A path term is settled folder by folder: the same files as looking
     /// for the text in every whole path.
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows paths")]
     fn path_terms_find_the_same_as_whole_paths() {
         let dirs = ["F:\\", "F:\\sfx", "F:\\sfx\\Kick", "F:\\sfx\\Kick\\kick", "G:\\Ünï\\Kick x", "\\\\nas\\sfx"];
         let names = ["kick.wav", "Kick 2.wav", "sfx.wav", "a kick.wav", "x.wav", "ÜNÏ.wav"];

@@ -1110,6 +1110,7 @@ mod tests {
 
     /// An `.m3u` in the ANSI code page lost its accents to the first edit.
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows paths")]
     fn an_ansi_playlist_stays_one_while_it_can() {
         let old = b"F:\\T\xfcr.wav\r\n";
         let (text, whole) = decode(old);
@@ -1139,6 +1140,7 @@ mod tests {
 
     /// PowerShell's `>` and Notepad's "Unicode" write these.
     #[test]
+    #[cfg_attr(not(windows), ignore = "Windows paths")]
     fn utf16_playlists_are_read_and_saved() {
         let text = "#EXTM3U\r\nF:\\Tür キック.wav\r\n";
         let units = |two: fn(u16) -> [u8; 2]| "\u{feff}".chars().chain(text.chars()).collect::<String>().encode_utf16().flat_map(two).collect::<Vec<u8>>();

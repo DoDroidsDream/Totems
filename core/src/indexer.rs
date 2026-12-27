@@ -259,6 +259,15 @@ impl Inbox {
     }
 }
 
+/// The temp folder by its real name: on a Mac it is reached through a link
+/// (/var is /private/var), and the watcher reports the real path. On Windows
+/// `canonicalize` would answer with a `\\?\` path.
+#[cfg(test)]
+pub(crate) fn real_temp() -> PathBuf {
+    let t = std::env::temp_dir();
+    if cfg!(windows) { t } else { t.canonicalize().unwrap_or(t) }
+}
+
 pub fn cache_path() -> PathBuf {
     if cfg!(any(test, feature = "test-support")) {
         #[cfg(any(test, feature = "test-support"))]
@@ -1427,7 +1436,7 @@ mod tests {
     /// Files inside the roots, missing files and non-audio are left alone.
     #[test]
     fn playlist_files_outside_roots_are_indexed() {
-        let base = std::env::temp_dir().join(format!("totems-extras-{}", std::process::id()));
+        let base = crate::indexer::real_temp().join(format!("totems-extras-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let (root, outside) = (base.join("lib"), base.join("away"));
         std::fs::create_dir_all(&root).unwrap();
@@ -1482,7 +1491,7 @@ mod tests {
 
     #[test]
     fn live_updates() {
-        let base = std::env::temp_dir().join(format!("totems-live-{}", std::process::id()));
+        let base = crate::indexer::real_temp().join(format!("totems-live-{}", std::process::id()));
         let root = base.join("lib");
         let outside = base.join("outside");
         std::fs::create_dir_all(root.join("a")).unwrap();
@@ -1530,7 +1539,7 @@ mod tests {
 
 
     fn tmpdir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("totems-{tag}-{}", std::process::id()));
+        let d = crate::indexer::real_temp().join(format!("totems-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -1920,6 +1929,11 @@ mod tests {
         }
         put(&root.join("kick.wav"), 1);
         put(&root.join("Kick.wav"), 2);
+        // One file where the disk doesn't tell them apart, as most Macs' do.
+        if std::fs::read_dir(&root).unwrap().count() == 1 {
+            let _ = std::fs::remove_dir_all(b);
+            return;
+        }
         let ix = scan(std::slice::from_ref(&root));
         assert_eq!(ix.len(), 2);
         std::fs::remove_file(root.join("Kick.wav")).unwrap();
@@ -2028,7 +2042,7 @@ mod live_update_tests {
     use super::*;
 
     fn tmpdir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("totems-live-{tag}-{}", std::process::id()));
+        let d = crate::indexer::real_temp().join(format!("totems-live-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -2362,7 +2376,7 @@ mod scope_tests {
     use super::*;
 
     fn tmpdir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("totems-{tag}-{}", std::process::id()));
+        let d = crate::indexer::real_temp().join(format!("totems-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
     }

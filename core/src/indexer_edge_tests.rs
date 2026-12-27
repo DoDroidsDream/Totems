@@ -6,7 +6,7 @@ use crate::index::RawEntry;
 use crate::playlist::Playlists;
 
 fn tmpdir(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("totems-hunt-{tag}-{}", std::process::id()));
+    let d = crate::indexer::real_temp().join(format!("totems-hunt-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -46,6 +46,7 @@ fn full(sc: &Scope) -> Index {
 /// A junction, or a folder under a skipped name, added inside a root was
 /// taken for indexed already: nothing was scanned until the next start.
 #[test]
+#[cfg_attr(not(windows), ignore = "makes a junction")]
 fn an_added_folder_the_outer_walk_misses_is_scanned() {
     let b = tmpdir("addjunction");
     let (lib, real) = (b.join("lib"), b.join("real"));
@@ -70,6 +71,7 @@ fn an_added_folder_the_outer_walk_misses_is_scanned() {
 
 /// Taken off the list again, such a folder kept its files in the index.
 #[test]
+#[cfg_attr(not(windows), ignore = "makes a junction")]
 fn a_removed_folder_the_outer_walk_misses_leaves_the_index() {
     let b = tmpdir("remjunction");
     let (lib, real) = (b.join("lib"), b.join("real"));
@@ -160,6 +162,7 @@ fn a_storm_of_folder_changes_ends_right() {
 
 /// The drive a listed junction leads to is plugged in later.
 #[test]
+#[cfg_attr(not(windows), ignore = "makes a junction")]
 fn a_junction_root_that_comes_back_is_indexed() {
     let b = tmpdir("juncback");
     let (real, link) = (b.join("real"), b.join("link"));
@@ -204,6 +207,7 @@ fn a_rescanned_root_keeps_playlist_files_its_walk_misses() {
 /// skipped name, showed as missing. It is an outside file: only `pl:` finds
 /// it, and it goes when no playlist names it.
 #[test]
+#[cfg_attr(not(windows), ignore = "makes a junction")]
 fn a_playlist_file_the_walk_misses_is_an_outside_file() {
     let b = tmpdir("extrasjunc");
     let (lib, real) = (b.join("lib"), b.join("real"));
@@ -245,6 +249,7 @@ fn a_playlist_file_the_walk_misses_is_an_outside_file() {
 /// A folder no walk of a root would enter isn't walked when it leaves the
 /// list; a link replaced by a real folder counts again.
 #[test]
+#[cfg_attr(not(windows), ignore = "makes a junction")]
 fn a_cut_off_folder_is_only_walked_when_listed() {
     let b = tmpdir("cuts");
     let (lib, real) = (b.join("lib"), b.join("real"));
@@ -272,6 +277,7 @@ fn a_cut_off_folder_is_only_walked_when_listed() {
 /// a real folder: it still counted as a link, and an ordinary search didn't
 /// show its files.
 #[test]
+#[cfg_attr(not(windows), ignore = "makes a junction")]
 fn a_link_replaced_by_a_folder_shows_its_files() {
     let b = tmpdir("unlinked");
     let (lib, real) = (b.join("lib"), b.join("real"));
@@ -370,6 +376,7 @@ fn a_root_swapped_for_another_folder_is_followed() {
 }
 
 #[test]
+#[cfg_attr(not(windows), ignore = "Windows paths")]
 fn a_quoted_playlist_name_works_in_regex_mode() {
     let ix = Index::build(vec![r"C:\sfx".into()], vec![RawEntry { dir: 0, name: "Door.wav".into(), size: 1, mtime: 0 }]);
     let pls = Playlists { dir: r"C:\pl".into(), lists: vec![crate::playlist::Playlist {
@@ -506,6 +513,7 @@ fn random_queries_match_one_file_at_a_time() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "a longer path than macOS allows")]
 fn very_long_paths_are_indexed_and_found() {
     let b = tmpdir("long");
     let mut d = b.join("lib");
