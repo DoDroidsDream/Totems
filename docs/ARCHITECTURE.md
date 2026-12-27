@@ -556,7 +556,7 @@ peaks in it.
 - **Phone Sync, the phone's half** (`Sync.swift`, `SyncPanel.swift`, `totems_sync_*` in
   `ios/ffi`; the protocol and what goes where are the PC's and the core's). [Liam, 2026-12-26]
   The phone's screens are as mocked up: a row "Sync with PC…" under the playlists, a panel in
-  the pop-outs' style, the code in six boxes, what a sync would do before it runs ("9 new · 212
+  the pop-outs' style (its labels "PC id" and "PC playlists" are his, 2026-12-27), the code in six boxes, what a sync would do before it runs ("9 new · 212
   MB · 3 to remove", and each playlist of the phone's that the PC's replaces), then the panel
   goes and the name's line tells it ("Getting 4 of 9 · 96 of 212 MB", Stop; "Synced · 9 new · 3
   removed"). The PC is the hub: nothing is chosen on the phone.
@@ -603,6 +603,9 @@ peaks in it.
       (`Straight`, `Short`). A file's bytes have no proof: its size is held against the list's,
       and its 404 must be proven. A 401 or 403 for a file ends the sync, since every other
       file would get it too; the next look says why.
+    - **On his phone against Totems on Windows** (2026-12-27, `98f7647` over a pairing from
+      before): the PC's name, its playlists and "No new files", with no code asked for. No file
+      has been fetched that way yet.
     - Not covered, on purpose: pairing itself. A machine in the PC's place that says 403 gets
       the code boxes, and a code typed into them goes to it. The rest is in the protocol.
   - **Swift moves bytes and decides nothing.** The manifest goes to `totems_sync_plan` as it

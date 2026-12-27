@@ -221,7 +221,7 @@ final class SealedSyncTests: XCTestCase {
 
     private func closePanel() throws {
         app.otherElements["close"].coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.3)).tap()
-        try need("the panel, closed") { !app.staticTexts["Sync with PC"].exists }
+        try need("the panel, closed") { !app.staticTexts["PC id"].exists }
     }
 
     /// Type a code, for this PC and no other. (It throws: after a failed
