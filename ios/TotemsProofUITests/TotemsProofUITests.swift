@@ -557,35 +557,145 @@ final class TotemsProofUITests: XCTestCase {
         wait("stopped") { self.player.state == 0 }
     }
 
-    /// Two PCs on the network (SYNC_PC with SYNC_CODE, SYNC_OTHER with
-    /// SYNC_OTHER_CODE): the one touched is paired, and a touch on the other
-    /// under it lets the first go and pairs with that one.
+    /// Two PCs on the network, each core's sync_serve (SYNC_PC with
+    /// SYNC_CODE, SYNC_OTHER with SYNC_OTHER_CODE): paired with the one, a
+    /// touch on the other under it asks for that one's code, and lets
+    /// nothing go. [Liam, 2026-12-27] "Switching to another PC unpairs the
+    /// old one. Swap that order." The one is still paired, and needs no code,
+    /// after a touch on its name, after the panel was closed midway, after a
+    /// wrong code, and if the other can't be reached (SYNC_ABSENT: a name
+    /// that is advertised with nothing serving there). The right code changes
+    /// over, for the next start too.
+    /// (Give the stand-ins names that come before the real PC's in the
+    /// alphabet: found late, it then moves none of their rows. SYNC_LIST and
+    /// SYNC_OTHER_LIST: a playlist that only this one of the two has ticked.)
     func testAnotherPC() throws {
         let env = ProcessInfo.processInfo.environment
         let (pc, code, other, otherCode) = (env["SYNC_PC"] ?? "", env["SYNC_CODE"] ?? "", env["SYNC_OTHER"] ?? "", env["SYNC_OTHER_CODE"] ?? "")
         try XCTSkipUnless(code.count == 6 && otherCode.count == 6 && !pc.isEmpty && !other.isEmpty, "no two PCs to pair with")
+        let (name, ticked, counts) = (app.staticTexts["sync-pc"], app.staticTexts["Ticked on the PC"], app.staticTexts["sync-counts"])
+        let (boxes, problem) = (app.textFields["sync-code"], app.staticTexts["sync-problem"])
+        /// The panel is open and shows this PC as the paired one, what it
+        /// would send too, with no code asked for.
+        func paired(with one: String, list: String?) -> Bool {
+            name.exists && name.label == one && ticked.exists && counts.exists && !app.buttons["pair"].exists
+                && (list.map { app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", $0)).firstMatch.exists } ?? true)
+        }
+        func openPanel() {
+            app.buttons["playlists"].tap()
+            app.buttons["sync"].tap()
+        }
+        /// A touch on the other PC, and its boxes, empty.
+        func touchTheOther() throws {
+            try touch(other)
+            try need("the other PC asks for its code", within: 20) { name.exists && name.label == other && self.app.buttons["pair"].exists }
+            XCTAssertEqual(boxes.value as? String ?? "", "", "digits in the boxes already")
+            XCTAssertFalse(app.buttons["sync-address-row"].exists, "an address can be typed while a PC is paired")
+        }
+
         start()
-        app.buttons["playlists"].tap()
-        app.buttons["sync"].tap()
-        let first = app.buttons.matching(NSPredicate(format: "label == %@", pc)).firstMatch
-        XCTAssert(first.waitForExistence(timeout: 15), "\(pc) not found on the network")
-        first.tap()
-        let name = app.staticTexts["sync-pc"]
-        wait("the PC touched, asked", within: 15) { name.exists && name.label == pc && self.app.buttons["pair"].exists }
-        app.typeText(code)
-        app.buttons["pair"].tap()
-        let ticked = app.staticTexts["Ticked on the PC"]
-        XCTAssert(ticked.waitForExistence(timeout: 10))
+        openPanel()
+        try pickTheStandIn()
+        try pairWith(pc, code)
+        try need("paired with the first PC") { paired(with: pc, list: env["SYNC_LIST"]) }
         shot("34-another-pc")
-        let second = app.buttons.matching(NSPredicate(format: "label == %@", other)).firstMatch
-        XCTAssert(second.waitForExistence(timeout: 10), "\(other) is not offered under the paired PC")
-        second.tap()
-        wait("the other PC asks for its code", within: 15) { name.exists && name.label == other && self.app.buttons["pair"].exists }
-        app.typeText(otherCode)
+
+        // The way back: the first PC's name, under the other's boxes. Its
+        // offer is there at once.
+        try touchTheOther()
+        shot("34-another-pc-code")
+        app.typeText("123")
+        shot("34-another-pc-half-typed")
+        try touch(pc)
+        XCTAssert(paired(with: pc, list: env["SYNC_LIST"]), "the way back asks for something: \(name.label)")
+
+        // The panel is closed midway (the boxes were empty again).
+        try touchTheOther()
+        closePopOut()
+        openPanel()
+        try need("still paired with the first PC after the panel was closed") { paired(with: pc, list: env["SYNC_LIST"]) }
+
+        // A wrong code: said, the boxes ready for another try, nothing lost.
+        try touchTheOther()
+        try pairWith(other, otherCode == "000000" ? "000001" : "000000")
+        try need("a wrong code is refused") { problem.exists && problem.label == "The PC didn't take that code" }
+        XCTAssert(name.label == other && app.buttons["pair"].exists && (boxes.value as? String ?? "") == "", "not ready for another try")
+        XCTAssertLessThan(problem.frame.maxY, app.buttons[pc].frame.minY, "said under the first PC's name, as if it had refused")
+        shot("34-another-pc-refused")
+        try touch(pc)
+        XCTAssert(paired(with: pc, list: env["SYNC_LIST"]), "a wrong code for the other PC cost the first: \(name.label)")
+        XCTAssertFalse(problem.exists)
+
+        // One that is advertised and gone.
+        if let absent = env["SYNC_ABSENT"], !absent.isEmpty {
+            try touch(absent)
+            try need("the PC that is gone, asked") { name.exists && name.label == absent && self.app.staticTexts["Asking…"].exists }
+            shot("34-another-pc-asking")
+            try need("a PC that is gone is said to be", within: 25) { problem.exists && problem.label == "Can't reach \(absent)" }
+            XCTAssert(paired(with: pc, list: env["SYNC_LIST"]), "a PC that is gone cost the first: \(name.label)")
+            shot("34-another-pc-gone")
+        }
+
+        // The right code: the other PC is this phone's now, and the first
+        // is the one offered under it.
+        try touchTheOther()
+        try pairWith(other, otherCode)
+        try need("paired with the other PC") { paired(with: other, list: env["SYNC_OTHER_LIST"]) }
+        XCTAssertFalse(problem.exists, problem.label)
+        XCTAssert(app.buttons.matching(NSPredicate(format: "label == %@", pc)).firstMatch.waitForExistence(timeout: 10), "\(pc) is not offered under it")
+        shot("34-another-pc-changed")
+        app.terminate()
+        app.launchEnvironment["TOTEMS_TEST_RESET"] = nil
+        app.launch()
+        XCTAssert(app.buttons["playlists"].waitForExistence(timeout: 15))
+        openPanel()
+        try need("paired with the other PC after a restart") { paired(with: other, list: env["SYNC_OTHER_LIST"]) }
+        shot("34-another-pc-after-a-restart")
+    }
+
+    /// As `wait`, but the test ends here if it doesn't come true. In the
+    /// sync panel what is touched next may be the real PC's.
+    private func need(_ what: String, within: TimeInterval = 10, _ test: () -> Bool) throws {
+        let end = Date().addingTimeInterval(within)
+        while !test() {
+            guard Date() < end else {
+                let texts = app.staticTexts.allElementsBoundByIndex.map(\.label)
+                throw NSError(domain: "TotemsProofUITests", code: 2, userInfo: [NSLocalizedDescriptionKey: "\(what): the screen says \(texts)"])
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+    }
+
+    /// Touch a stand-in's row in the sync panel, by its whole name, once it
+    /// has stood still for a second: a PC that is found meanwhile moves the
+    /// rows, and the touch would be on that one's.
+    private func touch(_ pc: String) throws {
+        let row = app.buttons.matching(NSPredicate(format: "label == %@", pc)).firstMatch
+        var (at, since) = (CGRect.null, Date())
+        try need("\(pc) in the panel, standing still", within: 20) {
+            let now = row.exists ? row.frame : .null
+            if now != at {
+                (at, since) = (now, Date())
+            }
+            return !now.isNull && Date().timeIntervalSince(since) > 1
+        }
+        row.tap()
+    }
+
+    /// Type a code and press Pair, for this PC and no other: the real one is
+    /// on this network too. This throws, as a failed XCTAssert lets the
+    /// test go on.
+    private func pairWith(_ pc: String, _ code: String) throws {
+        let name = app.staticTexts["sync-pc"]
+        func sure() throws {
+            guard name.exists, name.label == pc, app.buttons["pair"].exists else {
+                throw NSError(domain: "TotemsProofUITests", code: 3, userInfo: [NSLocalizedDescriptionKey: "not \(pc) in the panel but '\(name.exists ? name.label : "")': no code is typed"])
+            }
+        }
+        try sure()
+        app.typeText(code)
+        try sure()
         app.buttons["pair"].tap()
-        wait("paired with the other PC", within: 10) { ticked.exists && name.label == other }
-        // The first is now the one offered under it.
-        XCTAssert(first.waitForExistence(timeout: 10))
     }
 
     /// The waveform's top edge is dragged, as on the desktop: taller, no

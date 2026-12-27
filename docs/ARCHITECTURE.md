@@ -546,9 +546,13 @@ peaks in it.
     first unlock), the PC's id, name and last address in the settings; a 401, also in the middle
     of a sync, means the PC has taken this phone off its list: the phone forgets it and asks for
     a code again. A phone has one hub: any other Totems found on the network is listed dim under
-    the paired one, and a touch lets the old one go and asks for the new one's code (without
-    this a phone whose PC is gone for good could never pair again). What the old PC sent stays
-    until the new one's first sync.
+    the paired one, and a touch asks for that one's code (without this a phone whose PC is gone
+    for good could never pair again). The old one is let go only when the new one has taken its
+    code [Liam, 2026-12-27: "Switching to another PC unpairs the old one. Swap that order."].
+    Until then it stands dim under the code boxes and stays paired, whatever happens: a touch on
+    it, the panel closed, a wrong code, a PC that can't be reached. The new PC's key is kept
+    first, then its name, and the old key goes last, so an app that is ended in between is
+    paired with one of the two. What the old PC sent stays until the new one's first sync.
   - **Swift moves bytes and decides nothing.** The manifest goes to `totems_sync_plan` as it
     came (off the main thread: the core looks at every file); the panel shows its `Todo`.
     `Fetcher` runs four `URLSession` download tasks at a time on one serial queue of its own and
@@ -632,9 +636,9 @@ peaks in it.
     the stand-in's five files it removed. From the Mac only Bonjour was checked (the PC's
     name, port, `v=1`, id): the Mac's shell is kept off the local network by macOS.
   - **Known, not changed** (from a reading of the code, 2026-12-26):
-    another PC's code is asked for only after the old PC has been let go (`change(to:)`), so a
-    wrong tap on a PC in the list unpairs the phone; and the phone cannot tell the PC from a
-    machine that answers in its place ("Home networks only", below).
+    the phone cannot tell the PC from a machine that answers in its place: its half of "Both
+    sides prove that they hold the token", below, is not built yet; and the panel doesn't scroll,
+    so some twenty PCs on one network run off the screen (seen with made-up ones).
   - Not checked: the local-network question refused, whether the screen stays on through a long
     sync, a later sync with the real PC that has something to remove or replace, more files than fifteen, a full disk, a name
     that differs by case alone (the simulator's file system ignores case, the phone's doesn't).
@@ -659,7 +663,7 @@ Not checked: whether a cable copy (Finder, Apple Devices) keeps the Unicode form
 accents; if it doesn't, a playlist's line no longer finds that file.
 The UI tests (`ios/TotemsProofUITests`: search and transport, the keys on the keyboard's edge and the screen upright with the phone on its side, Autoplay Next also from the home
 screen, playlists with Loop Playlist and Shuffle Playlist, ticking several files, the list
-scrolling, a playlist's order (the `#` column, a row dragged up and down, by name), a long playlist crossed in one drag if 30 files and a playlist of them are in `tmp/Long/Documents`, names too long for a row if such files are in `tmp/Names/Documents`, a long MP3, the waveform's height, a library of 5,000 files if one is in `tmp/Big/Documents`, the app left and come back to while a file plays, the section above the waveform (one or the other, its height, a 440 Hz tone called out as A-4 over the curve), Album Artwork if a FLAC with a 300 × 200 picture and one without are in `tmp/Covers/Documents` (shown whole, gone on the file without, back again), a tree written by `export::run`, changing to another PC if two serve (`TEST_RUNNER_SYNC_PC`, `_SYNC_OTHER`, `_SYNC_OTHER_CODE`), pairing and a whole sync with a PC if one serves and
+scrolling, a playlist's order (the `#` column, a row dragged up and down, by name), a long playlist crossed in one drag if 30 files and a playlist of them are in `tmp/Long/Documents`, names too long for a row if such files are in `tmp/Names/Documents`, a long MP3, the waveform's height, a library of 5,000 files if one is in `tmp/Big/Documents`, the app left and come back to while a file plays, the section above the waveform (one or the other, its height, a 440 Hz tone called out as A-4 over the curve), Album Artwork if a FLAC with a 300 × 200 picture and one without are in `tmp/Covers/Documents` (shown whole, gone on the file without, back again), a tree written by `export::run`, changing to another PC if two serve (`TEST_RUNNER_SYNC_PC`, `_SYNC_OTHER`, `_SYNC_OTHER_CODE`; `_SYNC_ABSENT`, `_SYNC_LIST` and `_SYNC_OTHER_LIST` if wanted), pairing and a whole sync with a PC if one serves and
 `TEST_RUNNER_SYNC_CODE` gives its code, with `TEST_RUNNER_SYNC_SLOW=1` also progress and Stop, with `TEST_RUNNER_SYNC_NOT_READY=1` a PC that answers 503, with `TEST_RUNNER_SYNC_BACK=1` one that goes and comes back; the stand-in must be named MacTest, or as `TEST_RUNNER_SYNC_PC` says: a test types its code into no other PC, since one typed it into the real one) run in a folder and with
 settings of their own: `xcodebuild test -project ios/TotemsProof.xcodeproj -scheme TotemsProof
 -destination 'platform=iOS Simulator,name=iPhone 17' CODE_SIGNING_ALLOWED=NO`.

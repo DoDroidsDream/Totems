@@ -74,6 +74,9 @@ final class Sync: ObservableObject {
     @Published private(set) var chosen: PC?
     /// The PC this phone is paired with.
     @Published private(set) var paired: PC?
+    /// Another PC, touched while one is paired. It is asked, and its code
+    /// typed, with the paired one still paired (`change(to:)`).
+    @Published private(set) var next: Found?
     @Published private(set) var offer: Offer?
     @Published private(set) var todo: Todo?
     /// Set while a sync runs.
@@ -142,7 +145,11 @@ final class Sync: ObservableObject {
 
     func close() {
         browser?.cancel()
-        (browser, found, chosen, problem, denied) = (nil, [], nil, "", false)
+        if next != nil {
+            // Midway to another PC: the paired one stays.
+            drop()
+        }
+        (browser, found, chosen, next, problem, denied) = (nil, [], nil, nil, "", false)
         if progress == nil {
             (plan, todo) = (nil, nil)
         }
@@ -150,10 +157,7 @@ final class Sync: ObservableObject {
 
     /// One of the PCs found: where is it, and is it Totems.
     func choose(_ pc: Found) {
-        run("Can't reach \(pc.name)") {
-            guard let (host, port) = await Self.resolve(pc.endpoint) else { throw Failure.unreachable }
-            self.chosen = try await self.hello(host, port)
-        }
+        look(pc.name) { await Self.resolve(pc.endpoint) }
     }
 
     /// An address typed in: "192.168.1.20" or "192.168.1.20:47800".
@@ -163,8 +167,23 @@ final class Sync: ObservableObject {
             problem = "Not an address"
             return
         }
-        run("Can't reach \(parts[0])") {
-            self.chosen = try await self.hello(parts[0], port)
+        look(parts[0]) { (parts[0], port) }
+    }
+
+    /// Ask the PC at `place` who it is: then its code can be typed. If it
+    /// can't be asked, the paired PC, if there is one, stands there again.
+    private func look(_ name: String, at place: @escaping () async -> (String, Int)?) {
+        run("Can't reach \(name)") { mine in
+            guard let (host, port) = await place() else { throw Failure.unreachable }
+            let pc = try await self.hello(host, port)
+            // The last one touched, whichever answers last.
+            guard mine == self.asking else { return }
+            self.chosen = pc
+        } failed: {
+            self.next = nil
+            if self.todo == nil {
+                self.ask(quietly: true, under: self.problem)
+            }
         }
     }
 
@@ -174,31 +193,56 @@ final class Sync: ObservableObject {
         return found.filter { $0.id != pc.id }
     }
 
-    /// Another PC than the paired one. A phone has one hub: the old one is
-    /// let go (what it sent stays until the new one's first sync).
+    /// Another PC than the paired one. A phone has one hub, and it is let
+    /// go only when the other PC has taken its code (`pair`): it went at
+    /// this touch, so a wrong tap unpaired the phone. [Liam, 2026-12-27]
+    /// "Switching to another PC unpairs the old one. Swap that order."
     func change(to pc: Found) {
         guard progress == nil else { return }
-        forget()
+        (next, chosen) = (pc, nil)
         choose(pc)
     }
 
-    /// Back to the list of PCs.
+    /// Back to the paired PC, which needs no code for it, or with none to
+    /// the list of PCs. A yes that is still on its way from the other PC is
+    /// dropped too: that PC then lists a phone that has no key of it, until
+    /// the phone is paired there after all.
     func unchoose() {
-        (chosen, problem) = (nil, "")
+        drop()
+        (chosen, next, problem) = (nil, nil, "")
+        if todo == nil, progress == nil {
+            ask()
+        }
     }
 
-    /// The six digits the PC's window shows.
+    /// The six digits the PC's window shows. With the PC's yes it is the
+    /// phone's PC, and only now is the one before it let go (what that one
+    /// sent stays until the new one's first sync).
     func pair(code: String) {
-        guard let pc = chosen else { return }
-        run("Can't reach \(pc.name)") {
+        // (Pressed twice in one go it is asked once: the second would be
+        // the latest, and the yes to the first an older request's answer.)
+        guard let pc = chosen, !busy else { return }
+        run("Can't reach \(pc.name)") { mine in
             let body = try JSONEncoder().encode(["code": code, "name": Self.deviceName, "device": self.device])
             let (data, status) = try await self.send(pc, "POST", "/v1/pair", body: body)
             guard status == 200 else { throw status == 403 ? Failure.said("The PC didn't take that code") : Failure.status(status) }
             struct Paired: Decodable { let token: String }
             let token = try JSONDecoder().decode(Paired.self, from: data).token
+            // Not once the way back was taken, or the panel closed on it.
+            guard mine == self.asking, self.progress == nil else { return }
+            // In one go, and in this order: an app that is ended anywhere in
+            // here is paired with one of the two PCs, never with none. So the
+            // old one's key goes last, once the new one's name is kept
+            // (`synchronize`: a `set` may end after it has returned).
+            let (old, who) = (self.paired, try JSONEncoder().encode(pc))
             guard Keychain.set(token, self.vault, pc.id) else { throw Failure.said("The phone couldn't keep the PC's key") }
-            self.settings.set(try JSONEncoder().encode(pc), forKey: "syncPC")
-            (self.paired, self.chosen) = (pc, nil)
+            self.settings.set(who, forKey: "syncPC")
+            self.settings.synchronize()
+            (self.offer, self.plan, self.key, self.todo) = (nil, nil, nil, nil)
+            (self.paired, self.chosen, self.next) = (pc, nil, nil)
+            if let old, old.id != pc.id {
+                Keychain.remove(self.vault, old.id)
+            }
             self.ask()
         }
     }
@@ -212,17 +256,21 @@ final class Sync: ObservableObject {
     }
 
     /// What the paired PC would send. Where it was last, and if it has
-    /// moved, where Bonjour now finds it.
+    /// moved, where Bonjour now finds it. Not while another PC's code is
+    /// asked for (`next`), and an answer that comes then, or an error, or
+    /// the PC's new address, changes nothing.
     /// `quietly`: by itself, with what the panel says left as it is.
-    private func ask(quietly: Bool = false) {
-        guard let pc = paired else { return }
+    /// `said`: what it says is of another PC ("Can't reach …"). It stays when
+    /// this one answers, and when it can't be found either, until it is
+    /// asked again: it was gone before it could be read.
+    private func ask(quietly: Bool = false, under said: String = "") {
+        guard let pc = paired, next == nil else { return }
         let vault = self.vault
-        // (The number `run` gives this request.)
-        let mine = asking + 1
-        run("Looking for \(pc.name)…", quietly: quietly) {
+        run(said.isEmpty ? "Looking for \(pc.name)…" : said, quietly: quietly, went: said) { mine in
             // The keychain is another process: its answer isn't waited for
             // on the main thread.
-            guard let token = await Task.detached(operation: { Keychain.get(vault, pc.id) }).value else { return }
+            let known = await Task.detached(operation: { Keychain.get(vault, pc.id) }).value
+            guard let token = known, mine == self.asking else { return }
             var (data, status): (Data, Int)
             do {
                 (data, status) = try await self.send(pc, "GET", "/v1/manifest", token: token)
@@ -235,14 +283,16 @@ final class Sync: ObservableObject {
                 while status == 503, tries < 15, mine == self.asking, self.browser != nil {
                     tries += 1
                     try await Task.sleep(nanoseconds: 2_000_000_000)
+                    guard mine == self.asking else { return }
                     (data, status) = try await self.send(pc, "GET", "/v1/manifest", token: token)
                 }
             } catch {
+                guard mine == self.asking else { return }
                 // Not where it was last (another address from the router,
                 // another port): Bonjour may have found it meanwhile, and
                 // `took` let it be while this was under way.
                 if await self.relocate(pc) {
-                    return self.ask()
+                    return self.ask(quietly: quietly, under: said)
                 }
                 // Asked again while the panel is open: a PC that was asleep,
                 // or whose Totems was not running, comes back at the address
@@ -425,8 +475,11 @@ final class Sync: ObservableObject {
     /// The work is the main thread's (`@MainActor`: without it, what it
     /// sets after its first wait was set on another thread, under the
     /// views that read it). An answer for an older request than the
-    /// newest changes nothing, a "forgotten" included.
-    private func run(_ unreachable: String, quietly: Bool = false, _ work: @escaping @MainActor () async throws -> Void) {
+    /// newest changes nothing, a "forgotten" included: the work is given
+    /// its number, and looks whether it is still `asking` after each wait.
+    /// `went`: what the panel says if nothing went wrong. `failed`: what is
+    /// done if something did, once the panel says it.
+    private func run(_ unreachable: String, quietly: Bool = false, went: String = "", _ work: @escaping @MainActor (Int) async throws -> Void, failed: @escaping @MainActor () -> Void = {}) {
         asking += 1
         let mine = asking
         busy = true
@@ -434,33 +487,44 @@ final class Sync: ObservableObject {
             problem = ""
         }
         Task { @MainActor in
-            var (said, forgotten) = ("", false)
+            var (wrong, forgotten): (String?, Bool) = (nil, false)
             do {
-                try await work()
+                try await work(mine)
             } catch Failure.said(let text) {
-                said = text
+                wrong = text
             } catch Failure.forgotten {
                 forgotten = true
-                said = "Pair again: the PC no longer knows this phone"
+                wrong = "Pair again: the PC no longer knows this phone"
             } catch Failure.status(let code) {
-                said = "The PC answered \(code)"
+                wrong = "The PC answered \(code)"
             } catch {
-                said = unreachable
+                wrong = unreachable
             }
             guard mine == self.asking else { return }
             if forgotten {
                 self.forget()
             }
-            (self.busy, self.problem) = (false, said)
+            (self.busy, self.problem) = (false, wrong ?? went)
+            if wrong != nil {
+                failed()
+            }
         }
     }
 
+    /// What is under way is not wanted any more: no answer to it changes
+    /// anything.
+    private func drop() {
+        asking += 1
+        busy = false
+    }
+
     /// The paired PC is where Bonjour finds it now, if that is another
-    /// address than the one kept: true if it was moved there.
+    /// address than the one kept: true if it was moved there. (Finding out
+    /// takes a while, and another PC may have been touched meanwhile.)
     @MainActor
     private func relocate(_ pc: PC) async -> Bool {
         guard let now = found.first(where: { $0.id == pc.id }), let (host, port) = await Self.resolve(now.endpoint),
-              paired == pc, (host, port) != (pc.host, pc.port) else { return false }
+              paired == pc, next == nil, (host, port) != (pc.host, pc.port) else { return false }
         let moved = PC(id: pc.id, name: now.name, host: host, port: port)
         settings.set(try? JSONEncoder().encode(moved), forKey: "syncPC")
         paired = moved
@@ -561,7 +625,7 @@ final class Sync: ObservableObject {
         found = all.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         if let pc = paired {
             // The paired PC has another address than last time.
-            if !busy, offer == nil {
+            if next == nil, !busy, offer == nil {
                 Task { @MainActor in
                     if await self.relocate(pc) {
                         self.ask()

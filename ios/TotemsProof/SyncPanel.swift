@@ -22,13 +22,16 @@ struct SyncPanel: View {
             // As wide as the six boxes of the code, whatever it shows.
             Color.clear.frame(width: 226, height: 0)
             PopLabel(text: "Sync with PC")
-            if let pc = sync.paired {
+            if let pc = sync.paired, let next = sync.next {
+                changing(from: pc, to: next)
+            } else if let pc = sync.paired {
                 name(pc.name)
                 if sync.progress != nil {
                     note("A sync is running")
                 } else {
                     offer(pc)
-                    // Another Totems on this network: a touch pairs with it instead.
+                    // Another Totems on this network: a touch asks for its
+                    // code, to pair with it instead.
                     if !sync.others.isEmpty {
                         line
                         ForEach(sync.others) { other in
@@ -39,16 +42,26 @@ struct SyncPanel: View {
             } else {
                 pairing
             }
-            if sync.denied, sync.paired != nil {
-                note(Self.denied, colour: Pal.crown)
-            } else if !sync.problem.isEmpty {
-                note(sync.problem, colour: Pal.crown).accessibilityIdentifier("sync-problem")
+            if sync.next == nil {
+                trouble
             }
         }
+        // Digits half typed for one PC are not another's.
+        .onChange(of: sync.chosen) { code = "" }
     }
 
     private var line: some View {
         Pal.line.frame(height: 1 / scale).padding(.vertical, 2)
+    }
+
+    /// Why the last thing asked for didn't happen.
+    @ViewBuilder
+    private var trouble: some View {
+        if sync.denied, sync.paired != nil {
+            note(Self.denied, colour: Pal.crown)
+        } else if !sync.problem.isEmpty {
+            note(sync.problem, colour: Pal.crown).accessibilityIdentifier("sync-problem")
+        }
     }
 
     private func name(_ text: String) -> some View {
@@ -78,14 +91,7 @@ struct SyncPanel: View {
     @ViewBuilder
     private var pairing: some View {
         if let pc = sync.chosen {
-            name(pc.name)
-            PopLabel(text: "Code shown on the PC")
-            codeBoxes
-            button("Pair", faint: code.count != 6 || sync.busy) {
-                sync.pair(code: code)
-                code = ""
-            }
-            .accessibilityIdentifier("pair")
+            codeEntry(pc)
         } else if sync.denied {
             note(Self.denied)
         } else if !sync.found.isEmpty, !sync.busy {
@@ -106,6 +112,36 @@ struct SyncPanel: View {
         } else {
             addressBox
         }
+    }
+
+    /// Another PC than the paired one: its code first. The paired one is
+    /// the dim row now, and a touch on it goes back, with nothing undone.
+    /// (What went wrong is over the line: under the paired one's name it
+    /// read as that one's word, "The PC didn't take that code".)
+    @ViewBuilder
+    private func changing(from pc: Sync.PC, to next: Sync.Found) -> some View {
+        if let chosen = sync.chosen {
+            codeEntry(chosen)
+        } else {
+            name(next.name)
+            note("Asking…")
+        }
+        trouble
+        line
+        dimRow(pc.name) { sync.unchoose() }
+    }
+
+    /// The PC that was asked, and its code.
+    @ViewBuilder
+    private func codeEntry(_ pc: Sync.PC) -> some View {
+        name(pc.name)
+        PopLabel(text: "Code shown on the PC")
+        codeBoxes
+        button("Pair", faint: code.count != 6 || sync.busy) {
+            sync.pair(code: code)
+            code = ""
+        }
+        .accessibilityIdentifier("pair")
     }
 
     /// Six boxes in two threes, as the PC shows the code; the digits go
