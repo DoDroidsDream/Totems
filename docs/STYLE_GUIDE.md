@@ -92,7 +92,8 @@ Two more checks that follow from these:
 2. **[Liam 2026-12-27] Quiet, with a look of its own.** Segoe UI, Windows selection blues, a
    1-pixel caret, square-ish corners (radius 1 to 2). Two faces are Totems' alone: Jacquard 12 for
    the word "Totems" over the search box, Grenze Gotisch for the file names. Neither is used for
-   anything else. (Until then it was to look "like it shipped with Windows".)
+   anything else, but for the two headings of the phone's sync panel (§7). (Until then it was to
+   look "like it shipped with Windows".)
 3. **[Liam 2026-12-27] Blue is what can be pressed or is on. Purple is sound.** Blue: the heading
    the list is sorted by (the other headings are grey), the `>` prompt, the ▶ of the file that
    plays, a selected row, the ground of a waveform selection, the scroll handle's outline. Purple:
@@ -169,7 +170,8 @@ in both themes.
 ## 5. Type
 
 - **[Liam 2026-12-27] Three faces, each with one job.**
-  - **Grenze Gotisch** for file names: weight 200, and 500 for what the search found in them.
+  - **Grenze Gotisch** for file names: weight 200, and 500 for what the search found in them. On
+    the phone also the sync panel's two headings (§7 *The phone's sync panel*).
   - **Jacquard 12** for the word "Totems" over the search box.
   - **Segoe UI**, Windows' own, for all the rest: Regular (`segoeui.ttf`), and Semilight
     (`segoeuisl.ttf`) for menus, the status bar, buttons and window titles. Both are loaded from
@@ -195,7 +197,7 @@ in both themes.
   | PC | Phone | Face | Used for |
   |---|---|---|---|
   | 27 (`HEADING_FONT`) | 36 | Jacquard 12 | "Totems" |
-  | 15 (`NAME_FONT`) | 18 | Grenze Gotisch | File names |
+  | 15 (`NAME_FONT`) | 18 | Grenze Gotisch | File names; the phone: the sync panel's headings |
   | 12 (`SEARCH_FONT`) | 17 | Regular | The search box |
   | 11 (`SUB_FONT`) | 12 | Regular | Path, Length, Size, Date and all headings; the phone: a file's folder, under its name |
   | 11 (`MENU_FONT`) | 15 | Semilight | Menus, Search Syntax |
@@ -205,7 +207,7 @@ in both themes.
   | 13 | – | Semilight | Window titles, centred |
   | 12 | 15 | Semilight | Buttons in windows |
   | 12 | 15 | Regular; the phone: Light | Text in windows, **their entry boxes** |
-  | 11 | 12 | Regular | Grey subtext in windows (`export_ui::subtext`); the waveform selection's label |
+  | 11 | 12 | Regular | Grey subtext in windows (`export_ui::subtext`); the waveform selection's label; the phone: names and counts in the sync panel |
   | 12 | – | Monospace | Anything monospace |
 
   The `>` prompt is 13.5 beside the box's 12. The spectrum analyser has sizes of its own, from the
@@ -651,6 +653,13 @@ Playlists is their twin too: header line "Click to search · Ctrl+P adds", then 
 per playlist (its name, clickable, then its file count in `dim`), then a `dim` "Folder" line,
 the folder, and the same last row (`folder_entry_row`) to move it.
 
+**[Liam 2026-12-27] The phone's sync panel** (`ios/TotemsProof/SyncPanel.swift`) has two headings,
+"Pc id" over the PC's name and "Pc Playlists" over the ticked playlists, written just so. They are
+Grenze Gotisch 200 at 18, the file names' face and size, in `dim` grey. The names under them are
+Regular 12 in `text` white, with each playlist's file count at the right, 12 in `dim`. "Heading
+should be grey, and playlist name should be white." This is the phone only: he has not asked for
+it in the PC's Phone Sync window, which has no headings.
+
 **Ctrl+P's menu** is a pop-out (`Area` in the menu frame) hung under the selected row's name:
 a `dim` line "Add to" (Ctrl+Shift+P: "Add 1,234 to"), then the playlists and "New…" as
 menu items (11 px Semilight like every menu, 4 px inset, 18 px high, `hover` fill on the
@@ -801,6 +810,8 @@ egui::Popup::context_menu(&resp).style(menu_style).show(|ui| ...);
 - Prose in an entry box hint (use "…").
 - A line that describes what a window or a control does, and a control named by a sentence
   ("Ticked playlists go to the phone", "Phones can sync"; 2026-12-26, §2 item 7).
+- On the phone's sync panel (2026-12-27): headings in Jacquard 12 ("It doesn't quite look right"),
+  white headings over grey names, and "Sync with PC" and "Ticked on the PC" as the headings.
 - A big titled Help window with long descriptions (2026-11-20: "not working for me visually").
 - "Remove" and "Add" text buttons, wide button padding, and bold or oversized button and title
   text (2026-11-21).
