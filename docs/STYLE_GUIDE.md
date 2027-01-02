@@ -116,8 +116,8 @@ Two more checks that follow from these:
    - Rows make room for a dragged one in 0.1 s.
    - **[Liam 2026-12-27] A flash is a faint blue** (`accent` at 16 %, "very, very, very
      subtly"), there at once and gone in a straight line: **0.8 s** on a row that was dropped,
-     **0.2 s** on a key that is pressed. The same on the phone. (The key flash is for playback
-     keys on the screen. The phone has them, the PC has none.)
+     **0.2 s** on a key that is pressed. The same on the phone. (The key flash is for the
+     playback keys: §7 *Status bar*.)
 9. **[Liam] Grey frame, dark content.** Everything that holds content is its own fill (search box
    `search_bg`, list `list_bg`, waveform `bg`). Everything round the list is `frame_bg` grey: the
    search panel, the gutter left of the names, the scroll column, the status bar. A one-pixel
@@ -181,7 +181,7 @@ in both themes.
   and the phone, in `ios/TotemsProof/Fonts`. Their licence (OFL) asks that its text goes with the
   program: it is in `licenses/`, and whoever packs a zip puts that folder in.
 - **[Liam]** MS Shell Dlg (Tahoma/Microsoft Sans Serif) was tried and rejected: "too blobby and
-  thick". Keep egui's bundled font *after* Segoe UI, only for symbols (the list's ▶, chevrons). The status bar's ▶ ‖ ■ are drawn as shapes, not glyphs (see *Status bar*).
+  thick". Keep egui's bundled font *after* Segoe UI, only for symbols (the list's ▶, chevrons). The playback keys' ▶ ‖ ■ ⏮ ⏭ are drawn as shapes, not glyphs (see *Status bar*).
 - **Fallbacks for any script in file names.** Grenze Gotisch is a Latin face. What it lacks comes
   from Segoe UI (Cyrillic, Greek, ♯), Segoe UI Symbol, then Microsoft YaHei, Yu Gothic, Malgun
   Gothic. The three CJK fonts (47 MB) load **lazily** as font providers, each the first time a
@@ -256,7 +256,7 @@ one-pixel black line:
 ├────────────────────────────────────────────────────────────────┤  waveform top line (resize handle)
 │ waveform, 72 px (drag top edge 32–400)                         │  from edge to edge
 ├────────────────────────────────────────────────────────────────┤  waveform bottom line
-└░ 12,345 objects ░░░░░░░░░░░░░ ▶ 0:12 / 0:30   vol ░░░░░░░░░░░░░┘
+└░ 12,345 objects ░░░░░░░░ 0:12 / 0:30   ⏮ ▶ ■ ⏭   vol ░░░░░░░░░░┘
 ```
 
 **[Liam 2026-12-27] The list is as wide as the search box, the waveform as wide as the window.**
@@ -557,9 +557,9 @@ list's left edge, so the frame's left side stays clear (2026-12-23; it was 6 px)
 Left: count ("12,345 objects"), or progress ("Indexing… 1,204 files in
 48,210 folders"; after the count while a scan runs: "12,345 objects   ·   Indexing… …"), or a
 notice (info 2 s in `dim`, error 5 s in red). The folder count is there so a scan of drives
-with no audio never looks stuck. Right: player status (`▶ 0:12 / 0:30    48 kHz · 24-bit · Stereo ·
-PCM`) then the volume. **[Liam]** When the window is too narrow for all of it, the format
-goes first, then the times (the ▶ stays), and a long notice on the left ends in "…" before it
+with no audio never looks stuck. Right: player status (`0:12 / 0:30    48 kHz · 24-bit · Stereo ·
+PCM`), the playback keys, then the volume. **[Liam]** When the window is too narrow for all of it, the format
+goes first, then the times (the keys stay), and a long notice on the left ends in "…" before it
 reaches the volume: status text never overlaps.
 
 **Volume** (`volume_ui`):
@@ -578,10 +578,23 @@ reaches the volume: status text never overlaps.
 - Mouse wheel 0.5 dB a notch, double-click 0 dB, right-click a snug menu: a `dim` line "When
   boosting above 0 dB", then Soft Clip / Hard Clip.
 
-**[Liam]** The ▶ ‖ ■ icon is painted (`paint_transport`), not a font glyph, so the three
+**Playback keys** (`src/app/keys_ui.rs`). **[Liam 2027-01-02]** "Just like how we have it on the
+iPhone": previous, play / pause, stop, next, in the phone's order and shapes. Decided by Claude:
+
+- They stand between the format and the volume, 22 px each, and never move: Next can be clicked
+  again and again while the times and the format beside it change. (The phone has them left of the
+  time.) They are always there, also with nothing playing.
+- The play key shows what a click does, as on the phone: ‖ while a sound plays, else ▶. (Until
+  then a ▶ ‖ ■ before the time showed the state.) While a file loads it stays as it was, so
+  nothing flashes.
+- `dim`, like the rest of the bar; `text` under the pointer, which is a pointing hand. Pressed, the
+  key flashes (§3 rule 8).
+- A click takes the keyboard from the search box, like a click on a row.
+
+**[Liam]** The icons are painted (`paint_transport`), not font glyphs, so they
 match: all `TRANSPORT_H` (9 pt) tall, about the digits' height, the square a little smaller;
-bars and square on whole pixels. The glyph ‖ was thin and short next to ▶. Clicking the player
-status jumps the list to the playing file. While a new file loads, the old status stays up, so
+bars and square on whole pixels. The glyph ‖ was thin and short next to ▶. Clicking the
+times jumps the list to the playing file. While a new file loads, the old status stays up, so
 nothing flashes.
 **[Liam 2027-01-02]** The ▶ and the time stand still while it counts: each digit of the times has
 a cell as wide as the widest digit, in whole pixels (`struct Times`). Laid out as one
@@ -696,7 +709,8 @@ closes it.
 | Ctrl+click Path cell | Open Explorer with the file selected and bring it to the front (pointing-hand cursor while Ctrl is held over it) |
 | Right-click Name cell | Copy the file's path; all selected paths if it's one of several selected rows (status bar confirms) |
 | Right-click Path cell | Copy the folder path (status bar confirms) |
-| Click status ▶ | Select and scroll to the playing file |
+| Playback keys in the status bar | Previous / next: plays the row above / below the file that plays (at rest: the selected one), Autoplay on or not; in a playlist view round the ends with Loop Playlist, and by Shuffle Playlist (Previous goes back the way it came). Play / pause: what plays, else the selected file. Stop: as Esc |
+| Click the times in the status bar | Select and scroll to the playing file |
 | Drag a row in a playlist's own order | **[Liam]** Move it, or every selected row, in the playlist. Ctrl+Z puts it back |
 | Click `#` over the gutter | Back to the playlist's own order |
 | Drag a row out | Copy the file to the drop target. **[Liam]** From one of several selected rows: all of them (most 1,000), and they stay selected |

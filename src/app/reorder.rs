@@ -16,7 +16,7 @@ const STEP: Duration = Duration::from_millis(120);
 const SLIDE: Duration = Duration::from_millis(100);
 /// How long rows flash after they were put down, and how strongly.
 const FLASH: Duration = Duration::from_millis(800);
-const FLASH_MOST: f32 = 0.16;
+pub(super) const FLASH_MOST: f32 = 0.16;
 
 /// Rows on their way to another place in their playlist.
 pub(super) struct Lift {

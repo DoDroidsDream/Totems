@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 mod art_ui;
 mod export_ui;
+mod keys_ui;
 #[cfg(test)]
 mod look_tests;
 mod reorder;
@@ -1180,7 +1181,11 @@ pub struct App {
     caret_key: Option<(usize, usize, usize)>,
     caret_at: f64,
     /// Player text last shown in the status bar; held while a file loads.
-    status_shown: Option<(Option<Transport>, String, Color32)>,
+    status_shown: Option<(bool, String, Color32)>,
+    /// The play key shows ‖.
+    key_pauses: bool,
+    /// The playback key (0 to 3) pressed last, and when it was last down.
+    key_lit: Option<(usize, Instant)>,
     /// Autoplay Next: the Load already moved on from, and how many files in
     /// a row failed to play.
     advanced_gen: u64,
@@ -1188,6 +1193,8 @@ pub struct App {
     /// Shuffle Playlist: the files that have had their turn, and the
     /// playlists (`res_lists`) they were played from.
     shuffle_played: std::collections::HashSet<PathBuf>,
+    /// The files before this one, for Previous.
+    shuffle_before: Vec<PathBuf>,
     shuffle_for: Vec<String>,
     shuffle_rng: u64,
     /// The playing file was taken out of the playlist in view: its Load, the
@@ -1376,9 +1383,12 @@ impl App {
             caret_key: None,
             caret_at: 0.0,
             status_shown: None,
+            key_pauses: false,
+            key_lit: None,
             advanced_gen: 0,
             next_fails: 0,
             shuffle_played: Default::default(),
+            shuffle_before: Vec::new(),
             shuffle_for: Vec::new(),
             // Any odd number will do: a different order each run.
             shuffle_rng: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64) | 1,
@@ -1665,33 +1675,9 @@ impl App {
         let n = self.results.len();
         // The row that follows. The file is not in these results: the first
         // of those that followed it, if it was taken out of this playlist.
-        let after = row.map(|r| r + 1).or_else(|| {
-            let (_, _, next) = removed.filter(|(load, lists, _)| *load == cur.load_gen && *lists == self.res_lists)?;
-            let ix = self.res_index.as_ref()?;
-            Some(next.iter().find_map(|p| row_of(ix, &self.results, p)).unwrap_or(n))
-        });
+        let after = row.map(|r| r + 1).or_else(|| self.after_removed(removed.as_ref(), cur.load_gen));
         let next = match after.filter(|_| cur.end.is_none()) {
-            Some(_) if shuffle => {
-                if self.shuffle_for != self.res_lists {
-                    self.shuffle_for = self.res_lists.clone();
-                    self.shuffle_played.clear();
-                }
-                self.shuffle_played.insert(cur.path.clone());
-                // xorshift: no need for more.
-                let mut x = self.shuffle_rng;
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                self.shuffle_rng = x;
-                let (next, again) =
-                    shuffled_row(row, n, loop_pl, |i| self.entry_path(i).is_some_and(|p| self.shuffle_played.contains(&p)), x);
-                // The round is over, whether another follows by itself or
-                // the next file to be started begins one.
-                if again || next.is_none() {
-                    self.shuffle_played.clear();
-                }
-                next
-            }
+            Some(_) if shuffle => self.shuffled(row, Some(cur.path.clone()), loop_pl),
             Some(after) => next_row(after, loop_pl, n),
             None => None, // elsewhere, or a selection was auditioned
         };
@@ -3430,7 +3416,7 @@ impl App {
                 RichText::new(s).color(p.dim)
             };
             // A long notice is cut short ("…") before it reaches the volume.
-            let right_min = 8.0 + VOL_LABEL_W + 160.0 + 14.0 + TRANSPORT_H + 4.0 * ui.spacing().item_spacing.x;
+            let right_min = 8.0 + VOL_LABEL_W + 160.0 + 14.0 + keys_ui::KEYS_W + 4.0 * ui.spacing().item_spacing.x;
             let max_left = (ui.available_width() - right_min).max(40.0);
             ui.scope(|ui| {
                 ui.set_max_width(max_left);
@@ -3440,22 +3426,23 @@ impl App {
                 ui.add_space(8.0);
                 self.volume_ui(ui);
                 ui.add_space(14.0);
+                self.playback_keys(ui);
                 // While a new file is loading, keep what was shown, so a file
-                // that ends or fails at once doesn't flash ▶ (B5).
+                // that ends or fails at once doesn't blink out (B5).
                 if !self.player.loading() {
                     self.status_shown = self.player_status(p);
                 }
-                if let Some((icon, s, color)) = &self.status_shown {
-                    let resp = if let Some(icon) = icon {
+                if let Some((timed, s, color)) = &self.status_shown {
+                    let resp = if *timed {
                         // Times in cells of one width (`Times`): as one text,
                         // right-aligned, its width changed with the digits and
-                        // shook the ▶ and the time on every frame.
+                        // shook the time on every frame.
                         let (times, desc) = s.split_at(s.find("    ").unwrap_or(s.len()));
                         let times = Times::new(ui.painter(), times, &font, *color);
                         let desc = ui.painter().layout_no_wrap(desc.to_owned(), font.clone(), *color);
                         // A narrow window drops the format, then the times, so
                         // nothing runs over the text on the left.
-                        let room = ui.available_width() - TRANSPORT_H - 2.0 * ui.spacing().item_spacing.x;
+                        let room = ui.available_width() - ui.spacing().item_spacing.x;
                         let all = times.width + desc.size().x;
                         let width = [all, times.width].into_iter().find(|w| *w <= room).unwrap_or(0.0);
                         let (r, resp) = ui.allocate_exact_size(Vec2::new(width, desc.size().y), Sense::click());
@@ -3465,11 +3452,7 @@ impl App {
                                 ui.painter().galley(r.min + Vec2::new(times.width, 0.0), desc, *color);
                             }
                         }
-                        // Right to left: the icon goes left of the text.
-                        let size = Vec2::new(TRANSPORT_H, r.height());
-                        let (at, icon_resp) = ui.allocate_exact_size(size, Sense::click());
-                        paint_transport(ui.painter(), egui::pos2(at.center().x, r.center().y), *icon, *color);
-                        resp.union(icon_resp)
+                        resp
                     } else {
                         // An error: truncated with "…".
                         ui.add(egui::Label::new(RichText::new(s).font(font.clone()).color(*color)).truncate().sense(Sense::click()))
@@ -3482,8 +3465,8 @@ impl App {
         });
     }
 
-    /// Select and scroll to the file that's playing (clicking ▶ in the
-    /// status bar), wherever the list has been scrolled to.
+    /// Select and scroll to the file that's playing (clicking the time
+    /// in the status bar), wherever the list has been scrolled to.
     fn go_to_playing(&mut self) {
         let Some(path) = self.player.current.as_ref().map(|c| c.path.clone()) else { return };
         match self.res_index.as_ref().and_then(|ix| row_of(ix, &self.results, &path)) {
@@ -3495,23 +3478,18 @@ impl App {
         }
     }
 
-    /// Right-hand status text for the player, or None when idle.
-    fn player_status(&self, p: Palette) -> Option<(Option<Transport>, String, Color32)> {
+    /// Right-hand status text for the player, or None when idle. True: times,
+    /// false: an error.
+    fn player_status(&self, p: Palette) -> Option<(bool, String, Color32)> {
         if let Some(e) = &self.player.device_error {
-            return Some((None, e.clone(), p.dim));
+            return Some((false, e.clone(), p.dim));
         }
         if let Some(e) = self.player.error() {
-            return Some((None, e, Color32::from_rgb(0xC4, 0x2B, 0x1C)));
+            return Some((false, e, Color32::from_rgb(0xC4, 0x2B, 0x1C)));
         }
-        let state = self.player.state();
-        if state == State::Idle {
+        if self.player.state() == State::Idle {
             return None;
         }
-        let icon = match state {
-            State::Playing => Transport::Play,
-            State::Paused => Transport::Pause,
-            _ => Transport::Stop,
-        };
         let mut s = String::new();
         if let Some(i) = self.player.info() {
             let d = i.duration.unwrap_or(0.0);
@@ -3522,7 +3500,7 @@ impl App {
                 s += &format!("    {desc}");
             }
         }
-        Some((Some(icon), s, p.dim))
+        Some((true, s, p.dim))
     }
 
     /// Volume: a label, then a fader from -inf to +24 dB (`fader_db` spreads
@@ -4062,20 +4040,22 @@ const FOLLOWERS: usize = 100;
 /// Autoplay Next gives up after this many files in a row fail to play.
 const MAX_NEXT_FAILS: u32 = 20;
 
-/// Player state icon in the status bar.
+/// A playback key's icon (`keys_ui.rs`).
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Transport {
     Play,
     Pause,
     Stop,
+    Previous,
+    Next,
 }
 
-/// Height (and box width) of the status bar's ▶ ‖ ■ icons, in points:
+/// Height of the playback keys' icons, in points:
 /// about the digits' height at 13 px.
 const TRANSPORT_H: f32 = 9.0;
 
 /// The icon's shapes in physical pixels, centred on (0, 0): one triangle,
-/// two bars or one square, all `TRANSPORT_H` tall (the square a little
+/// two bars, one square, or a triangle and a bar, all `TRANSPORT_H` tall (the square a little
 /// smaller, so it doesn't look bigger than the others). Bars and square sit
 /// on whole pixels so their edges are sharp.
 fn transport_shapes(icon: Transport, ppp: f32) -> Vec<Vec<egui::Pos2>> {
@@ -4096,6 +4076,17 @@ fn transport_shapes(icon: Transport, ppp: f32) -> Vec<Vec<egui::Pos2>> {
             let side = (h * 0.84).round();
             // x from the (whole-pixel) centre, y from the (whole-pixel) top.
             vec![rect(-(side / 2.0).round(), -h / 2.0 + ((h - side) / 2.0).floor(), side, side)]
+        }
+        // The phone's, at this size: the triangle points at the bar.
+        Transport::Previous | Transport::Next => {
+            let (bar, gap, w) = ((h * 0.2).round(), (h * 0.07).round().max(1.0), (h * 0.75).round());
+            let x0 = -((bar + gap + w) / 2.0).round();
+            if icon == Transport::Previous {
+                let (tip, back) = (x0 + bar + gap, x0 + bar + gap + w);
+                vec![rect(x0, -h / 2.0, bar, h), vec![egui::pos2(back, -h / 2.0), egui::pos2(back, h / 2.0), egui::pos2(tip, 0.0)]]
+            } else {
+                vec![vec![egui::pos2(x0, -h / 2.0), egui::pos2(x0 + w, 0.0), egui::pos2(x0, h / 2.0)], rect(x0 + w + gap, -h / 2.0, bar, h)]
+            }
         }
     }
 }
@@ -5116,7 +5107,7 @@ mod tests {
                 let ys = pts.iter().map(|q| q.y);
                 (ys.clone().fold(f32::MAX, f32::min), ys.fold(f32::MIN, f32::max), pts)
             };
-            for icon in [Transport::Play, Transport::Pause] {
+            for icon in [Transport::Play, Transport::Pause, Transport::Previous, Transport::Next] {
                 let (top, bottom, _) = span(icon);
                 assert_eq!((top, bottom), (-h / 2.0, h / 2.0), "{icon:?} at {ppp}");
             }

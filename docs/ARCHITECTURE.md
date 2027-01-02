@@ -61,6 +61,7 @@ numbers go stale.
 | Search: send a query, take in results, keep the selection | `struct SearchReq`, `fn spawn_searcher`, `fn pump_search`, `fn reselect` |
 | Row selection and copying paths | `fn select`, `fn set_current`, `fn toggle_row`, `fn extend_to`, `fn copy_selection`, `fn select_all` |
 | What plays, and when | `fn play_selected`, `fn play_selected_or_range`, `fn autoplay_next`, `struct ClickPlay` |
+| The playback keys (previous, play / pause, stop, next) | not in `app.rs`: `src/app/keys_ui.rs` (`fn playback_keys`, `fn step`, `fn shuffled`); their icons are `fn transport_shapes` |
 | Playlists | `fn pump_playlists`, `fn edit_playlist`, `fn playlist_menu`, `fn playlist_keys`, `fn playlists_window`, `fn complete_playlists` |
 | Keyboard shortcuts | `fn handle_keys`, `fn raw_input_hook`, `fn keyboard_is_ours` |
 | Menu bar, output device menu | `fn menu`, `fn output_menu` |
