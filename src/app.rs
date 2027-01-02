@@ -3446,26 +3446,34 @@ impl App {
                     self.status_shown = self.player_status(p);
                 }
                 if let Some((icon, s, color)) = &self.status_shown {
-                    // A narrow window drops the format, then the times, so
-                    // nothing runs over the text on the left.
-                    let room = ui.available_width() - TRANSPORT_H - 2.0 * ui.spacing().item_spacing.x;
-                    let fits = |t: &str| ui.painter().layout_no_wrap(t.to_owned(), font.clone(), *color).size().x <= room;
-                    let short = s.split("    ").next().unwrap_or("");
-                    let s = if fits(s) {
-                        s.as_str()
-                    } else if icon.is_some() {
-                        if fits(short) { short } else { "" }
-                    } else {
-                        s.as_str() // an error: truncated with "…" below
-                    };
-                    let mut resp = ui.add(egui::Label::new(RichText::new(s).font(font.clone()).color(*color)).truncate().sense(Sense::click()));
-                    if let Some(icon) = icon {
+                    let resp = if let Some(icon) = icon {
+                        // Times in cells of one width (`Times`): as one text,
+                        // right-aligned, its width changed with the digits and
+                        // shook the ▶ and the time on every frame.
+                        let (times, desc) = s.split_at(s.find("    ").unwrap_or(s.len()));
+                        let times = Times::new(ui.painter(), times, &font, *color);
+                        let desc = ui.painter().layout_no_wrap(desc.to_owned(), font.clone(), *color);
+                        // A narrow window drops the format, then the times, so
+                        // nothing runs over the text on the left.
+                        let room = ui.available_width() - TRANSPORT_H - 2.0 * ui.spacing().item_spacing.x;
+                        let all = times.width + desc.size().x;
+                        let width = [all, times.width].into_iter().find(|w| *w <= room).unwrap_or(0.0);
+                        let (r, resp) = ui.allocate_exact_size(Vec2::new(width, desc.size().y), Sense::click());
+                        if width > 0.0 {
+                            times.paint(ui.painter(), r.min);
+                            if width == all {
+                                ui.painter().galley(r.min + Vec2::new(times.width, 0.0), desc, *color);
+                            }
+                        }
                         // Right to left: the icon goes left of the text.
-                        let size = Vec2::new(TRANSPORT_H, resp.rect.height());
-                        let (r, icon_resp) = ui.allocate_exact_size(size, Sense::click());
-                        paint_transport(ui.painter(), egui::pos2(r.center().x, resp.rect.center().y), *icon, *color);
-                        resp = resp.union(icon_resp);
-                    }
+                        let size = Vec2::new(TRANSPORT_H, r.height());
+                        let (at, icon_resp) = ui.allocate_exact_size(size, Sense::click());
+                        paint_transport(ui.painter(), egui::pos2(at.center().x, r.center().y), *icon, *color);
+                        resp.union(icon_resp)
+                    } else {
+                        // An error: truncated with "…".
+                        ui.add(egui::Label::new(RichText::new(s).font(font.clone()).color(*color)).truncate().sense(Sense::click()))
+                    };
                     if self.player.current.is_some() && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         self.go_to_playing();
                     }
@@ -4088,6 +4096,44 @@ fn transport_shapes(icon: Transport, ppp: f32) -> Vec<Vec<egui::Pos2>> {
             let side = (h * 0.84).round();
             // x from the (whole-pixel) centre, y from the (whole-pixel) top.
             vec![rect(-(side / 2.0).round(), -h / 2.0 + ((h - side) / 2.0).floor(), side, side)]
+        }
+    }
+}
+
+/// "0:12.345 / 0:30.000" that stands still while it counts: every digit in a
+/// cell as wide as the widest one, in whole pixels. Fonts kern digits
+/// (Segoe UI) or give them widths of their own.
+struct Times {
+    /// Each digit, and each run of what's between them, and its x.
+    parts: Vec<(f32, Arc<egui::Galley>)>,
+    width: f32,
+}
+
+impl Times {
+    fn new(painter: &egui::Painter, text: &str, font: &FontId, color: Color32) -> Times {
+        let ppp = painter.ctx().pixels_per_point();
+        let lay = |s: &str| painter.layout_no_wrap(s.to_owned(), font.clone(), color);
+        let px = |w: f32| (w * ppp).round() / ppp;
+        let cell = px((b'0'..=b'9').map(|d| lay(&char::from(d).to_string()).size().x).fold(0.0, f32::max));
+        let (mut parts, mut width) = (Vec::new(), 0.0);
+        let mut rest = text;
+        while let Some(first) = rest.chars().next() {
+            let digit = first.is_ascii_digit();
+            let end = if digit { 1 } else { rest.find(|c: char| c.is_ascii_digit()).unwrap_or(rest.len()) };
+            let (part, after) = rest.split_at(end);
+            let galley = lay(part);
+            let w = if digit { cell } else { px(galley.size().x) };
+            let inset = if digit { px((cell - galley.size().x) / 2.0) } else { 0.0 };
+            parts.push((width + inset, galley));
+            width += w;
+            rest = after;
+        }
+        Times { parts, width }
+    }
+
+    fn paint(&self, painter: &egui::Painter, at: egui::Pos2) {
+        for (x, galley) in &self.parts {
+            painter.galley(at + Vec2::new(*x, 0.0), galley.clone(), Color32::PLACEHOLDER);
         }
     }
 }

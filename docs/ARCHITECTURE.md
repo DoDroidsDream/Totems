@@ -71,7 +71,7 @@ numbers go stale.
 | Rows dragged into another order or out of the window, the places in the gutter | `src/app/reorder.rs` (`fn carry_rows`, `fn put_down`, `fn places`) |
 | Album artwork above the waveform | `src/app/art_ui.rs` |
 | Spectrum analyser: its place, on and off | `fn section_ui` (the artwork's place too), `above` in `fn table`, `cfg.spectrum` in `App::ui`; the drawing is `src/spectrum.rs`; the analysis and the motion are `core/src/spectrum.rs`, the tap `core/src/tap.rs` |
-| Status bar, transport icon, messages | `fn status`, `fn player_status`, `fn paint_transport`, `struct Notice`, `fn go_to_playing` |
+| Status bar, transport icon, messages | `fn status`, `fn player_status`, `fn paint_transport`, `struct Times`, `struct Notice`, `fn go_to_playing` |
 | Volume fader | `fn volume_ui`, `fn fader_db`, `fn fader_pos` |
 | Search box caret, bars between pasted paths | `fn paint_caret`, `fn search_job` |
 | Dialogs and Help | `fn folders_window`, `fn bookmarks_window`, `fn help_window`, `fn folder_entry_row`, `fn tick_square` |

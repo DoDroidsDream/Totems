@@ -583,6 +583,10 @@ match: all `TRANSPORT_H` (9 pt) tall, about the digits' height, the square a lit
 bars and square on whole pixels. The glyph ‖ was thin and short next to ▶. Clicking the player
 status jumps the list to the playing file. While a new file loads, the old status stays up, so
 nothing flashes.
+**[Liam 2027-01-02]** The ▶ and the time stand still while it counts: each digit of the times has
+a cell as wide as the widest digit, in whole pixels (`struct Times`). Laid out as one
+right-aligned text, Segoe UI's kerning changed its width with the digits, and all of it, the ▶
+too, flickered sideways. Any text that counts beside something else needs the same.
 
 ### Menus and pop-outs
 
