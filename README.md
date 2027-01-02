@@ -197,7 +197,8 @@ headings. It does two things, search and playback, and is built to be as fast as
 | Ctrl+click a Path cell | open that folder in Explorer, with the file selected |
 | right-click a Name cell | copy that file's full path, or every selected path if the row is one of several selected |
 | right-click a Path cell | copy the folder path (the status bar confirms) |
-| click ▶ in the status bar | go back to the playing file (selects it and scrolls to it) |
+| ⏮ ▶ ■ ⏭ in the status bar | play the previous file, play / pause, stop, play the next file. In a playlist they follow Loop Playlist and Shuffle Playlist |
+| click the time in the status bar | go back to the playing file (selects it and scrolls to it) |
 | drag a row in a `pl:` search, in the playlist's order | move it, or every selected row, in the playlist |
 | drag a row out | copy the file, or every selected file, to wherever it's dropped (Windows) |
 | click waveform | move the playhead |
