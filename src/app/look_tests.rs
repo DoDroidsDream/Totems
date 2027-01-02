@@ -106,10 +106,64 @@ fn the_status_bar_stands_on_one_line() {
         scale(&mut r, ppp);
         let bar = r.app.wave_rect.unwrap().bottom();
         let bottom: Vec<_> = texts(&mut r).into_iter().filter(|t| t.pos.y > bar).collect();
-        assert_eq!(bottom.len(), 3, "{:?}", bottom.iter().map(text_of).collect::<Vec<_>>());
+        for part in ["object", "kHz", "dB"] {
+            assert_eq!(bottom.iter().filter(|t| text_of(t).contains(part)).count(), 1, "{part}: {:?}", bottom.iter().map(text_of).collect::<Vec<_>>());
+        }
         let seen: Vec<_> = bottom.iter().flat_map(|t| feet(t, ppp, "1kHzMB")).collect();
         assert!(seen.iter().all(|s| s.1 == seen[0].1), "at {ppp}: {seen:?}");
         assert!(bottom.iter().all(|t| t.galley.job.sections.iter().all(|s| s.format.font_id == status_font())));
+    }
+}
+
+/// [Liam 2027-01-02] The ▶ and the time flickered during playback: the status
+/// is right-aligned, so each time of another width moved all of it. In the
+/// status bar's own font (Segoe UI kerns digits) and in one whose digits have
+/// widths of their own.
+#[test]
+fn the_play_mark_and_the_time_stand_still() {
+    let Some(mut r) = Rig::new("look-still", &[30.0], |c| (c.autoplay, c.volume_db) = (false, MIN_DB)) else { return };
+    r.app.select(0, false, false);
+    r.app.play_selected(0.0);
+    r.app.player.toggle_pause();
+    r.frames_until(|a| a.player.state() == State::Paused && a.player.info().is_some());
+    for own_font in [true, false] {
+        if !own_font {
+            let mut defs = egui::FontDefinitions::default();
+            for family in [fonts::NAMES, fonts::FOUND, fonts::HEADING, fonts::LIGHT, fonts::KANA] {
+                defs.families.insert(egui::FontFamily::Name(family.into()), vec!["grenze".into()]);
+            }
+            defs.font_data.insert("grenze".into(), Arc::new(egui::FontData::from_static(crate::faces::GRENZE_GOTISCH)));
+            r.ctx.set_fonts(defs);
+        }
+        for ppp in SCALES {
+            scale(&mut r, ppp);
+            let mut first = None;
+            let mut times = std::collections::HashSet::new();
+            for i in 0..20 {
+                // Every digit in every place.
+                let at = 1.111 * (i % 10) as f64 + 3.37 * (i / 10) as f64;
+                r.app.player.seek(at);
+                let bar = r.app.wave_rect.unwrap().bottom();
+                let (mut places, mut digits) = (Vec::new(), String::new());
+                for s in r.draw(Vec::new()).shapes {
+                    match &s.shape {
+                        egui::Shape::Path(p) if p.points[0].y > bar => places.extend(p.points.iter().map(|q| q.x)),
+                        egui::Shape::Text(t) if t.pos.y > bar => {
+                            digits += text_of(t);
+                            if text_of(t).parse::<u32>().is_err() {
+                                places.push(t.pos.x);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                assert!(digits.contains(&fmt_time(at)), "blinked out at a seek: {digits}");
+                times.insert(digits);
+                let first = first.get_or_insert_with(|| places.clone());
+                assert_eq!(*first, places, "at {ppp}, own font {own_font}, {}", fmt_time(at));
+            }
+            assert!(times.len() == 20);
+        }
     }
 }
 

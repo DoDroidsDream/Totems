@@ -661,10 +661,13 @@ impl Player {
         Some(time_left(self.position(), end))
     }
 
+    /// What the current file is. After a seek the decoder takes a moment to
+    /// say so again: until then what it said before, of the same file, or the
+    /// times blink out at every seek.
     pub fn info(&self) -> Option<Info> {
         let c = self.current.as_ref()?;
         let g = self.shared.info.lock();
-        g.as_ref().filter(|(generation, _)| *generation == c.generation).map(|(_, i)| i.clone())
+        g.as_ref().filter(|(generation, _)| (c.load_gen..=c.generation).contains(generation)).map(|(_, i)| i.clone())
     }
 
     /// The current file turned out to hold `frames` frames, not what its
