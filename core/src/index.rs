@@ -729,6 +729,9 @@ pub struct ScanSink {
     pub skip: Vec<(String, String)>,
     /// Folders listed so far, with audio or not (progress for the UI).
     pub folders: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Walk on a small pool of its own: one folder is looked at while a
+    /// whole scan runs, which keeps every thread of the scan's pool busy.
+    pub aside: bool,
 }
 
 impl ScanSink {
@@ -759,12 +762,13 @@ impl ScanSink {
         let stop = std::sync::atomic::AtomicBool::new(false);
         let skip = std::mem::take(&mut self.skip);
         let folders = self.folders.clone();
+        let pool = if self.aside { look_pool() } else { scan_pool() };
         let mut cancelled = false;
         std::thread::scope(|s| {
             let stop = &stop;
             let skip = &skip;
             let folders = &*folders;
-            s.spawn(move || scan_pool().scope(|sc| walk_dir(sc, root.to_path_buf(), tx, stop, skip, folders)));
+            s.spawn(move || pool.scope(|sc| walk_dir(sc, root.to_path_buf(), tx, stop, skip, folders)));
             let mut n = 0usize;
             let mut last = std::time::Instant::now();
             // Ends when every walker has finished (all senders dropped).
@@ -827,6 +831,15 @@ fn scan_pool() -> &'static rayon::ThreadPool {
     static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         rayon::ThreadPoolBuilder::new().thread_name(|i| format!("scan{i}")).build().expect("scan thread pool")
+    })
+}
+
+/// For `ScanSink::aside`. Few threads: it's one folder, and the disk may be
+/// busy with the scan.
+fn look_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new().num_threads(4).thread_name(|i| format!("look{i}")).build().expect("look thread pool")
     })
 }
 

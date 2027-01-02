@@ -535,6 +535,24 @@ fn quoted_paths(q: &str) -> Option<Vec<String>> {
     (out.len() > 1).then_some(out)
 }
 
+/// The files or folders a query names by their whole path: a pasted path, a
+/// bookmark with or without words after it, several quoted paths. What
+/// `Indexer::look_at` wants to know.
+pub fn named_paths(q: &str, opts: &Options) -> Vec<std::path::PathBuf> {
+    if !opts.regex
+        && let Some(p) = pasted_path(q)
+    {
+        return vec![p.into()];
+    }
+    if q.len() > MAX_QUERY {
+        return Vec::new();
+    }
+    match quoted_paths(q) {
+        Some(all) => all.into_iter().map(Into::into).collect(),
+        None => leading_path(q).map(|(p, _)| p.into()).into_iter().collect(),
+    }
+}
+
 /// Where the gaps between the paths of a several-quoted-paths query start:
 /// the byte offset of the first white-space character after each path but
 /// the last. Empty for any other query. The search box draws a divider
@@ -1166,6 +1184,18 @@ mod tests {
         let ix = ix();
         let q = Query::parse(q, &o).unwrap();
         search(&ix, &q, SortKey::Name, true).iter().map(|&i| ix.name(i as usize).to_string()).collect()
+    }
+
+    #[test]
+    fn paths_a_query_names() {
+        let named = |q: &str| named_paths(q, &Options::default()).iter().map(|p| p.display().to_string()).collect::<Vec<_>>();
+        assert_eq!(named(r"F:\Music\Music to sort\Liam_Renders"), [r"F:\Music\Music to sort\Liam_Renders"]);
+        assert_eq!(named(r#""F:\a b\" "#), [r"F:\a b\"]);
+        assert_eq!(named(r#""F:\a b\" kick !loop"#), [r"F:\a b\"]);
+        assert_eq!(named(r#""F:\a" "F:\b""#), [r"F:\a", r"F:\b"]);
+        for q in ["", "kick", r"foley\door", r#"pl:"My List""#, r#""door slam""#] {
+            assert!(named(q).is_empty(), "{q}");
+        }
     }
 
     #[test]
