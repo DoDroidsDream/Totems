@@ -54,6 +54,8 @@ headings. It does two things, search and playback, and is built to be as fast as
 - **Instant startup.** The finished index is cached on disk: 1M files load in about 100 ms. A
   background rescan then refreshes it, and a file-system watcher keeps it live as files are added,
   deleted, renamed or moved. Live updates never scroll the list away from where you are.
+  A folder's path in the search box has that folder checked again right away, even while the
+  whole scan is still running.
 - **Sorting is free.** Rank tables for Name / Path / Size / Date Modified are precomputed, so
   re-sorting a million results is a single integer sort.
 

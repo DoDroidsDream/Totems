@@ -8,7 +8,7 @@ use crate::index::{Index, default_roots};
 use crate::indexer::Indexer;
 use crate::player::{MAX_DB, MIN_DB, Player, State};
 use crate::playlist::{Playlist, Playlists, next_row, playlist_query, shuffled_row};
-use crate::query::{Options, Query, SortKey, mentions_playlist, search_in};
+use crate::query::{Options, Query, SortKey, mentions_playlist, named_paths, search_in};
 use crate::selection::{MAX_COPY, Multi, clipboard_text};
 use crate::spectrum::{self, Spectrum};
 use crate::workers::{DetailKey, Details, FINE, InfoCache, Waves};
@@ -1229,6 +1229,10 @@ pub struct App {
     landed: Option<(std::ops::Range<usize>, Instant)>,
     /// The query named a playlist last frame (switching to playlist order).
     was_pl: bool,
+    /// The query last asked for paths, and the paths it named
+    /// (`Indexer::look_at`).
+    looked_for: String,
+    looked_at: Vec<std::path::PathBuf>,
     /// Removed playlist rows, newest last, for Ctrl+Z.
     pl_undo: Vec<PlUndo>,
     pl_menu: Option<PlMenu>,
@@ -1408,6 +1412,8 @@ impl App {
             slip: None,
             landed: None,
             was_pl: false,
+            looked_for: String::new(),
+            looked_at: Vec::new(),
             pl_undo: Vec::new(),
             pl_menu: None,
             show_playlists: false,
@@ -1450,6 +1456,16 @@ impl App {
             (self.cfg.sort, self.cfg.ascending) = (SortKey::Name, true);
         }
         self.was_pl = is_pl;
+        // [Liam] A folder's path in the search box: look at that folder again,
+        // now, and at nothing else. Not again for the words typed after it.
+        if self.looked_for != self.query {
+            self.looked_for.clone_from(&self.query);
+            let paths = named_paths(&self.query, &self.cfg.opts);
+            if paths != self.looked_at {
+                self.looked_at.clone_from(&paths);
+                self.indexer.look_at(paths);
+            }
+        }
         let Some(index) = self.indexer.index() else { return };
         let key = (self.query.clone(), self.cfg.opts, self.cfg.sort, self.cfg.ascending, self.pl_gen, v);
         if self.sent.as_ref() != Some(&key) {
@@ -5834,6 +5850,30 @@ mod app_tests {
         r.focused = false;
         r.frames_until(|a| a.player.shared.volume.get() == full);
         assert!(!r.app.scrub.held());
+    }
+
+    /// [Liam] A folder's path in the search box: its list is what's on the
+    /// disk, at once. Without a watcher, so that nothing else can have seen it.
+    /// On Windows only: a path in the box starts with a drive.
+    #[test]
+    #[cfg(windows)]
+    fn a_folder_path_in_the_search_box_looks_at_it_again() {
+        let Some(mut r) = Rig::new("look", &[0.1; 3], |_| ()) else { return };
+        r.app.indexer = Indexer::start_unwatched(vec![r.dir.clone()], Vec::new(), Arc::new(|| ()));
+        r.app.query = "ext:wav".into();
+        r.frames_until(|a| a.results.len() == 3 && !a.indexer.scanning.load(Relaxed));
+        std::fs::remove_file(r.dir.join("1.wav")).unwrap();
+        r.app.query = r.dir.display().to_string();
+        let t = Instant::now();
+        r.frames_until(|a| a.results.len() == 2);
+        println!("current after {:.0?}", t.elapsed());
+        // Words typed after a bookmark don't look again.
+        r.app.query = bookmark_query(&r.dir);
+        r.frame(Vec::new());
+        let at = r.app.looked_at.clone();
+        r.app.query += "0";
+        r.frame(Vec::new());
+        assert_eq!((at.len(), &at), (1, &r.app.looked_at));
     }
 
     /// What start-up does on the UI thread before and at the first frame.

@@ -23,7 +23,16 @@ enum Cmd {
     /// Every file named by a playlist: those outside the roots are kept in
     /// the index too (stat'ed, never watched).
     Extras(Vec<PathBuf>),
+    /// There is something in `Indexer::looked`.
+    Looked,
 }
+
+/// A folder is looked at again once the search box has named it for this
+/// long: on the way to `F:\Music\Foley`, `F:\` and `F:\Music` are named too.
+const LOOK_QUIET: Duration = Duration::from_millis(150);
+/// A look gives up past this many folders: `F:\` in the search box is not a
+/// wish to read the whole drive (that's Rebuild Index).
+const LOOK_MAX: usize = 50_000;
 
 pub struct Indexer {
     current: RwLock<Option<Arc<Index>>>,
@@ -38,6 +47,15 @@ pub struct Indexer {
     tx: Sender<Cmd>,
     /// False: no watcher (`start_unwatched`).
     watch: bool,
+    /// What the published index was made for (`publish`).
+    scope: RwLock<Scope>,
+    /// What looking at a folder found to be different (`look_at`), for the
+    /// indexer to apply at once: in the middle of a scan too.
+    looked: parking_lot::Mutex<Vec<(PathBuf, bool)>>,
+    look_tx: Sender<Vec<PathBuf>>,
+    /// A scan waits while this is set.
+    #[cfg(test)]
+    hold: AtomicBool,
 }
 
 /// What gets indexed: the folders switched on, and the listed folders
@@ -255,6 +273,7 @@ impl Inbox {
                 self.last_change = Instant::now();
                 self.first_change.get_or_insert(self.last_change);
             }
+            Cmd::Looked => {}
         }
     }
 }
@@ -521,6 +540,7 @@ impl Indexer {
     fn start_with(roots: Vec<PathBuf>, off: Vec<PathBuf>, repaint: Repaint, watch: bool) -> Arc<Indexer> {
         let scope = Scope::new(&caged(roots), &off);
         let (tx, rx) = crossbeam_channel::unbounded();
+        let (look_tx, look_rx) = crossbeam_channel::unbounded();
         let me = Arc::new(Indexer {
             current: RwLock::new(None),
             version: AtomicU64::new(0),
@@ -531,7 +551,14 @@ impl Indexer {
             save_error: Default::default(),
             tx: tx.clone(),
             watch,
+            scope: RwLock::new(scope.clone()),
+            looked: Default::default(),
+            look_tx,
+            #[cfg(test)]
+            hold: AtomicBool::new(false),
         });
+        let m = me.clone();
+        std::thread::Builder::new().name("look".into()).spawn(move || m.look(look_rx)).expect("spawn look");
         let m = me.clone();
         std::thread::Builder::new()
             .name("indexer".into())
@@ -562,6 +589,67 @@ impl Indexer {
         let _ = self.tx.send(Cmd::Extras(paths));
     }
 
+    /// The search box names these files or folders (none: no longer). They
+    /// are looked at on the disk, and nothing else is: what came, went or
+    /// changed in them is in the index without waiting for a scan that's
+    /// under way, or for the watcher.
+    pub fn look_at(&self, paths: Vec<PathBuf>) {
+        let _ = self.look_tx.send(paths);
+    }
+
+    /// The `look` thread. Only the newest request matters: it ends the walk
+    /// of the one before.
+    fn look(&self, rx: Receiver<Vec<PathBuf>>) {
+        while let Ok(mut paths) = rx.recv() {
+            while let Ok(newer) = rx.recv_timeout(LOOK_QUIET) {
+                paths = newer;
+            }
+            for p in &paths {
+                if !rx.is_empty() {
+                    break;
+                }
+                let Some(ix) = self.index() else { break };
+                let scope = self.scope.read().clone();
+                let found = differences(&ix, p, &scope, &mut |s| rx.is_empty() && s.folders.load(Relaxed) <= LOOK_MAX);
+                if !found.is_empty() {
+                    self.looked.lock().extend(found);
+                    let _ = self.tx.send(Cmd::Looked);
+                }
+            }
+        }
+    }
+
+    /// Put what `look` found into the index; returns it. Each path is asked
+    /// of the disk again, so it does no harm that the index has moved on.
+    fn apply_looked(&self, scope: &mut Scope, extras: &[PathBuf], repaint: &Repaint) -> Vec<(PathBuf, bool)> {
+        let batch = std::mem::take(&mut *self.looked.lock());
+        if !batch.is_empty()
+            && let Some(cur) = self.index()
+            && let Some(ix) = apply_changes_in(&cur, &batch, scope)
+        {
+            let ix = restore_extras(&cur, ix, scope, extras);
+            self.publish(ix, scope, repaint);
+        }
+        batch
+    }
+
+    /// In the middle of a scan: what `look` found goes into the index on show.
+    /// The scan may have been there before, so it is applied after it again.
+    fn look_meanwhile(&self, have: &mut Option<Scope>, inbox: &mut Inbox, repaint: &Repaint) {
+        let mut look = || {
+            if let Some(have) = have {
+                let found = self.apply_looked(have, &inbox.extras, repaint);
+                inbox.changes.extend(found);
+            }
+        };
+        look();
+        #[cfg(test)]
+        while self.hold.load(SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+            look();
+        }
+    }
+
     /// Why the cache couldn't be written, once per run of failures (it is
     /// retried by itself).
     pub fn take_save_error(&self) -> Option<String> {
@@ -571,6 +659,7 @@ impl Indexer {
     /// Publish `ix`, its outside-the-roots folders marked.
     fn publish(&self, mut ix: Index, scope: &Scope, repaint: &Repaint) {
         ix.outside = outside_dirs(&ix, scope);
+        *self.scope.write() = scope.clone();
         *self.current.write() = Some(Arc::new(ix));
         self.version.fetch_add(1, SeqCst);
         repaint();
@@ -675,6 +764,7 @@ impl Indexer {
                 let mut cancelled = false;
                 for root in &scope.on {
                     let mut progress = |s: &ScanSink| {
+                        self.look_meanwhile(&mut have, &mut inbox, &repaint);
                         self.scanned.store(s.entries.len(), Relaxed);
                         self.scanned_dirs.store(s.folders.load(Relaxed), Relaxed);
                         // First run: make results searchable while still
@@ -730,6 +820,7 @@ impl Indexer {
                 let mut cancelled = false;
                 for t in &trees {
                     let mut progress = |s: &ScanSink| {
+                        self.look_meanwhile(&mut have, &mut inbox, &repaint);
                         self.scanned.store(s.entries.len(), Relaxed);
                         self.scanned_dirs.store(s.folders.load(Relaxed), Relaxed);
                         repaint();
@@ -781,7 +872,7 @@ impl Indexer {
             // Sleep until there is something to do.
             let mut wait: Option<Duration> = None;
             let mut by = |d: Duration| wait = Some(wait.map_or(d, |w| w.min(d)));
-            if inbox.extras_new {
+            if inbox.extras_new || !self.looked.lock().is_empty() {
                 by(Duration::ZERO);
             }
             if !inbox.changes.is_empty() {
@@ -810,6 +901,9 @@ impl Indexer {
                 {
                     self.publish(ix, scope, &repaint);
                 }
+            }
+            if !self.apply_looked(scope, &inbox.extras, &repaint).is_empty() {
+                save.changed(Instant::now());
             }
             // Back, or known to be deleted now that its drive is there: what
             // to look at. [Liam] A drive that comes back is not read again:
@@ -1179,6 +1273,103 @@ fn with_extras(ix: &Index, scope: &Scope, extras: &[PathBuf]) -> Option<Index> {
         return None;
     }
     Some(ix.with_changes(|i| drop.get(i).copied().unwrap_or(false), add))
+}
+
+/// Where the file or folder `p` on the disk isn't what `ix` has: the files
+/// to apply as changes. Only `p` is read, with what is in it, and the
+/// listings of the folders it is in, for the way it is spelled on the disk.
+/// Nothing when `progress` ends the walk.
+fn differences(ix: &Index, p: &Path, scope: &Scope, progress: &mut dyn FnMut(&ScanSink) -> bool) -> Vec<(PathBuf, bool)> {
+    let p = clean_root(p);
+    let key = lower_key(&p);
+    let Some(root) = scope.on.iter().filter(|r| under(&key, &lower_key(r))).max_by_key(|r| lower_key(r).len()) else {
+        return Vec::new();
+    };
+    if !scope.covers(&key) || drive_away(root) {
+        return Vec::new();
+    }
+    // `p` as the index would spell it: the root's way, then the disk's.
+    let mut real = Some((root.clone(), true));
+    let mut spelling = Spelling::default();
+    for c in p.components().skip(root.components().count()) {
+        real = match real {
+            Some((dir, true)) => {
+                // Left out of every walk, or a link, which none follows.
+                if c.as_os_str().to_str().is_none_or(|n| crate::index::skip_dir(n, &dir)) {
+                    return Vec::new();
+                }
+                match spelling.metadata(&dir.join(c)) {
+                    Ok((_, md)) if md.file_type().is_symlink() => return Vec::new(),
+                    Ok((p, md)) => Some((p, md.is_dir())),
+                    Err(_) => None,
+                }
+            }
+            _ => None,
+        };
+    }
+    let mut sink = ScanSink { aside: true, ..Default::default() };
+    match real {
+        // A file, or what was one: its own path says it all.
+        Some((file, false)) => return vec![(file, true)],
+        Some((dir, true)) => {
+            // Its walk stops at the roots inside it: they have their own.
+            let listed = scope.listed();
+            let inside = scope.on.iter().filter(|r| {
+                let r = lower_key(r);
+                r != key && under(&r, &key)
+            });
+            for t in std::iter::once(&dir).chain(inside) {
+                sink.skip = nested_in(t, &listed);
+                if !sink.scan(t, progress) {
+                    return Vec::new();
+                }
+            }
+        }
+        // Gone: the file itself, or the files of the folder below.
+        None if ix.find(&p).is_some() => return vec![(p, true)],
+        None => {}
+    }
+
+    // What the index has there. A playlist's files that no walk gets to are
+    // not for this one to miss.
+    let mut dirs = vec![false; ix.dirs.len()];
+    let sorted = ix.sorted_dirs();
+    let at = |k: &str| sorted.partition_point(|&d| *ix.dirs_lower[d as usize] < *k);
+    let below = format!("{key}/");
+    let own = sorted[at(&key)..].iter().take_while(|&&d| *ix.dirs_lower[d as usize] == *key);
+    let inner = sorted[at(&below)..].iter().take_while(|&&d| ix.dirs_lower[d as usize].starts_with(&*below));
+    let mut any = false;
+    for &d in own.chain(inner) {
+        dirs[d as usize] = !ix.outside.get(d as usize).copied().unwrap_or(false);
+        any |= dirs[d as usize];
+    }
+    let had: Vec<usize> = if any { (0..ix.len()).filter(|&i| dirs[ix.dir[i] as usize]).collect() } else { Vec::new() };
+
+    let mut there: HashMap<(&str, &str), (u64, i64)> = sink
+        .entries
+        .iter()
+        .map(|e| ((sink.dirs[e.dir as usize].as_str(), e.name.as_str()), (e.size, e.mtime)))
+        .collect();
+    let mut out = Vec::new();
+    let mut gone = Vec::new();
+    for i in had {
+        match there.remove(&(ix.dir_str(i), ix.name(i))) {
+            Some(now) if now == (ix.size[i], ix.mtime[i]) => {}
+            Some(_) => out.push((ix.full_path(i), true)),
+            None => gone.push(i),
+        }
+    }
+    // Left in `there`: new, or spelled another way in the index.
+    let new: HashSet<String> = there.keys().map(|(d, n)| lower_key(&Path::new(d).join(n))).collect();
+    // A folder that changed its case only still opens by its old spelling,
+    // and would come back under it.
+    let moved = |i: usize| {
+        let p = ix.full_path(i);
+        new.contains(&lower_key(&p)) && !sink.dir_ids.contains_key(Path::new(ix.dir_str(i)))
+    };
+    out.extend(gone.into_iter().filter(|&i| !moved(i)).map(|i| (ix.full_path(i), true)));
+    out.extend(there.keys().map(|(d, n)| (Path::new(d).join(n), true)));
+    out
 }
 
 /// `apply_changes_in` with nothing switched off.
@@ -1565,6 +1756,144 @@ mod tests {
         let inc = inc.as_ref().unwrap_or(before);
         let paths = |ix: &Index| (0..ix.len()).map(|i| ix.full_path(i)).collect::<Vec<_>>();
         assert_eq!(paths(inc), paths(&scan(roots)));
+    }
+
+    /// [Liam] A folder's path in the search box: that folder is looked at
+    /// again, and only that one. Without a watcher, so nothing else can have
+    /// noticed.
+    #[test]
+    fn a_folder_looked_at_is_current_and_nothing_else_is() {
+        let b = tmpdir("look");
+        let (here, other) = (b.join("lib/here"), b.join("lib/other"));
+        for f in ["one.wav", "two.wav", "sub/three.wav", "old/four.wav"] {
+            put(&here.join(f), 1);
+        }
+        put(&other.join("five.wav"), 1);
+        let me = Indexer::start_unwatched(vec![b.join("lib")], Vec::new(), Arc::new(|| {}));
+        assert!(wait_for(&me, |ix| ix.len() == 5));
+        while me.scanning.load(SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        std::fs::remove_file(here.join("one.wav")).unwrap();
+        std::fs::remove_dir_all(here.join("old")).unwrap();
+        put(&here.join("sub/three.wav"), 2);
+        put(&here.join("new/six.wav"), 1);
+        std::fs::remove_file(other.join("five.wav")).unwrap();
+        me.look_at(vec![here.clone()]);
+        assert!(wait_for(&me, |ix| ix.find(&here.join("new/six.wav")).is_some()), "{:?}", me.index().map(|ix| names(&ix)));
+        let ix = me.index().unwrap();
+        assert_eq!(ix.len(), 4, "{:?}", names(&ix));
+        assert_eq!(ix.size[ix.find(&here.join("sub/three.wav")).unwrap()], 2);
+        assert!(ix.find(&other.join("five.wav")).is_some(), "the other folder wasn't asked for");
+
+        // Nothing new: no new index, and no search run again for it.
+        let v = me.version.load(SeqCst);
+        me.look_at(vec![here.clone()]);
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(me.version.load(SeqCst), v);
+
+        // The folder itself gone, and a single file.
+        std::fs::remove_dir_all(&here).unwrap();
+        me.look_at(vec![here.clone(), other.join("five.wav")]);
+        assert!(wait_for(&me, |ix| ix.is_empty()), "{:?}", me.index().map(|ix| names(&ix)));
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// Liam's case: files gone while Totems was closed stayed listed until
+    /// the start-up scan had been through every drive (45 s).
+    #[test]
+    fn a_folder_is_looked_at_in_the_middle_of_a_scan() {
+        let b = tmpdir("lookscan");
+        let root = b.join("lib");
+        put(&root.join("a/one.wav"), 1);
+        put(&root.join("a/two.wav"), 1);
+        let me = Indexer::start_unwatched(vec![root.clone()], Vec::new(), Arc::new(|| {}));
+        assert!(wait_for(&me, |ix| ix.len() == 2));
+        while me.scanning.load(SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        me.hold.store(true, SeqCst);
+        me.rescan();
+        while !me.scanning.load(SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(200)); // the walk has read both files
+        std::fs::remove_file(root.join("a/one.wav")).unwrap();
+        me.look_at(vec![root.join("a")]);
+        assert!(wait_for(&me, |ix| ix.len() == 1), "gone while the scan runs");
+        assert!(me.scanning.load(SeqCst));
+        // The scan's own result still has it, and must not bring it back.
+        me.hold.store(false, SeqCst);
+        assert!(wait_for(&me, |_| !me.scanning.load(SeqCst)));
+        assert!(wait_for(&me, |ix| ix.len() == 1), "and after it");
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// What a look must leave alone: a folder switched off, roots inside the
+    /// folder, a path outside every root, one typed in another case, and a
+    /// walk that was called off.
+    #[test]
+    fn differences_keep_to_the_scope() {
+        let b = tmpdir("lookscope");
+        let root = b.join("lib");
+        for f in ["a/one.wav", "a/off/two.wav", "a/off/on/three.wav"] {
+            put(&root.join(f), 1);
+        }
+        put(&b.join("elsewhere/four.wav"), 1);
+        let scope = Scope::new(&[root.clone(), root.join("a/off/on")], &[root.join("a/off")]);
+        let listed = scope.listed();
+        let mut s = ScanSink::default();
+        for r in &scope.on {
+            s.skip = nested_in(r, &listed);
+            s.scan(r, &mut |_| true);
+        }
+        let ix = Index::build(s.dirs, s.entries);
+        assert_eq!(ix.len(), 2);
+        let look = |p: &Path| differences(&ix, p, &scope, &mut |_| true);
+        assert_eq!(look(&root.join("a")), []);
+        assert_eq!(look(&root), []);
+        assert_eq!(look(&root.join("a/off")), []);
+        assert_eq!(look(&b.join("elsewhere")), []);
+        assert_eq!(look(&root.join("a/nothing here")), []);
+        if cfg!(windows) {
+            assert_eq!(look(&b.join("LIB/A")), []);
+        }
+        std::fs::remove_file(root.join("a/off/on/three.wav")).unwrap();
+        assert_eq!(look(&root.join("a")), [(root.join("a/off/on/three.wav"), true)]);
+        assert_eq!(differences(&ix, &root.join("a"), &scope, &mut |_| false), []);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    /// A look at a folder of 2,000 files in a 1M-file index, 1 file gone:
+    /// `cargo test --release bench_look -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_look() {
+        let b = tmpdir("benchlook");
+        let here = b.join("here");
+        for i in 0..2000 {
+            put(&here.join(format!("d{}", i % 40)).join(format!("f{i}.wav")), 1);
+        }
+        let mut s = ScanSink::default();
+        s.scan(&here, &mut |_| true);
+        for d in 0..20_000 {
+            let dir = s.dir_id(&b.join(format!("x{d}")));
+            s.entries.extend((0..50).map(|i| crate::index::RawEntry { dir, name: format!("Sound {d} {i}.wav"), size: 1, mtime: 0 }));
+        }
+        let ix = Index::build(s.dirs, s.entries);
+        let scope = Scope::raw(vec![b.clone()], Vec::new());
+        ix.sorted_dirs();
+        let t = Instant::now();
+        assert_eq!(differences(&ix, &here, &scope, &mut |_| true), []);
+        println!("look, nothing changed: {:?}", t.elapsed());
+        std::fs::remove_file(here.join("d7/f7.wav")).unwrap();
+        let t = Instant::now();
+        let found = differences(&ix, &here, &scope, &mut |_| true);
+        let new = apply_changes_in(&ix, &found, &scope).unwrap();
+        println!("look and apply, one file gone: {:?}", t.elapsed());
+        assert_eq!(new.len(), ix.len() - 1);
+        let _ = std::fs::remove_dir_all(&b);
     }
 
     /// B10: a case-only folder rename indexed its whole subtree twice.
