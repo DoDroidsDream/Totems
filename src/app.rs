@@ -975,6 +975,8 @@ struct Palette {
     /// [Liam] The waveform inside a selection: lighter than `wave_next`, and
     /// it stays that colour as it plays.
     wave_sel: Tones,
+    /// Under the spectrum analyser's curve.
+    wave_out: Color32,
     /// Selection edge crowns: fill and outline (the outline keeps the white
     /// crown visible on the light theme's white background).
     crown: Color32,
@@ -1034,6 +1036,7 @@ const LIGHT: Palette = Palette {
     wave_played: Tones::new([0xCF, 0xD6, 0xDE], [0x93, 0xA0, 0xAF]),
     wave_outside: Tones::new([0xE4, 0xE7, 0xEA], [0xCB, 0xD0, 0xD6]),
     wave_sel: Tones::new([0xA9, 0x92, 0xEA], [0x93, 0x74, 0xE6]),
+    wave_out: Color32::from_rgb(0xD6, 0xDA, 0xDF),
     crown: Color32::WHITE,
     crown_edge: Color32::from_rgb(0x6D, 0x6D, 0x6D),
     // White would vanish on the light theme's white strip.
@@ -1067,6 +1070,7 @@ const DARK: Palette = Palette {
     wave_played: Tones::new([0x3F, 0x47, 0x50], [0x7A, 0x87, 0x95]),
     wave_outside: Tones::new([0x2D, 0x30, 0x34], [0x46, 0x4B, 0x51]),
     wave_sel: Tones::new([0x7D, 0x63, 0xD6], [0xD3, 0xC4, 0xFF]),
+    wave_out: Color32::from_rgb(0x3A, 0x3E, 0x43),
     crown: Color32::WHITE,
     crown_edge: Color32::TRANSPARENT,
     playhead: Color32::WHITE,
@@ -3029,7 +3033,7 @@ impl App {
             a.show(ui, rect, &p, file, self.player.loading());
         }
         let Some(s) = &mut self.spectrum else { return };
-        let colors = spectrum::Colors { bg: p.bg, edge: p.header_border, peak: p.wave_next.peak, loud: p.wave_next.loud, curve: p.playhead, accent: p.wave_next.loud, text: p.text, dim: p.dim };
+        let colors = spectrum::Colors { bg: p.bg, edge: p.header_border, fill: p.wave_out, curve: p.playhead, accent: p.wave_next.loud, text: p.text, dim: p.dim };
         let player = &self.player;
         let from = spectrum::Source {
             tap: &player.shared.tap,
