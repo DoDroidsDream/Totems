@@ -92,13 +92,13 @@ Two more checks that follow from these:
 2. **[Liam 2026-12-27] Quiet, with a look of its own.** Segoe UI, Windows selection blues, a
    1-pixel caret, square-ish corners (radius 1 to 2). Two faces are Totems' alone: Jacquard 12 for
    the word "Totems" over the search box, Grenze Gotisch for the file names. Neither is used for
-   anything else. (Until then it was to look "like it shipped with Windows".)
+   anything else, but for the two headings of the phone's sync panel (§7). (Until then it was to
+   look "like it shipped with Windows".)
 3. **[Liam 2026-12-27] Blue is what can be pressed or is on. Purple is sound.** Blue: the heading
    the list is sorted by (the other headings are grey), the `>` prompt, the ▶ of the file that
    plays, a selected row, the ground of a waveform selection, the scroll handle's outline. Purple:
-   the waveform, and nothing else. Orange: the volume label while it boosts above 0 dB. Red:
-   errors, and the scroll handle at either end. Nothing else is coloured. (Not decided: the
-   spectrum analyser's peak line and boxes are blue, from before this rule.)
+   the waveform, and the spectrum analyser's peak line and note boxes. Orange: the volume label while it boosts above 0 dB. Red:
+   errors, and the scroll handle at either end. Nothing else is coloured.
 4. **Whole rows only.** The list always scrolls by whole rows, and the top row always sits fully
    under the headings. No half rows, no smooth-scroll drift.
 5. **Every row looks the same.** No dimmed first or last row, no alternating stripes. Only the
@@ -152,11 +152,12 @@ Two themes with the same token names. Dark is the default look Liam reviews in.
 | `groove` | egui's | `#C2C2C2` | **[Liam]** Volume slider groove, light theme only, with a one-physical-pixel outline in the handle's colour (`#3C3C3C`) |
 | `scroll_handle` / hover | `#9E9E9E` / `#BEBEBE` | `#C2C2C2` / `#A8A8A8` | Scroll bar handle |
 | `scroll_end` | `#C24A3E` | `#C42B1C` | **[Liam]** Scroll handle outline while it rests at the top or bottom |
-| `accent` | `#3A9BEF` | `#0078D7` | The blue of marks and grounds (§3.3): the ▶ in the gutter, the ground (16 %) and edges (70 %) of a waveform selection, the bar between pasted paths, the flash of a dropped row; the spectrum analyser's peak line and boxes |
+| `accent` | `#3A9BEF` | `#0078D7` | The blue of marks and grounds (§3.3): the ▶ in the gutter, the ground (16 %) and edges (70 %) of a waveform selection, the bar between pasted paths, the flash of a dropped row |
 | `wave_next` | `#5A3FB0`, `#B497FF` | `#C3B3F2`, `#6A45D0` | **[Liam 2026-12-26]** Waveform not yet played (all of it when stopped): purple. The first colour is its peaks, the second the loudness inside them, here and in the next three |
 | `wave_played` | `#3F4750`, `#7A8795` | `#CFD6DE`, `#93A0AF` | **[Liam]** Already played: grey |
 | `wave_sel` | `#7D63D6`, `#D3C4FF` | `#A992EA`, `#9374E6` | **[Liam]** Inside a selection: a lighter purple, played or not |
 | `wave_outside` | `#2D3034`, `#464B51` | `#E4E7EA`, `#CBD0D6` | Outside a selection (greyed) |
+| `wave_out` | `#3A3E43` | `#D6DADF` | Under the spectrum analyser's curve |
 | `playhead` | `#FFFFFF` | `#1E1E1E` | Playhead line (white would vanish on the light strip); the spectrum analyser's curve and note names |
 | `playhead_mark` | `#E0483C` | `#C42B1C` | [Liam 2026-12-27] The play mark on top of the playhead: red (white at first, "need a different colour") |
 | `crown` / `crown_edge` | white / none | white / `#6D6D6D` | Selection edge triangles |
@@ -169,7 +170,8 @@ in both themes.
 ## 5. Type
 
 - **[Liam 2026-12-27] Three faces, each with one job.**
-  - **Grenze Gotisch** for file names: weight 200, and 500 for what the search found in them.
+  - **Grenze Gotisch** for file names: weight 200, and 500 for what the search found in them. On
+    the phone also the sync panel's two headings (§7 *The phone's sync panel*).
   - **Jacquard 12** for the word "Totems" over the search box.
   - **Segoe UI**, Windows' own, for all the rest: Regular (`segoeui.ttf`), and Semilight
     (`segoeuisl.ttf`) for menus, the status bar, buttons and window titles. Both are loaded from
@@ -195,7 +197,7 @@ in both themes.
   | PC | Phone | Face | Used for |
   |---|---|---|---|
   | 27 (`HEADING_FONT`) | 36 | Jacquard 12 | "Totems" |
-  | 15 (`NAME_FONT`) | 18 | Grenze Gotisch | File names |
+  | 15 (`NAME_FONT`) | 18 | Grenze Gotisch | File names; the phone: the sync panel's headings |
   | 12 (`SEARCH_FONT`) | 17 | Regular | The search box |
   | 11 (`SUB_FONT`) | 12 | Regular | Path, Length, Size, Date and all headings; the phone: a file's folder, under its name |
   | 11 (`MENU_FONT`) | 15 | Semilight | Menus, Search Syntax |
@@ -205,7 +207,7 @@ in both themes.
   | 13 | – | Semilight | Window titles, centred |
   | 12 | 15 | Semilight | Buttons in windows |
   | 12 | 15 | Regular; the phone: Light | Text in windows, **their entry boxes** |
-  | 11 | 12 | Regular | Grey subtext in windows (`export_ui::subtext`); the waveform selection's label |
+  | 11 | 12 | Regular | Grey subtext in windows (`export_ui::subtext`); the waveform selection's label; the phone: names and counts in the sync panel |
   | 12 | – | Monospace | Anything monospace |
 
   The `>` prompt is 13.5 beside the box's 12. The spectrum analyser has sizes of its own, from the
@@ -514,14 +516,15 @@ measured from those two, or chosen to come close to them. The drawing's constant
   when it's switched on.
 - **Scale.** Every length is in pixels of the still, times 0.8 to 1.25 by its height, so it's the
   same drawing in a small window and a big one. Below, "px" are the still's.
-- **[Liam 2026-12-27] Drawn like the waveform**, in its two purples and with no lines: `wave_next`'s
-  dark tone from the foot up to the peak line, its light tone inside that, up to the curve. The
-  edges of the two tones are the peak line and the curve. (Until then: a white 3.6 px curve over a
-  grey fill, a blue peak line and two faint traces of where the curve had been.) 150 points evenly
+- **Curve:** `playhead`, 2 px, over a grey fill (`wave_out`). [Liam 2027-01-02] The purple fill of
+  2026-12-27 was "too much": back to the grey one from before it, with the line on top "thinner"
+  than it was (3.6 px). 150 points evenly
   spaced in pitch, 30 Hz to 16 kHz, straight lines between them. [Liam 2026-12-24] It runs from
   border to border: 30 Hz on the left one, 16 kHz on the right one, no margin at the sides. (150
   points, up from 120, is an experiment of that day; the tag `spectrum-before-experiment-2026-12-24`
-  has the analyser as it was.)
+  has the analyser as it was.) **Peak line:** the waveform's light purple (`wave_next`), 2.6 px;
+  blue until 2026-12-27.
+  **Traces:** where the curve was up to 70 and 140 ms ago, `playhead` at 26 % and 15 %, 1.6 px.
 - **Motion.** The curve rises at once and falls to a third in 0.16 s. The peak line falls like a
   dropped stone, 2 s from top to bottom. No other easing, but for a box that slides to a peak
   nearby.
@@ -536,8 +539,6 @@ measured from those two, or chosen to come close to them. The drawing's constant
 - **At rest** (nothing playing, the curve down), as in the video's first frame: a grey line along
   the foot and, in the middle, "解析・再生で動きます" ("Analysis: runs during playback"), `dim`.
   Nothing repaints.
-- **Its blue** (the peak line, the boxes) is older than the rule that purple is sound (§3.3). Liam
-  has not been asked for it to change.
 
 ### Album artwork
 
@@ -654,6 +655,13 @@ no instructions (§2 item 7). The body is never narrower than the title bar (§9
 Playlists is their twin too: header line "Click to search · Ctrl+P adds", then one 12 px row
 per playlist (its name, clickable, then its file count in `dim`), then a `dim` "Folder" line,
 the folder, and the same last row (`folder_entry_row`) to move it.
+
+**[Liam 2026-12-27] The phone's sync panel** (`ios/TotemsProof/SyncPanel.swift`) has two headings,
+"Pc id" over the PC's name and "Pc Playlists" over the ticked playlists, written just so. They are
+Grenze Gotisch 200 at 18, the file names' face and size, in `dim` grey. The names under them are
+Regular 12 in `text` white, with each playlist's file count at the right, 12 in `dim`. "Heading
+should be grey, and playlist name should be white." This is the phone only: he has not asked for
+it in the PC's Phone Sync window, which has no headings.
 
 **Ctrl+P's menu** is a pop-out (`Area` in the menu frame) hung under the selected row's name:
 a `dim` line "Add to" (Ctrl+Shift+P: "Add 1,234 to"), then the playlists and "New…" as
@@ -805,6 +813,8 @@ egui::Popup::context_menu(&resp).style(menu_style).show(|ui| ...);
 - Prose in an entry box hint (use "…").
 - A line that describes what a window or a control does, and a control named by a sentence
   ("Ticked playlists go to the phone", "Phones can sync"; 2026-12-26, §2 item 7).
+- On the phone's sync panel (2026-12-27): headings in Jacquard 12 ("It doesn't quite look right"),
+  white headings over grey names, and "Sync with PC" and "Ticked on the PC" as the headings.
 - A big titled Help window with long descriptions (2026-11-20: "not working for me visually").
 - "Remove" and "Add" text buttons, wide button padding, and bold or oversized button and title
   text (2026-11-21).
