@@ -143,8 +143,8 @@ headings. It does two things, search and playback, and is built to be as fast as
     `Door_Slam_01 [0.5-1.7].wav` (start and end in seconds).
 - **Spectrum analyser** (**View › Spectrum**, or **Ctrl+E**; off until you tick it): pops up over
   the bottom of the list, just above the waveform. It draws what's playing from 30 Hz to 16 kHz,
-  0 to −90 dB, as it goes to the device (so the volume moves it too). It is drawn like the waveform: light purple up to the
-  curve, and dark purple above that marks where it has just been, and the strongest peaks, up to three, are named with their note
+  0 to −90 dB, as it goes to the device (so the volume moves it too). The curve is a thin line over a grey fill, a purple line
+  above it marks where it has just been, and the strongest peaks, up to three, are named with their note
   and frequency. The notes are in Japanese letters: ハ ニ ホ ヘ ト イ ロ are C D E F G A B, `#` is a
   sharp, `-` a natural, then the octave (ハ#5 is C#5, 554 Hz). Drag its top edge for another
   height (double-click the edge for the usual one). The rows end where it starts, so

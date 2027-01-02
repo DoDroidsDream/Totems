@@ -28,7 +28,10 @@ const SCALE_MAX: f32 = 1.25;
 const ABOVE: f32 = 18.0;
 const BELOW: f32 = 34.0;
 const AXIS_FOOT: f32 = 21.0;
-/// How thick the line at rest is.
+/// How thick the lines are: the curve, the peak line, a trace, idle.
+const LIVE_LINE: f32 = 2.0;
+const PEAK_LINE: f32 = 2.6;
+const GHOST_LINE: f32 = 1.6;
 const IDLE_LINE: f32 = 2.0;
 /// A callout: its box and outline, the least space between two boxes, how far
 /// the first one stands over the plot's top line and how much lower each next
@@ -68,13 +71,11 @@ pub struct Colors {
     pub bg: Color32,
     /// The black line along the top.
     pub edge: Color32,
-    /// [Liam 2026-12-27] Like the waveform: under the peak line in its dark
-    /// tone, and under the curve, inside that, in its light one.
-    pub peak: Color32,
-    pub loud: Color32,
-    /// The note names.
+    /// Under the curve: [Liam 2027-01-02] grey, purple was too much.
+    pub fill: Color32,
+    /// The curve and the note names.
     pub curve: Color32,
-    /// The callouts.
+    /// The peak line and the callouts.
     pub accent: Color32,
     pub text: Color32,
     pub dim: Color32,
@@ -132,7 +133,7 @@ impl Spectrum {
     }
 
     fn paint(&self, ui: &egui::Ui, rect: Rect, plot: Rect, s: f32, colors: &Colors, idle: bool) {
-        let (live, callouts) = (self.heard.live(), self.heard.callouts());
+        let (live, traces, callouts) = (self.heard.live(), self.heard.traces(), self.heard.callouts());
         let painter = ui.painter_at(rect);
         let ppp = ui.ctx().pixels_per_point();
         let snap = |v: f32| (v * ppp).round() / ppp;
@@ -149,6 +150,9 @@ impl Spectrum {
         let bold = |size: f32| FontId::new(size, if self.kana { FontFamily::Name(crate::fonts::KANA.into()) } else { FontFamily::Proportional });
         let quiet = |size: f32| (size * s).round().min(QUIET_MAX);
         let point = |t: f32, v: f32| pos2(plot.left() + t * plot.width(), plot.bottom() - v * plot.height());
+        let line = |height: &dyn Fn(usize) -> f32, width: f32, c: Color32| {
+            painter.add(Shape::line((0..BANDS).map(|i| point(mid(i), height(i))).collect(), Stroke::new(width * s, c)));
+        };
 
         painter.rect_filled(rect, 0.0, colors.bg);
         hairline(rect.top(), colors.edge);
@@ -163,24 +167,23 @@ impl Spectrum {
             return;
         }
 
-        let under = |height: &dyn Fn(usize) -> f32, c: Color32| {
-            let mut fill = egui::Mesh::default();
-            fill.reserve_vertices(2 * BANDS);
-            fill.reserve_triangles(2 * (BANDS - 1));
-            for top in (0..BANDS).map(|i| point(mid(i), height(i))) {
-                let n = fill.vertices.len() as u32;
-                fill.colored_vertex(top, c);
-                fill.colored_vertex(pos2(top.x, plot.bottom()), c);
-                if n > 0 {
-                    fill.add_triangle(n - 2, n - 1, n);
-                    fill.add_triangle(n - 1, n, n + 1);
-                }
+        let mut fill = egui::Mesh::default();
+        fill.reserve_vertices(2 * BANDS);
+        fill.reserve_triangles(2 * (BANDS - 1));
+        for top in (0..BANDS).map(|i| point(mid(i), live[i])) {
+            let n = fill.vertices.len() as u32;
+            fill.colored_vertex(top, colors.fill);
+            fill.colored_vertex(pos2(top.x, plot.bottom()), colors.fill);
+            if n > 0 {
+                fill.add_triangle(n - 2, n - 1, n);
+                fill.add_triangle(n - 1, n, n + 1);
             }
-            painter.add(Shape::mesh(fill));
-        };
-        // No lines: the two tones' edges are the peak line and the curve.
-        under(&|i| self.heard.peak(i).max(live[i]), colors.peak);
-        under(&|i| live[i], colors.loud);
+        }
+        painter.add(Shape::mesh(fill));
+        line(&|i| traces[1][i], GHOST_LINE, colors.curve.gamma_multiply(0.15));
+        line(&|i| traces[0][i], GHOST_LINE, colors.curve.gamma_multiply(0.26));
+        line(&|i| self.heard.peak(i), PEAK_LINE, colors.accent);
+        line(&|i| live[i], LIVE_LINE, colors.curve);
 
         // Each box is over its peak, unless that's too near the panel's edge
         // or the next box, or it's still on its way there. No boxes in a very
@@ -266,17 +269,17 @@ mod tests {
     fn frame_of(ctx: &egui::Context, size: Vec2, s: &mut Spectrum, from: Source, time: f64) -> (bool, egui::FullOutput) {
         let rect = Rect::from_min_size(pos2(12.0, 300.0), size);
         let c = |v| Color32::from_gray(v);
-        let colors = Colors { bg: c(31), edge: c(0), peak: c(62), loud: c(100), curve: c(255), accent: Color32::LIGHT_BLUE, text: c(230), dim: c(154) };
+        let colors = Colors { bg: c(31), edge: c(0), fill: c(62), curve: c(255), accent: Color32::LIGHT_BLUE, text: c(230), dim: c(154) };
         let (mut more, mut from) = (false, Some(from));
         let raw = egui::RawInput { time: Some(time), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, rect.max.to_vec2())), ..Default::default() };
         let out = ctx.run_ui(raw, |ui| if let Some(from) = from.take() { more = s.show(ui, rect, &colors, from) });
         (more, out)
     }
 
-    /// [Liam 2026-12-27] Like the waveform: its dark tone up to the peak
-    /// line, its light one under the curve, and no line drawn along either.
+    /// [Liam 2027-01-02] One grey fill, the curve thin on top of it, and the
+    /// peak line in the callouts' colour.
     #[test]
-    fn it_is_filled_in_two_tones_and_has_no_curve() {
+    fn it_is_filled_in_grey_under_a_thin_curve() {
         let ctx = egui::Context::default();
         let _ = ctx.run_ui(Default::default(), |_| {});
         let tap = tap_of(48_000, |t| [0.3 * (TAU * 440.0 * t).sin(); 2].into());
@@ -284,11 +287,12 @@ mod tests {
         let mut shapes = Vec::new();
         for i in 0..30 {
             tap.skip(TAP_FRAMES as u64);
-            shapes = frame(&ctx, &mut s, &tap, State::Playing, i as f64 / 60.0).1.shapes;
+            shapes = frame_in(&ctx, vec2(1076.0, STILL_H), &mut s, &tap, State::Playing, i as f64 / 60.0).1.shapes;
         }
-        let tones: Vec<Color32> = shapes.iter().filter_map(|c| if let Shape::Mesh(m) = &c.shape { Some(m.vertices[0].color) } else { None }).collect();
-        assert_eq!(tones, [Color32::from_gray(62), Color32::from_gray(100)]);
-        assert!(!shapes.iter().any(|c| matches!(c.shape, Shape::Path(_))));
+        let fills: Vec<Color32> = shapes.iter().filter_map(|c| if let Shape::Mesh(m) = &c.shape { Some(m.vertices[0].color) } else { None }).collect();
+        assert_eq!(fills, [Color32::from_gray(62)]);
+        let lines: Vec<Stroke> = shapes.iter().filter_map(|c| if let Shape::Path(p) = &c.shape { Some(Stroke::new(p.stroke.width, match p.stroke.color { egui::epaint::ColorMode::Solid(c) => c, _ => panic!("one colour") })) } else { None }).collect();
+        assert_eq!(lines[2..], [Stroke::new(PEAK_LINE, Color32::LIGHT_BLUE), Stroke::new(LIVE_LINE, Color32::WHITE)]);
     }
 
     /// Whatever the window's size and wherever the peaks are.
